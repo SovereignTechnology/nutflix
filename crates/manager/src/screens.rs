@@ -454,8 +454,10 @@ fn differs(f: &Form, s: &Settings) -> bool {
 /// An address whole, as the node sent it, if it is one plain line: never a cut or cleaned
 /// copy, which would name another video or none.
 pub fn copyable(a: &str) -> Option<String> {
+    // Cleaning keeps single spaces; an address has none.
     let clean = text::line(a, proto::limit::ADDRESS);
-    (clean == a && a.starts_with("38504:")).then(|| a.to_owned())
+    (clean == a && a.starts_with("38504:") && !a.contains(char::is_whitespace))
+        .then(|| a.to_owned())
 }
 
 /// Only what changed, checked as the node will check it. A secret key typed into a field

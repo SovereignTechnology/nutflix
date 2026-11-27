@@ -37,7 +37,10 @@ fn connected(mut fake: Fake, tab: Tab) -> (App, Fake) {
     feed(&mut app, &mut fake, Call::Hello(hello));
     feed(&mut app, &mut fake, Call::Status);
     feed(&mut app, &mut fake, Call::List(List { rev: None }));
-    feed(&mut app, &mut fake, Call::SettingsGet);
+    // As the worker does: settings only from a node that offers them.
+    if app.state.offers(proto::cap::SETTINGS) {
+        feed(&mut app, &mut fake, Call::SettingsGet);
+    }
     app.tab = tab;
     (app, fake)
 }
