@@ -40,8 +40,8 @@ NAT traversal, TLS, a CDN or paid delivery. What each run left out:
 [Phase A](docs/nfx/phase-a-exit.md#what-this-does-not-cover).
 The HyperDHT profile (NFX-12) is not implemented. Payments are specified (NFX-07);
 the open-mode contracts, the mock engine and the adversary suite sit in `crates/nfx-pay`
-and `crates/nfx-pay-wire`, behind the lock, and are not deployed. NFX-01 to NFX-06 are
-Frozen; the status of every document and its freeze milestone is in
+and `crates/nfx-pay-wire`, behind the lock, and are not deployed. No spec document is
+frozen before 0.10.0 (NFX-01 to NFX-06 were, until 2026-11-27); the status of every document is in
 [spec/README.md](spec/README.md). Log and resume point:
 [docs/nfx/status.md](docs/nfx/status.md).
 

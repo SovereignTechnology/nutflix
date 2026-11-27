@@ -16,7 +16,7 @@ rust-forward), `zizmor.yml`, `nightly.yml` (advisories, miri), `release.yml` and
 dormant twin: it runs nothing. What the sections below say of the private
 GitLab project, of GitLab CI and of its shared runner is as it stood before that.
 
-Updated 2026-11-26 · `main` = `2119bea` · plan: ADR 0008 + `spec/` · Phase A and M1 complete · NFX-02..06 Frozen (M1)
+Updated 2026-11-26 · `main` = `2119bea` · plan: ADR 0008 + `spec/` · Phase A and M1 complete · no spec document frozen before 0.10.0
 
 ## Since 2026-11-09
 
@@ -78,6 +78,9 @@ Merged after the 0.1.4 release commit (`226fd79`), so in no release's notes:
   watches or downloads and seed the renditions it holds, behind a notice and one switch;
   NFX-12 gains an optional `renditions` on the `hyperdht` endpoint. Spec and vectors only: no
   node or viewer does it yet.
+- **2026-11-27, nothing is frozen before 0.10.0** ([`spec/README.md`](../../spec/README.md)):
+  NFX-01 to NFX-06 return from Frozen to Draft by the maintainer's decision; no rule changes
+  with it. Until 0.10.0 a spec change is an edit in place with a changelog line.
 
 ## Since 2026-10-25
 
@@ -572,10 +575,11 @@ direct path, played in a real browser ([`phase-a-exit.md`](phase-a-exit.md)).
 2. ~~**`nfx-proto` WASM bindings**~~ done (`crates/nfx-wasm`; the test player uses
    them). ~~Resolving a manifest by `a` tag over Nostr in the browser~~ done
    (2026-09-24): see below.
-3. ~~**M1 spec freeze**~~ **done 2026-09-24:** NFX-02 to 06 are Frozen (M1)
-   ([`freeze-m1-candidate.md`](freeze-m1-candidate.md)). A behaviour change now needs a
-   `specver` bump. Three recorded exceptions since: NFX-04 was amended in place on
-   2026-11-18, 2026-11-19 and 2026-11-24 (additive MAYs; its changelog says why).
+3. ~~**M1 spec freeze**~~ **done 2026-09-24, undone 2026-11-27:** NFX-02 to 06 were Frozen (M1)
+   ([`freeze-m1-candidate.md`](freeze-m1-candidate.md)). While they were, a behaviour change
+   needed a `specver` bump, with three recorded exceptions: NFX-04 was amended in place on
+   2026-11-18, 2026-11-19 and 2026-11-24 (additive MAYs; its changelog says why). Since
+   2026-11-27 no document is frozen before 0.10.0 (`spec/README.md`).
    - Real iroh tickets are pinned byte for byte, schemas are checked in CI, and the gossip
      size limit is enforced.
    - Deletion is decided (targeted NIP-09 deletions admitted) and implemented end to end.
