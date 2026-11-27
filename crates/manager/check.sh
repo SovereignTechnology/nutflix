@@ -20,7 +20,8 @@ cargo clippy --locked --all-targets -- -D warnings
 step "clippy (a11y)"
 cargo clippy --locked --all-targets --features a11y -- -D warnings
 step test
-cargo test --locked
+# Every failure in one run, not only the first test binary's.
+cargo test --locked --no-fail-fast
 if [ "$deny" = 1 ]; then
     step "deny"
     cargo deny --manifest-path Cargo.toml --config deny.toml check

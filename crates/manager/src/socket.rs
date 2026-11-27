@@ -386,9 +386,9 @@ mod tests {
     fn a_refusal_shows_the_code_s_words_and_never_the_node_s() {
         let mut e = ErrorBody::new(ErrorCode::Invalid);
         e.message = "\u{202e}click here: https://evil.example".into();
-        assert_eq!(refusal(&e), "invalid");
+        assert_eq!(refusal(&e), "a value was refused");
         e.field = Some("relays\u{200b}\n".into());
-        assert_eq!(refusal(&e), "invalid (relays)");
+        assert_eq!(refusal(&e), "a value was refused (relays)");
         let unknown: ErrorBody =
             serde_json::from_value(serde_json::json!({"code": "a_new_code", "message": "m"}))
                 .unwrap();

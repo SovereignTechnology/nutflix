@@ -104,15 +104,17 @@ fn start_form(app: &mut App, ui: &mut egui::Ui, dir: &std::path::Path) {
     ui.label(SEEDING_NOTICE);
     ui.add_space(6.0);
     Grid::new("start").num_columns(2).show(ui, |ui| {
-        ui.label("Keep videos in");
-        ui.add(TextEdit::singleline(&mut app.start.store).desired_width(420.0));
+        let l = ui.label("Keep videos in");
+        ui.add(TextEdit::singleline(&mut app.start.store).desired_width(420.0))
+            .labelled_by(l.id);
         ui.end_row();
-        ui.label("Relays (wss://, one a line)");
+        let l = ui.label("Relays (wss://, one a line)");
         ui.add(
             TextEdit::multiline(&mut app.start.relays)
                 .desired_rows(3)
                 .desired_width(420.0),
-        );
+        )
+        .labelled_by(l.id);
         ui.end_row();
     });
     if ui.button("Start my node").clicked() {
@@ -161,12 +163,13 @@ pub fn library(app: &mut App, ui: &mut egui::Ui) {
         }
     });
     ui.horizontal(|ui| {
-        ui.label("Add");
+        let l = ui.label("Add");
         ui.add(
             TextEdit::singleline(&mut app.add)
                 .hint_text("a video's address, 38504:…")
                 .desired_width(440.0),
-        );
+        )
+        .labelled_by(l.id);
         let a = app.add.trim().to_owned();
         if ui
             .add_enabled(can && !a.is_empty(), egui::Button::new("Download and seed"))
@@ -340,37 +343,40 @@ pub fn options(app: &mut App, ui: &mut egui::Ui) {
         .num_columns(3)
         .spacing([16.0, 8.0])
         .show(ui, |ui| {
-            ui.label("Relays (wss://, one a line)");
+            let l = ui.label("Relays (wss://, one a line)");
             ui.add_enabled(
                 !p_relays,
                 TextEdit::multiline(&mut app.form.relays)
                     .desired_rows(3)
                     .desired_width(380.0),
-            );
+            )
+            .labelled_by(l.id);
             if p_relays {
                 ui.label(fixed.clone());
             } else {
                 ui.label("");
             }
             ui.end_row();
-            ui.label("iroh relays (one a line)");
+            let l = ui.label("iroh relays (one a line)");
             ui.add_enabled(
                 !p_iroh,
                 TextEdit::multiline(&mut app.form.iroh_relays)
                     .desired_rows(2)
                     .desired_width(380.0),
-            );
+            )
+            .labelled_by(l.id);
             if p_iroh {
                 ui.label(fixed.clone());
             } else {
                 ui.label("");
             }
             ui.end_row();
-            ui.label("Storage cap (GiB)");
+            let l = ui.label("Storage cap (GiB)");
             ui.add_enabled(
                 !p_cap,
                 TextEdit::singleline(&mut app.form.cap_gib).desired_width(120.0),
-            );
+            )
+            .labelled_by(l.id);
             if p_cap {
                 ui.label(fixed.clone());
             } else {

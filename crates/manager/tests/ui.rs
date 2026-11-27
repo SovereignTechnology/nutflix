@@ -66,7 +66,8 @@ fn the_library_shows_titles_cleaned_and_never_raw() {
     for raw in ["\u{202e}", "\u{200b}", "\u{7}"] {
         assert!(h.query_by_label_contains(raw).is_none(), "{raw:?} drawn");
     }
-    h.get_by_label("Downloading");
+    // The filter, and the row that is downloading.
+    assert_eq!(h.get_all_by_label("Downloading").count(), 2);
     h.get_by_label("Failed");
 }
 
