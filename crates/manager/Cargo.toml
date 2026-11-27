@@ -1,0 +1,37 @@
+[package]
+name = "nutflix-manager"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+publish = false
+description = "The Nutflix manager: a window onto an nfxd over its private control socket (ADR 0113). No node code, no keys, no network sockets"
+license = "AGPL-3.0-or-later"
+
+# Its own workspace, like crates/desktop: the window's dependency tree stays out of the main
+# crates/ graph and its lock. It links no nfxd code: the protocol is one serde-only file,
+# included by path (src/lib.rs).
+[workspace]
+
+[dependencies]
+# No wgpu, links, persistence, system or default fonts, and no accesskit unless `a11y`.
+eframe = { version = "=0.37.0", default-features = false, features = ["glow", "wayland", "x11", "clipboard"] }
+rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "net", "process", "thread"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0.151"
+
+[dev-dependencies]
+egui_kittest = { version = "=0.37.0", default-features = false }
+
+[features]
+# Screen readers: AccessKit, its D-Bus connection and the crates that come with it.
+a11y = ["eframe/accesskit"]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+debug = 0
+overflow-checks = true
