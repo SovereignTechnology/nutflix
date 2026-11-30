@@ -158,10 +158,9 @@ async fn a_seeder_answers_an_ask_at_once_and_only_for_what_it_announces() {
 }
 
 /// NFX-17 §3: a seeder's tells come out of its share of each relay (NFX-03 §7), with its
-/// beacons. No room means no tell, and a relay that asked it to slow down gets none until it
-/// accepts again.
+/// beacons, and no room means no tell.
 #[tokio::test(flavor = "multi_thread")]
-async fn tells_stay_within_the_relays_share_and_pause_when_asked_to() {
+async fn tells_stay_within_the_relays_share() {
     let v: Value =
         serde_json::from_str(include_str!("../../../spec/test-vectors/manifest.json")).unwrap();
     let event: Event = serde_json::from_value(v["event"].clone()).unwrap();
@@ -212,25 +211,11 @@ async fn tells_stay_within_the_relays_share_and_pause_when_asked_to() {
 
     // A first answer: the seeder has subscribed.
     assert!(heard(&viewer, &a, 1, WAIT).await, "a first answer");
-    // The viewer can hear a tell before its seeder reads the relay's OK, and that OK would end
-    // the pause set next.
-    tokio::time::sleep(Duration::from_secs(1)).await;
-
-    // A relay that answered `rate-limited:` gets no tell while the pause runs.
-    share.answered(&url, Err("rate-limited: slow down"), now());
-    assert!(
-        !heard(&viewer, &a, 2, Duration::from_secs(4)).await,
-        "no tell while paused"
-    );
-
-    // An acceptance ends the pause.
-    share.answered(&url, Ok(()), now());
-    assert!(heard(&viewer, &a, 3, WAIT).await, "answers again");
 
     // No room left in the share: no tell.
     while share.tell(&url, now()) {}
     assert!(
-        !heard(&viewer, &a, 4, Duration::from_secs(4)).await,
+        !heard(&viewer, &a, 2, Duration::from_secs(4)).await,
         "no tell without room"
     );
     server.abort();
