@@ -201,3 +201,53 @@ export function cutMaster(text: string, base: string, keep: ReadonlySet<string>)
   if (left.some((v) => v.hash === null || !keep.has(v.hash))) throw new Error('nfx: the master playlist could not be cut to the allowed renditions');
   return { text: out, kept: left.length };
 }
+
+/** How long a page that asks peers only waits for a segment, with no byte from a peer, before it sets the rendition aside. */
+export const SET_ASIDE_AFTER_MS = 15_000;
+
+/**
+ * The renditions a session set aside (NFX-10 §6.10 "Which levels"). A peer's `have` is a claim:
+ * a page that takes segments from peers only, starved for `SET_ASIDE_AFTER_MS` with no byte from
+ * any of them, gives up on the rendition it waits for and picks its levels again without it.
+ * Each is set aside once; when no other verifies, all are offered again and the page waits.
+ */
+export class SetAside {
+  readonly #ids = new Set<string>();
+  #bytes = -1;
+  #since: number | null = null;
+  #done = false;
+
+  /** Whether the play has waited long enough: `starved` now, with `bytes` had from peers so far. */
+  stuck(starved: boolean, bytes: number, now: number): boolean {
+    if (!starved || bytes !== this.#bytes || this.#since === null) {
+      this.#bytes = bytes;
+      this.#since = starved ? now : null;
+      return false;
+    }
+    return !this.#done && now - this.#since >= SET_ASIDE_AFTER_MS;
+  }
+
+  /** Set `id` aside; false if it was, or once all were taken back. The wait starts again. */
+  add(id: string): boolean {
+    this.#since = null;
+    if (this.#done || this.#ids.has(id)) return false;
+    this.#ids.add(id);
+    return true;
+  }
+
+  /** Playback went on before the levels changed: `id` counts again. */
+  undo(id: string): void {
+    this.#ids.delete(id);
+  }
+
+  /** No other rendition verifies: offer them all again, and set none aside from now on. */
+  takeBack(): void {
+    this.#ids.clear();
+    this.#done = true;
+  }
+
+  /** `ids` without those set aside. */
+  left(ids: readonly string[]): string[] {
+    return ids.filter((id) => !this.#ids.has(id));
+  }
+}
