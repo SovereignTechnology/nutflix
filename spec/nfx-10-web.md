@@ -929,9 +929,16 @@ no allowed rendition named in `whole` has verified: none is named so (a video wh
 are gone, played from its viewers), or the peers that name one answered `busy` or failed
 throughout. Which segments each peer holds then comes from p2p-media-loader's announcements
 in the stream room, and a segment no peer holds is waited for, or rescued where the page may
-(below). A peer whose `have` names a rendition and then answers `missing` for its playlist
-or init has its `have` ignored for the rest of the session. A `have` orders peers and
-selects levels; it never makes a page trust a byte.
+(below). `whole` is a claim until segments are announced: once the play has waited 8 s for a
+segment of a rendition offered as whole, one that no connected peer announces and that the
+page may not rescue, the page takes every `have` that names the rendition in `whole` as
+naming it in `part`, for the rest of the session. It picks its levels again by the rules
+above and, when they change, plays on from where it waited, first with a level whose next
+segment a connected peer announces. So a rendition named in `whole` whose segments nobody
+gives keeps the ones named in `part` out for 8 s at most, and each rendition is taken down
+once. A peer whose `have` names a rendition and then answers `missing` for its playlist or
+init has its `have` ignored for the rest of the session. A `have` orders peers and selects
+levels; it never makes a page trust a byte.
 
 **Starting from a manifest.** A page that holds a video's signed manifest, verified (NFX-02
 §4), and signals over Nostr:
