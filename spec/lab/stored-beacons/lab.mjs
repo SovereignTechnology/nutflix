@@ -10,6 +10,18 @@ export const NS = 'nfx:lab-stored-beacons:1'; // NFX-01 §2's custom form; no cl
 export const KIND_STORED = 30464; // the stored beacon 0115 proposes
 export const KIND_BEACON = 20464; // the ephemeral beacon, NFX-03
 
+// The eight general relays 0115's M3 names; nothing here writes to any other public relay.
+export const PUBLIC_RELAYS = [
+  'wss://relay.primal.net',
+  'wss://relay.ditto.pub',
+  'wss://relay.damus.io',
+  'wss://nos.lol',
+  'wss://nostr.mom',
+  'wss://offchain.pub',
+  'wss://relay.nostr.net',
+  'wss://relay.snort.social',
+];
+
 export const unix = () => Math.floor(Date.now() / 1000);
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -265,7 +277,7 @@ export class Relay {
         this.#subs.delete(a);
         this.#send(['CLOSE', a]);
         s.done({ eose: true });
-      } else if (s) s.eose = true;
+      } else if (s) s.onEose?.();
     } else if (type === 'CLOSED') {
       const msg = String(b ?? '');
       this.closedSubs.push({ at: unix(), sub: a, msg });
@@ -323,9 +335,9 @@ export class Relay {
   }
 
   // A REQ kept open after EOSE: onEvent gets every event, stored or live. Returns a closer.
-  subscribe(filter, onEvent) {
+  subscribe(filter, onEvent, onEose) {
     const id = `s${++this.#n}`;
-    this.#subs.set(id, { live: true, onEvent, done: () => {} });
+    this.#subs.set(id, { live: true, onEvent, onEose, done: () => {} });
     this.#send(['REQ', id, filter]);
     return () => {
       this.#subs.delete(id);

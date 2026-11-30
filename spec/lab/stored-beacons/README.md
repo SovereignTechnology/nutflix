@@ -11,6 +11,7 @@ every start).
 | `lab.mjs` | keys, events, the lab beacon content, a relay client, NIP-11 |
 | `m1.sh` | M1: builds four relays in a disposable VM, starts them on loopback, runs `m1.mjs`, then rehearses `m3.mjs` against them |
 | `m1.mjs` | M1's checks, against any relays given on the command line |
+| `reads.mjs` | read only: do filtered and unfiltered `REQ`s for kind 20464 agree, side by side, on M3's relays |
 | `m3.mjs` | M3: the public run, within the maintainer's bounds |
 
 Every record is kind 30464 as 0115 §2 shapes it, in the namespace `nfx:lab-stored-beacons:1`,
@@ -45,7 +46,9 @@ configuration but for the port and data directory, and checks each at once:
   (`M1_FLOOD` changes the number): whether 0115 §5's `authors` filter still returns the
   creator's record, how fast, and how many a filter without it returns.
 
-Each result is one line, `M1 <relay> <check> <json>`, and a summary follows. `m1.mjs` runs
+Each result is one line, `M1 <relay> <check> <json>`, and a summary follows. A relay that does
+not build or start, and a check that throws, fail the run: read the `result:` line at the end
+(`4 of 4 relays measured`), not only the exit status. `m1.mjs` runs
 against any relay URLs, `node m1.mjs <name>=<ws url>...`, so another implementation can be
 added without the build script.
 
@@ -60,9 +63,10 @@ bounded in the code:
 - on each relay, writing stops at its first refusal: an `OK false`, no `OK` within 15 s, a
   `CLOSED`, a `NOTICE`, or a disconnect (a `CLOSED` or a rate-limit `NOTICE` stops reading
   too). The other relays carry on;
-- before the first write it reads every relay, and stops if any already holds a record in
-  the namespace (an earlier run's); `--not-after <unix time>` refuses to start writing later
-  than that, so a job that is retried late writes nothing;
+- before the first write it reads every relay, by namespace and by kind alone, and stops if
+  any already holds a record in the namespace (an earlier run's). A relay that does not
+  answer the read by namespace completely gets no writes. `--not-after <unix time>` refuses to start writing later than
+  that, so a job that is retried late writes nothing;
 - no NIP-09 deletion: each `d`'s last write is an L = 60 replacement (0115 §4).
 
 The schedule, in seconds from the first write (46 minutes):
@@ -74,9 +78,12 @@ The schedule, in seconds from the first write (46 minutes):
 | 2050 | 2650 | the same 64 at 20 writes a minute; each video's last write in this phase, the final 64, is its L = 60 replacement |
 | 2650 | 2782 | one 16 KiB record, L = 60, then the last polls |
 
-After each round it asks every relay by `authors`, by `#n` and by `#d` (8 at a time) and
-checks one record per `d`, the newest one the relay accepted, and whether expired records
-come back. The stop writes sit inside the 20-a-minute phase because the bound of about 600
+After each round it asks every relay by `authors`, by `#n`, by `#d` (8 at a time) and, for one
+video, by 0115 §5's two reader filters, all at the same time on one connection. It checks one
+record per `d`, the newest one the relay had accepted before the `REQ`, whether expired records
+come back, and whether the filters agree: one filter's empty answer is never read alone. The
+probe's polls ask by `#d`, `authors` and `#n` the same way. The number of events sent to each
+relay is printed every 30 s and on SIGTERM, so a run that dies still says what it wrote. The stop writes sit inside the 20-a-minute phase because the bound of about 600
 events a relay leaves no room for 64 more after it.
 
 ```sh
@@ -85,7 +92,9 @@ node spec/lab/stored-beacons/m3.mjs --go --not-after $(( $(date +%s) + 600 ))
 
 Run it in a VM with steady network access for about 50 minutes, not from a workstation, and
 never twice: the pre-check stops a second run while the first one's records are still held,
-but a relay that has already purged them cannot tell.
+but a relay that has already purged them cannot tell. Never let a job runner retry it.
+
+`node reads.mjs` publishes nothing. It can run at any time.
 
 `m3.mjs --lab ws://127.0.0.1:<port>,... --speed 30` runs the same code against loopback relays
 30 times faster; `m1.sh` does that after M1 as a rehearsal. Its timings mean nothing; its

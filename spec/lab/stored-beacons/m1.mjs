@@ -175,12 +175,13 @@ async function flood(url, F) {
   const t0 = Date.now();
   const results = new Array(F.evs.length);
   let next = 0;
-  const window = 100;
+  let refusedInARow = 0; // a relay that refuses everything is not sent all 10,000
   await Promise.all(
-    Array.from({ length: window }, async () => {
-      while (next < F.evs.length && c.open) {
+    Array.from({ length: 100 }, async () => {
+      while (next < F.evs.length && c.open && refusedInARow < 300 && Date.now() - t0 < 600000) {
         const i = next++;
         results[i] = await c.publish(F.evs[i], 30000);
+        refusedInARow = results[i].ok === true ? 0 : refusedInARow + 1;
       }
     }),
   );
@@ -213,12 +214,14 @@ async function flood(url, F) {
   return r;
 }
 
+let failures = 0;
 async function guard(name, check, fn) {
   try {
     const r = await fn();
     out(name, check, r);
     return r;
   } catch (e) {
+    failures++;
     const r = { error: String(e.message ?? e) };
     out(name, check, r);
     return r;
@@ -268,11 +271,11 @@ async function main() {
       ].join(' '),
     );
   }
-  console.log(`M1 end ${new Date().toISOString()}`);
+  console.log(`M1 end ${new Date().toISOString()} relays=${relays.length} failed_checks=${failures}`);
 }
 
 main().then(
-  () => process.exit(0),
+  () => process.exit(failures ? 1 : 0),
   (e) => {
     console.error(`M1 failed: ${e.stack ?? e}`);
     process.exit(1);

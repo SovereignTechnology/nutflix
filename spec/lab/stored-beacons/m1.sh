@@ -27,6 +27,7 @@ apt-get update -qq >"$work/apt.log" 2>&1 &&
 node --version
 
 relays=()
+missing=0 # a relay that does not build or start fails the run
 wait_port() { # <port>: up to 60 s for a listener
   for _ in $(seq 60); do (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null && return 0; sleep 1; done
   return 1
@@ -78,18 +79,20 @@ EOF
 
 nfxd() { # <port>
   log "nfxd: build from this checkout ($(git -C "$repo" rev-parse --short HEAD 2>/dev/null || echo snapshot))"
-  (cd "$repo" && cargo build -q -p nfxd) >"$work/nfxd.build.log" 2>&1 ||
+  export CARGO_TARGET_DIR="$repo/target/lab/nfxd"
+  (cd "$repo/crates" && cargo build -q --locked -p nfxd) >"$work/nfxd.build.log" 2>&1 ||
     { tail -30 "$work/nfxd.build.log"; log "nfxd: build FAILED"; return 1; }
+  unset CARGO_TARGET_DIR
   mkdir -p "$work/nfxd-store"
-  ("$repo/target/debug/nfxd" run --store "$work/nfxd-store" --embed-relay "127.0.0.1:$1" \
+  ("$repo/target/lab/nfxd/debug/nfxd" run --store "$work/nfxd-store" --embed-relay "127.0.0.1:$1" \
     --namespace nfx:lab-stored-beacons:1 >"$work/nfxd.log" 2>&1) &
   wait_port "$1" && relays+=("nfxd-embedded=ws://127.0.0.1:$1") || { tail -20 "$work/nfxd.log"; return 1; }
 }
 
-run_strfry "strfry-$STRFRY_RELEASE" "$STRFRY_RELEASE" 7771
-run_strfry "strfry-$STRFRY_HEAD" "$STRFRY_HEAD" 7772
-nostr_rs_relay 7773
-nfxd 7774
+run_strfry "strfry-$STRFRY_RELEASE" "$STRFRY_RELEASE" 7771 || missing=$((missing + 1))
+run_strfry "strfry-$STRFRY_HEAD" "$STRFRY_HEAD" 7772 || missing=$((missing + 1))
+nostr_rs_relay 7773 || missing=$((missing + 1))
+nfxd 7774 || missing=$((missing + 1))
 
 log "relays up: ${relays[*]}"
 [ "${#relays[@]}" -gt 0 ] || exit 1
@@ -105,4 +108,6 @@ if [ "${M1_REHEARSE_M3:-1}" = 1 ]; then
 fi
 log "relay logs: error lines"
 grep -h -i -E 'error|panic|fatal' "$work"/*.relay.log "$work/nfxd.log" 2>/dev/null | sort | uniq -c | sort -rn | head -20
+log "result: ${#relays[@]} of 4 relays measured, $missing missing, exit $((rc || missing ? 1 : 0))"
+[ "$missing" = 0 ] || rc=1
 exit $rc
