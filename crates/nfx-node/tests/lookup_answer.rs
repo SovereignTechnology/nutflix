@@ -210,12 +210,12 @@ async fn tells_stay_within_the_relays_share() {
     let now = tokio::time::Instant::now;
 
     // A first answer: the seeder has subscribed.
-    assert!(heard(&viewer, &a, 1, WAIT).await, "a first answer");
+    assert!(heard(&viewer, &a, WAIT).await, "a first answer");
 
     // No room left in the share: no tell.
     while share.tell(&url, now()) {}
     assert!(
-        !heard(&viewer, &a, 2, Duration::from_secs(4)).await,
+        !heard(&viewer, &a, Duration::from_secs(4)).await,
         "no tell without room"
     );
     server.abort();
@@ -281,7 +281,7 @@ async fn a_refused_tell_pauses_the_relay_for_beacons_too() {
     tokio::time::timeout(WAIT, async {
         loop {
             asked += 1;
-            let ask = lookup::ask(&[60 + asked; 32], &a, unix_now()).unwrap();
+            let ask = lookup::ask(&fresh_key(), &a, unix_now()).unwrap();
             let ask = ns::Event::from_json(serde_json::to_string(&ask).unwrap()).unwrap();
             relay.notify_event(ask);
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -295,10 +295,15 @@ async fn a_refused_tell_pauses_the_relay_for_beacons_too() {
     answerer.shutdown().await;
 }
 
-/// Ask for `a` as a key of its own per `n`, re-asking every 2 s as a viewer does, and say
+/// A key made for this run.
+fn fresh_key() -> [u8; 32] {
+    ns::Keys::generate().secret_key().to_secret_bytes()
+}
+
+/// Ask for `a` as a key of its own per call, re-asking every 2 s as a viewer does, and say
 /// whether a tell addressed to that key arrives within `within`.
-async fn heard(viewer: &ns::Client, a: &str, n: u8, within: Duration) -> bool {
-    let asker = [40 + n; 32];
+async fn heard(viewer: &ns::Client, a: &str, within: Duration) -> bool {
+    let asker = fresh_key();
     let first = lookup::ask(&asker, a, unix_now()).unwrap();
     let mut notes = viewer.notifications();
     viewer
