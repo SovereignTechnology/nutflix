@@ -117,13 +117,13 @@ every namespace, room key and manifest.
    rendition held whole verified (none is held whole, as for a video whose seeders are gone, played
    from its viewers; or the peers that hold it whole answered `busy` or failed throughout).
    p2p-media-loader's announcements then say which segments each peer holds, and a missing one is
-   waited for or rescued as the page may. `whole` is a claim until segments are announced: when the
-   play has waited 8 s for a segment of a rendition offered as whole, which no connected peer
-   announces and the page may not rescue, every `have` naming it in `whole` counts as `part` for
-   the session, the levels are picked again, and the play goes on, first with a level whose next
-   segment is announced. A peer whose `have` names a rendition and then answers `missing` for its
-   playlist or init has its `have` ignored for the session. A node usually holds its renditions
-   whole; a page holds what it has watched, in part, unless it keeps the video whole.
+   waited for or rescued as the page may. A `have` is a claim: a page that takes segments from peers
+   only and has waited 15 s (more than the 10 s between presences) with no byte from a peer sets the
+   rendition aside, each once, picks its levels again among the others and plays on from there; when
+   no other verifies it offers all again and waits. A rendition the viewer picked is waited for. A
+   peer whose `have` names a rendition and then answers `missing` for its playlist or init has its
+   `have` ignored for the session. A node usually holds its renditions whole; a page holds what it
+   has watched, in part, unless it keeps the video whole.
 4. **Bootstrap with only the manifest**: join the video room and offer to the peers met; `get` the
    hash list from one, hedge to another after 2 s; verify it; `list` the peers; `get` the master
    playlist and, for each allowed rendition (at most 32, six at a time shared as point 3 says, 8 s
@@ -257,17 +257,19 @@ every namespace, room key and manifest.
   real connection.
 - **Web library, unit**: the codec over the vectors; the requester (hello within 3 s, hedge at 2 s,
   give-up at 4 s, `missing` and `busy` move on, a mismatch drops the peer, late data after `cancel`
-  ignored); the levels (a rendition named in `whole` whose segments no peer announces is taken as
-  `part` after 8 s, and one named in `part` then plays); the tiers (`null` and deadlines fall
-  through, a provider's bytes are verified again, no "every source failed" before every tier has);
-  `open()` with no origin (accepted only with `manifestJson` and Nostr signaling; rejected at once
-  when WebRTC is blocked; `peers-only` never calls `fetch`).
-- **Browser end to end** (`web/player/e2e-no-origin.ts`): the test server serves the page and its WASM
-  and has no origin route at all from the first moment; an nfxd seeds over a stock relay. Asserts the
-  first frame, 20 s of play, levels equal to what nfxd holds, and no HTTP request but the page's own.
-  Then a second browser starts with nfxd stopped and takes its start-up files from the first. Then a
-  page with origins under `peers-then-https` against an nfxd without the file channel rescues after
-  the wait; and the previous library against the new nfxd plays as before.
+  ignored); the levels (a rendition no peer gives a byte of is set aside after 15 s, once, and taken
+  back when no other verifies); the tiers (`null` and deadlines fall through, a provider's bytes are
+  verified again, no "every source failed" before every tier has); `open()` with no origin (accepted
+  only with `manifestJson` and Nostr signaling; rejected at once when WebRTC is blocked;
+  `peers-only` never calls `fetch`).
+- **Browser end to end** (`web/player/e2e-no-origin.ts`): the test server serves the page and its
+  WASM and has no origin route at all from the first moment; an nfxd seeds over a stock relay.
+  Asserts the first frame, 20 s of play, levels equal to what nfxd holds, and no HTTP request but
+  the page's own. Then a second browser starts with nfxd stopped and takes its start-up files from
+  the first. Then a page with origins under `peers-then-https` against an nfxd without the file
+  channel rescues after the wait; and the previous library against the new nfxd plays as before. A
+  peer whose `have` lies (`whole` and `part` swapped, the `whole` ones' segments gone): the page
+  sets them aside and plays the one named in `part`.
 - **NAT matrix** (`web/player/e2e-nat/run.sh`): a cell `nfxd-browser-no-origin` (no origin from the
   first moment) and a cell in which browser B starts from browser A with no nfxd.
 - **Drill**: the site's playback proof run with the network's public seeder and its domain unreachable,

@@ -918,27 +918,28 @@ has failed a file, it offers to more peers of the video room (§6.9) and waits f
 or 10 s, whichever comes first, before it tries again.
 
 **Which levels.** `have` does for peers what an `https` endpoint's `renditions` and an
-origin's answers do for origins (§1, NFX-03 §5). A page looks only at the renditions it may
-offer: its allowed levels. It offers a level for an allowed rendition that a connected
-peer's `have` names in `whole`, and only once that rendition's media playlist and init have
-verified, from any peer. It probes the allowed renditions named only in `part` too, beside
-those named in `whole`, within the same 8 s (step 3 below): as two queues, three probes at a
-time each (six for one when the other is empty), so renditions named in `whole` whose probes
-stall never keep the others from being probed. It offers them, on the same condition, when
-no allowed rendition named in `whole` has verified: none is named so (a video whose seeders
-are gone, played from its viewers), or the peers that name one answered `busy` or failed
-throughout. Which segments each peer holds then comes from p2p-media-loader's announcements
-in the stream room, and a segment no peer holds is waited for, or rescued where the page may
-(below). `whole` is a claim until segments are announced: once the play has waited 8 s for a
-segment of a rendition offered as whole, one that no connected peer announces and that the
-page may not rescue, the page takes every `have` that names the rendition in `whole` as
-naming it in `part`, for the rest of the session. It picks its levels again by the rules
-above and, when they change, plays on from where it waited, first with a level whose next
-segment a connected peer announces. So a rendition named in `whole` whose segments nobody
-gives keeps the ones named in `part` out for 8 s at most, and each rendition is taken down
-once. A peer whose `have` names a rendition and then answers `missing` for its playlist or
-init has its `have` ignored for the rest of the session. A `have` orders peers and selects
-levels; it never makes a page trust a byte.
+origin's answers do for origins (§1, NFX-03 §5). A page looks only at the renditions it
+may offer: its allowed levels. It offers a level for an allowed rendition that a connected
+peer's `have` names in `whole`, and only once that rendition's media playlist and init
+have verified, from any peer. It probes the allowed renditions named only in `part` too,
+beside those named in `whole`, within the same 8 s (step 3 below): as two queues, three
+probes at a time each (six for one when the other is empty), so renditions named in
+`whole` whose probes stall never keep the others from being probed. It offers them, on the
+same condition, when no allowed rendition named in `whole` has verified: none is named so
+(a video whose seeders are gone, played from its viewers), or the peers that name one
+answered `busy` or failed throughout. Which segments each peer holds then comes from
+p2p-media-loader's announcements in the stream room, and a segment no peer holds is waited
+for, or rescued where the page may (below). A `have` is a claim, and the segments may
+still not come. A page that takes segments from peers only (a page with no origin always
+does) and that has waited 15 s for one, with no byte of any segment from a peer meanwhile,
+sets aside the rendition it waits for and picks its levels again by the rules above among
+the others, then plays on from where it waited. So the renditions named in `part` get
+their turn when no other named in `whole` verifies. A page sets each rendition aside at
+most once in a session; when no other verifies, it offers again all it had set aside and
+from then on waits. It waits for a rendition its viewer picked. A peer whose `have` names
+a rendition and then answers `missing` for its playlist or init has its `have` ignored for
+the rest of the session. A `have` orders peers and selects levels; it never makes a page
+trust a byte.
 
 **Starting from a manifest.** A page that holds a video's signed manifest, verified (NFX-02
 §4), and signals over Nostr:
