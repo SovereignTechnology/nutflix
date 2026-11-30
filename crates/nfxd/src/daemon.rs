@@ -310,12 +310,13 @@ pub struct Daemon {
 struct Shared {
     node: Arc<Node>,
     relays: Arc<Relays>,
-    /// Answers viewers' asks, unless `no_lookup`.
+    /// Answers viewers' asks, unless `no_lookup`, out of `share`.
     lookup: Option<Answerer>,
     /// This key's share of each relay (NFX-03 §7): how many beacons go where, and which
     /// relays asked it to slow down. nfxd cannot tell a scoped relay from a general one
-    /// yet, so every `--relay` gets the general relays' bound.
-    share: RelayShare,
+    /// yet, so every `--relay` gets the general relays' bound. The lookup answerer's tells
+    /// count against it too (NFX-17 §3).
+    share: Arc<RelayShare>,
     store: Arc<FsStore>,
     keys: Option<Keys>,
     pull: Arc<SwarmPull>,
@@ -1255,10 +1256,12 @@ impl Daemon {
                 relays,
             )));
         }
+        let share = Arc::new(RelayShare::new(Duration::from_secs(BEACON_TTL / 2), []));
         let lookup = match &cfg.keys {
-            Some(keys) if !cfg.no_lookup && !relays.is_empty() => {
-                Some(Answerer::start(&relays, keys.secret_key().to_secret_bytes()).await?)
-            }
+            Some(keys) if !cfg.no_lookup && !relays.is_empty() => Some(
+                Answerer::start(&relays, keys.secret_key().to_secret_bytes(), share.clone())
+                    .await?,
+            ),
             _ => None,
         };
         let classes = RelayClasses::new(cfg.relay_classifier.clone());
@@ -1343,7 +1346,7 @@ impl Daemon {
             bridged: Mutex::new(BTreeMap::new()),
             renditions: cfg.renditions.clone(),
             lookup: lookup.clone(),
-            share: RelayShare::new(Duration::from_secs(BEACON_TTL / 2), []),
+            share,
             deletion_check_every: cfg
                 .deletion_check_every
                 .unwrap_or(DELETION_CHECK_EVERY)
