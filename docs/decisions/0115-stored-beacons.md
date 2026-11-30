@@ -404,6 +404,109 @@ for M3.
 If M3 fails on the default relays, stored beacons still help on scoped relays, and option B or C
 (below) comes back.
 
+## Measured (M1 on 2026-11-27, rerun on 2026-11-30; M3 on 2026-11-30)
+
+The harness is branch `lab/stored-beacons-measure`, `spec/lab/stored-beacons/` (`m1.sh`, `m3.mjs`,
+README). M1 ran in a disposable VM against relays on loopback. M3 ran once, from a disposable VM
+on a hosting provider's network, not from a home connection. Nothing was published on 2026-11-27.
+M3's numbers come from that one run. What is guessed says inferred.
+
+### M1, four relays in the lab
+
+strfry 1.1.3, strfry master (4cd3cf6), nostr-rs-relay 0.9.0, and nfxd's embedded relay. The nfxd
+was built from this branch, whose `crates/` is that of 2119bea on main (crate version 0.1.4, not a
+release):
+
+| | strfry 1.1.3 and master | nostr-rs-relay 0.9.0 | nfxd embedded relay |
+|---|---|---|---|
+| kind 30464 accepted, newer replaces, subscriber gets the newer | yes | yes | no, `blocked: out of scope` |
+| older write | refused, `replaced: have newer event` | answered OK true, `duplicate: `, not stored | refused, out of scope |
+| expired on write | refused, `invalid: event expired` | refused, `invalid: The event has already expired` | refused, `blocked: event is expired` |
+| expired record returned for | 3.7 s; 5.6 s in the 2026-11-27 run | 0 s | not stored |
+| a 16,337-byte record | accepted, returned intact | accepted, returned intact | refused, out of scope |
+| kind 20464, TTL 120, to a new `REQ` | returned up to 305 s | not returned | accepted, not returned |
+| kind 20464, TTL 900, to a new `REQ` | still returned at 340 s, the last poll | not returned | refused, `TTL outside [60,120] s` |
+| 10,000 fresh-key records for one `a`; `authors` still finds the creator's | yes, about 33 s to write them | yes, about 200 s | not stored |
+
+nfxd's embedded relay refused every 30464 record with `blocked: out of scope`: that code does not
+admit the kind. This is a consequence for the implementation, the gap `MayAdmit.stored_beacons`
+fills, and not a finding about relays.
+The 2026-11-27 run measured the first two columns and reported success although nfxd had not
+built. The rerun fails when a relay is missing.
+
+### M3, public relays
+
+588 events were planned per relay (0115's schedule: 12.8 a minute for 30 minutes, 20 a minute for
+10, a probe and one 16 KiB record; at most 600), and each relay stopped at its first refusal. Every
+poll asked by `#d`, `authors` and `#n` at the same time on one connection, and the twelve polls of
+all the records also by §5's two reader filters. One record per `d` was expected.
+
+| relay | accepted | replaced | expired record still returned | first refusal (seconds into the run) |
+|---|---|---|---|---|
+| relay.primal.net | 588 of 588 | yes; no second or older version in any poll | up to 6 s | none |
+| relay.ditto.pub | 588 of 588; one OK said `duplicate: already have this event` | yes; no second or older version | not seen | none |
+| relay.nostr.net | 588 of 588 | yes; no second or older version | up to 32 s | none |
+| nos.lol | 61 of 62 | probe record only, yes | 3 s | `rate-limited: slow down matey`, 522 s in |
+| nostr.mom | 47 of 48 | probe record only, yes | 3 s | `rate-limited: slow down matey`, 456 s in |
+| offchain.pub | 29 of 30 | probe record only, yes | 3 s | `Policy violated and pubkey is not in our web of trust.`, 372 s in |
+| relay.damus.io | not measured | not measured | not measured | none: no connection in three tries (close code 1006) |
+| relay.snort.social | not measured | not measured | not measured | none: its own `NOTICE`, 10 s idle, before any write |
+
+relay.damus.io and relay.snort.social were sent no event. Neither refused a stored beacon, and
+neither counts as a failure or as a pass. Snort's notice is the harness's doing: it opened the
+write connection before the run started and left it idle.
+
+The three that refused did so in the 12.8-a-minute phase, each with 13 writes in the last 60 s, the
+refused one included. The limits of the test are one throwaway key with no history, and one
+address. A real seeder's key, or one a relay's web of trust knows, may be treated differently;
+that was not shown.
+
+**Expired records.** On the L = 120 s probe, polled every 5 s, nos.lol, nostr.mom and offchain.pub
+returned it 3 s after its expiration and not at 8 s; relay.nostr.net returned it at 29 s and not at
+33 s; primal and ditto no longer returned it at 3 s. At the end, with records expiring 3 s apart,
+primal returned one 6 s after its expiration, and relay.nostr.net some up to 32 s. So the resolution
+is 3 to 5 s. Why relay.nostr.net holds them longer is unknown.
+
+**What was left behind.** Writing stops at a refusal, so the three relays that refused kept L = 600
+records that never got their L = 60 replacement: 58 on nos.lol, 44 on nostr.mom and 26 on
+offchain.pub. From the schedule (the log does not print each `expiration`), they stayed valid for
+328 to 595 s after the stop on nos.lol, 394 to 595 s on nostr.mom and 478 to 595 s on offchain.pub.
+Consistent with that, the poll at 848 s returned all of them and the poll at 1148 s returned none,
+on all three. On the relays that finished, the last write of every `d` was an L = 60 replacement,
+and none of our records was returned at 2780 s.
+
+**Also seen.** The 16 KiB record (16,337 bytes) was accepted by the three relays that reached it;
+its return was not checked byte for byte there. One poll of ditto missed one live record, the same
+one by `authors` and by `#n`, while records were expiring 3 s apart: probably one within about a
+second of its expiry (inferred). Ditto's one `duplicate` answer means it already held an event we
+had sent it once, so something else had forwarded it, such as another relay (inferred). No filter
+pair disagreed on any relay.
+
+Just before the first write, a `REQ` for kind 20464 returned 11 beacons on relay.primal.net, aged
+6-306 s, and none on the six other relays that were read. Those reads cannot tell "none there" from
+"not kept".
+
+### Adoption criteria
+
+- **Default relays accept and replace at M3's rates with no refusal: pass** for relay.primal.net
+  and relay.ditto.pub, for one key and one address. Other general relays may not: the same 12.8 a
+  minute drew a `rate-limited:` from nos.lol and nostr.mom, and a web-of-trust refusal from
+  offchain.pub.
+- **Each returns an expired record for no more than 60 s: pass.** Primal up to 6 s, ditto not
+  seen. relay.nostr.net, up to 32 s, is not a default.
+- **M4 and M5: open.** They need the implementation, which isn't built.
+
+### Not settled
+
+- relay.damus.io and relay.snort.social are unmeasured. snort runs memlay, the only relay of the
+  eight that does not list NIP-40, so "Not known" items 3 and 5 stay open for such relays. Why
+  damus would not connect is unknown.
+- The rates nos.lol and nostr.mom would accept were not tried, nor whether offchain.pub takes a
+  known key. Whether their limits are per key, per address or per window is not known.
+- "Not known" item 6 (do indexers archive despite `expiration`) was not measured.
+- One run, one hour, one network; nothing was repeated.
+- M4 and M5 need the implementation. Until they pass, the Status above stays.
+
 ## Spec consequences
 
 Listed, not edited:
@@ -479,9 +582,18 @@ A sketch only.
   - `RelayShare` counts records as beacons.
   - A relay that reconnects gets every record again.
   - A stop sends the L = 60 replacements the share allows.
-  - 0114's two classes reuse the existing per-class signing.
+  - 0114's two classes reuse the existing per-class signing. The stored publish path splits its
+    relays with `RelayClasses::partition` and calls `classes.mark_private_only(id)` on every full
+    record (one that names private addresses) before sending it, as `Relays::publish_private`
+    does for kind 20464. The socket guard compares event ids, so it holds for any kind. It
+    matters more here: a private record that reaches a public relay is stored and returned to
+    any reader until it lapses (up to 900 s, longer where NIP-40 is not kept), so a leaked
+    stored record outlives a leaked ephemeral one.
   - `BeaconWatch` and `SwarmPull` read both kinds.
-  - `lookup.rs` (`Answerer`) and the relay's `seeder_lookup` are left as they are while parked.
+  - `lookup.rs` (`Answerer`) and the relay's `seeder_lookup` are left as they are while parked,
+    apart from nutflix #152 (an open draft on 2026-11-30): with it the answerer's tells draw on
+    `RelayShare`, and a `rate-limited:` or `blocked:` refusal pauses tells and beacons to that
+    relay. Stored records drawn from the same share then take that pause too.
 - **nfxd.**
   - `--embed-relay-stored-beacons` for the embedded relay, off by default like the other MAYs.
   - **The lookup answerer stays on by default** (the maintainer, 2026-11-27): a node with a key
