@@ -56,7 +56,7 @@ pub const MAX_PRIVATE_ONLY: usize = 16_384;
 /// this node's connections through [`ClassifyingTransport`] look like those of its other
 /// nostr-sdk clients (the lookup answerer, the mesh endpoint). A test fails when a nostr-sdk
 /// upgrade changes it.
-const USER_AGENT: &str = "nostr-sdk/0.45.6";
+const USER_AGENT: &str = "nostr-sdk/0.45.7";
 
 /// Who may read what is sent to a relay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
