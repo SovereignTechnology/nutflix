@@ -77,7 +77,7 @@ import {
   selectStun as selectStunServers,
   selectStunFallback as selectFallbackServers,
 } from './endpoints';
-import { MAX_RENDITIONS as LEVELS_MAX_RENDITIONS, checkRenditions, cutMaster, originOrder, sessionRenditions } from './levels';
+import { MAX_RENDITIONS as LEVELS_MAX_RENDITIONS, SetAside, checkRenditions, cutMaster, originOrder, sessionRenditions } from './levels';
 import {
   MAX_RELAYS as MESH_MAX_RELAYS,
   MAX_TRACKERS as MESH_MAX_TRACKERS,
@@ -316,6 +316,8 @@ function message(e: unknown): string {
 
 /** `HTMLMediaElement.HAVE_FUTURE_DATA`: below it the element cannot play on from where it is. */
 const HAVE_FUTURE_DATA = 3;
+/** How long a session that picks its levels again waits for a peer it has not asked yet. */
+const REPICK_PEER_WAIT_MS = 2000;
 /** Playback with nothing to play for this long, with peers first, is `waiting`. */
 const WAITING_AFTER_MS = 2000;
 
@@ -518,6 +520,8 @@ async function openFrom(
   const { files: tier } = early;
   let anchor: Anchor | null = null;
   let renditions: string[] = [];
+  // Levels picked again without the renditions set aside (§6.10), while peers alone deliver.
+  let repick: ((aside: SetAside) => Promise<string[] | null>) | null = null;
   const failures: string[] = [];
   const skip = (origin: string, why: string): void => {
     failures.push(`${origin}: ${why}`);
@@ -571,6 +575,15 @@ async function openFrom(
     new Map(list.renditions.map((r) => [r.playlist, r.id])),
   );
 
+  if (tier !== null) {
+    const stop = signal ?? new AbortController().signal;
+    repick = async (aside) => {
+      const here = anchor;
+      if (here === null) return null;
+      await tier.lookForPeers(REPICK_PEER_WAIT_MS, stop);
+      return peerLevels(here, tier, sources, keep, wanted, false, log, signal, aside);
+    };
+  }
   // Peers first (NFX-10 §6.10 "Which levels"): the renditions their `have` names, each once
   // its playlist and init have verified. The origins' only when no peer confirms one in the
   // 8 s, or (with no origin) when peers come: until then the page waits for them.
@@ -642,7 +655,7 @@ async function openFrom(
   if (signal?.aborted) throw abortError(signal);
   log(`hash list verified: ${anchor.size} files of ${anchor.video}${binding ? ' (bound to the manifest)' : ''}`);
   const levelRule = { renditions, preferStart: wanted !== null };
-  return start(el, anchor, { signaling, iceServers, autoplay, level, httpWindow, segmentSource, peerWaitMs, signal, ...levelRule, sources, keep, hasOrigin: origins.length > 0, ...early }, emit, log, silence);
+  return start(el, anchor, { signaling, iceServers, autoplay, level, httpWindow, segmentSource, peerWaitMs, signal, ...levelRule, repick, sources, keep, hasOrigin: origins.length > 0, ...early }, emit, log, silence);
 }
 
 /**
@@ -662,14 +675,16 @@ async function peerLevels(
   forever: boolean,
   log: (m: string) => void,
   signal: AbortSignal | undefined,
+  aside: SetAside | null = null,
 ): Promise<string[] | null> {
   const ids = loaded.renditions.map((r) => r.id);
+  const left = (list: string[]): string[] => (aside === null ? list : aside.left(list));
   const base = `${loaded.origin}/${loaded.root}/`;
   const stop = signal ?? new AbortController().signal;
   for (;;) {
     await files.haveFromAll(1_000, stop);
     if (signal?.aborted) throw abortError(signal);
-    const named = files.levels(sessionRenditions(ids, wanted, null));
+    const named = files.levels(left(sessionRenditions(ids, wanted, null)));
     const either = [...named.whole, ...named.part];
     if (either.length > 0) {
       const probe: Probe = async (id, probeSignal) => {
@@ -780,6 +795,8 @@ interface StartOptions {
   hasOrigin: boolean;
   /** Start on the first of `renditions` (the caller named them), unless `level` pins one. */
   preferStart: boolean;
+  /** Picks the levels again without those set aside (§6.10), or null: no file channel to ask. */
+  repick: ((aside: SetAside) => Promise<string[] | null>) | null;
   signaling: Signaling | null;
   iceServers: RTCIceServer[];
   autoplay: boolean;
@@ -821,13 +838,20 @@ function start(
   };
   // The playlists of the session's renditions: the master playlist is cut to their variants,
   // so hls.js (and the mesh, which reads hls.js's levels) never learns of another.
-  const allowed = new Set(o.renditions);
-  const keep = new Set(anchor.renditions.filter((r) => allowed.has(r.id)).map((r) => r.playlist));
+  let renditions = o.renditions;
+  let allowed = new Set<string>();
+  let keep = new Set<string>();
+  const offer = (ids: string[]): void => {
+    renditions = ids;
+    allowed = new Set(ids);
+    keep = new Set(anchor.renditions.filter((r) => allowed.has(r.id)).map((r) => r.playlist));
+  };
+  offer(o.renditions);
   const cut = (url: string, text: string): string => {
     try {
       const c = cutMaster(text, url, keep);
       if (c.kept === 0) throw new Error('the master playlist lists none of the allowed renditions');
-      log(`master playlist cut to ${c.kept} variant(s), for ${o.renditions.join(', ')}`);
+      log(`master playlist cut to ${c.kept} variant(s), for ${renditions.join(', ')}`);
       return c.text;
     } catch (e) {
       log(`master playlist refused: ${message(e)}`);
@@ -978,6 +1002,37 @@ function start(
   el.addEventListener('play', onPlay);
   el.addEventListener('pause', onPause);
   let waitTimer: ReturnType<typeof setInterval> | undefined;
+  let resuming = false;
+  let plays = 0;
+  const aside = new SetAside();
+  let repicking = false;
+  /**
+   * Give up on the rendition playback waits for (NFX-10 §6.10 "Which levels"): pick the levels
+   * again without it, and play on from here. A level the viewer pinned is waited for.
+   */
+  const setAside = async (stillStarved: () => boolean): Promise<void> => {
+    const id = levels[hls.loadLevel]?.id;
+    if (o.repick === null || id === undefined || !hls.autoLevelEnabled || !aside.add(id)) return;
+    log(`mesh: no peer gives segments of ${id}: looking for another rendition`);
+    let next = await o.repick(aside);
+    if (next === null) {
+      aside.takeBack();
+      next = await o.repick(aside);
+    }
+    if (dead) return;
+    if (!stillStarved() || !hls.autoLevelEnabled) {
+      aside.undo(id);
+      return;
+    }
+    if (next === null) return;
+    if (next.length === renditions.length && next.every((r) => allowed.has(r))) return;
+    offer(next);
+    levels = [];
+    resuming = true;
+    plays += 1;
+    hls.config.startPosition = el.currentTime;
+    hls.loadSource(`${anchor.origin}/${anchor.root}/master.m3u8`);
+  };
   if (mesh !== null) {
     const meshStats = mesh;
     let starvedSince: number | null = null;
@@ -986,6 +1041,14 @@ function start(
       // With HTTPS first the origin delivers what peers do not: there is no wait to report.
       const starved = meshStats.source !== 'https-first' && el.readyState < HAVE_FUTURE_DATA && !el.ended && intent.wanted;
       starvedSince = starved ? (starvedSince ?? performance.now()) : null;
+      if (meshStats.source === 'peers-only' && aside.stuck(starved, meshStats.bytes.p2p, performance.now()) && !repicking) {
+        repicking = true;
+        setAside(() => starvedSince !== null && meshStats.source === 'peers-only')
+          .catch((e: unknown) => log(`mesh: could not pick the levels again: ${message(e)}`))
+          .finally(() => {
+            repicking = false;
+          });
+      }
       const waiting = starvedSince !== null && performance.now() - starvedSince >= WAITING_AFTER_MS;
       if (waiting === meshStats.waiting) return;
       meshStats.waiting = waiting;
@@ -1011,16 +1074,24 @@ function start(
       return;
     }
     levels = d.levels.map((l, index) => ({ index, id: ids[index] ?? '', width: l.width, height: l.height, bitrate: l.bitrate }));
-    if (o.level !== undefined && o.level < d.levels.length) hls.currentLevel = o.level;
+    // Levels picked again: the element was asked to play, and the new MediaSource paused it.
+    const resume = resuming;
+    resuming = false;
+    // Only with the level choice on auto are levels picked again, so it stays on auto.
+    if (!resume && o.level !== undefined && o.level < d.levels.length) hls.currentLevel = o.level;
     else if (o.preferStart) {
       // The first of the caller's renditions that hls.js kept; ABR stays on (startLevel, not currentLevel).
-      const first = o.renditions.map((id) => ids.indexOf(id)).find((i) => i >= 0);
+      const first = renditions.map((id) => ids.indexOf(id)).find((i) => i >= 0);
       if (first !== undefined) hls.startLevel = first;
     }
     emit({ type: 'levels', levels: levels.map((l) => ({ ...l })) });
     log(`levels: ${levels.map((l) => `${l.id} (${l.height}p)`).join(' ')}`);
-    if (o.autoplay) {
+    if (o.autoplay || resume) {
+      plays += 1;
+      const mine = plays;
       el.play().catch((e: unknown) => {
+        // A reload for other levels ends the play it replaces (`AbortError`), and asks again.
+        if (mine !== plays) return;
         intent.refused();
         emit({ type: 'error', message: `play: ${String(e)}` });
       });

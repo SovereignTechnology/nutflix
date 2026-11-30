@@ -242,6 +242,20 @@ export class FileChannelProvider {
     return this.ready > 0;
   }
 
+  /**
+   * Look for peers while playing: offer to more of the video room (§6.9) and wait for a new one,
+   * at most `ms`. Its channels there may have closed idle since the start.
+   */
+  async lookForPeers(ms: number, signal: AbortSignal): Promise<void> {
+    this.#inFlight += 1; // what is wanted now is who holds the renditions
+    try {
+      this.#o.morePeers();
+      await this.#waitForPeer(ms, signal);
+    } finally {
+      this.#inFlight -= 1;
+    }
+  }
+
   /** Resolves when a new peer is ready, after `ms`, or when `signal` aborts. */
   waitForPeer(ms: number, signal: AbortSignal): Promise<void> {
     return this.#waitForPeer(ms, signal);

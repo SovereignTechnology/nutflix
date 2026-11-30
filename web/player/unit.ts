@@ -64,6 +64,8 @@ import { RelayStunBook } from './src/relay-stun';
 import { StunFallbackBook } from './src/stun-fallback';
 import {
   MAX_RENDITIONS,
+  SET_ASIDE_AFTER_MS,
+  SetAside,
   checkRenditions,
   contentHash,
   cutMaster,
@@ -594,6 +596,23 @@ eq('probeOrder: ids the list lacks are ignored', probeOrder(['720p'], ['4320p', 
   eq('probeOrder: the hinted ones survive the cap, in the caller order', probeOrder(many, ['r39', 'r38']).slice(0, 3), ['r38', 'r39', 'r0']);
 }
 
+// A rendition whose segments no peer gives is set aside, once (NFX-10 §6.10).
+{
+  const s = new SetAside();
+  const W = SET_ASIDE_AFTER_MS;
+  eq('set aside: starved from now', s.stuck(true, 0, 1_000), false);
+  eq('set aside: not yet', s.stuck(true, 0, 1_000 + W - 1), false);
+  eq('set aside: after the wait', s.stuck(true, 0, 1_000 + W), true);
+  eq('set aside: a byte from a peer starts the wait again', [s.stuck(true, 1, 1_000 + W), s.stuck(true, 1, 1_000 + 2 * W - 1), s.stuck(true, 1, 1_000 + 2 * W)], [false, false, true]);
+  eq('set aside: playing again ends the wait', [s.stuck(false, 1, 40_000), s.stuck(true, 1, 41_000), s.stuck(true, 1, 41_000 + W)], [false, false, true]);
+  eq('set aside: each once', [s.add('720p'), s.add('720p'), s.left(['720p', '480p'])], [true, false, ['480p']]);
+  eq('set aside: the wait starts again', [s.stuck(true, 1, 60_000), s.stuck(true, 1, 60_000 + W)], [false, true]);
+  s.undo('720p');
+  eq('set aside: undone', [s.left(['720p', '480p']), s.add('720p')], [['720p', '480p'], true]);
+  s.takeBack();
+  eq('set aside: taken back for good', [s.left(['720p', '480p']), s.add('480p'), s.stuck(true, 1, 90_000), s.stuck(true, 1, 90_000 + W)], [['720p', '480p'], false, false, false]);
+  eq('set aside: longer than the 10 s between presences', W > 10_000, true);
+}
 eq('every rendition, every one held', sessionRenditions(ladder, null, null), ladder);
 eq('the caller order', sessionRenditions(ladder, ['360p', '1080p'], null), ['360p', '1080p']);
 eq('cut to what the origin holds', sessionRenditions(ladder, ['360p', '1080p'], ['1080p', '720p']), ['1080p']);

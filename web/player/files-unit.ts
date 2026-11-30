@@ -235,12 +235,12 @@ class Server {
 
 // ---- FileChannelProvider --------------------------------------------------------------------
 const FAST = 100;
-const fast = {
-  now: () => performance.now() * FAST,
+const clockAt = (times: number) => ({
+  now: () => performance.now() * times,
   sleep: (ms: number, signal: AbortSignal) =>
     new Promise<void>((resolve) => {
       if (signal.aborted) return resolve();
-      const t = setTimeout(done, ms / FAST);
+      const t = setTimeout(done, ms / times);
       function done(): void {
         clearTimeout(t);
         signal.removeEventListener('abort', done);
@@ -248,7 +248,8 @@ const fast = {
       }
       signal.addEventListener('abort', done, { once: true });
     }),
-};
+});
+const fast = clockAt(FAST);
 const list = bytes(3000, 5);
 const root = sha(list);
 const init = bytes(400, 6);
@@ -305,7 +306,9 @@ const all = new Map([
 }
 {
   // A peer that sends nothing: another joins after 2 s, it is given up on after 4 s.
-  const prov = new FileChannelProvider({ root, ...fast, random: () => 0 });
+  // At 10 times, not 100: the 2 s window checked below is then 200 ms, which a busy host keeps.
+  const SLOWER = 10;
+  const prov = new FileChannelProvider({ root, ...clockAt(SLOWER), random: () => 0 });
   const quiet = serverFor(prov, 'quiet', all, { mode: 'silent' });
   await sleep(5);
   const t0 = performance.now();
@@ -313,7 +316,7 @@ const all = new Map([
   await sleep(5);
   serverFor(prov, 'late', all);
   const got = await p;
-  const fakeMs = (performance.now() - t0) * FAST;
+  const fakeMs = (performance.now() - t0) * SLOWER;
   eq('provider: a second peer joins the stalled request', got === null ? null : sha(got), sha(init));
   eq('provider: after about 2 s, not 4', fakeMs >= 1500 && fakeMs < 4000, true);
   eq('provider: the stalled request is cancelled', quiet.cancels, 1);
