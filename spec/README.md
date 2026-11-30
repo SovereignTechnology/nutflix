@@ -136,9 +136,10 @@ the repository license. Rationale and full context: `docs/decisions/0006-*` (f).
   `hyperdht` endpoint. No frozen document changes: NFX-03 §4 already defines a seeder of some
   renditions.
 - 2026-11-27 — **nothing is frozen before nfx 0.10.0.** NFX-01 to NFX-06 return from Frozen
-  (M0, M1) to Draft; no text in them changes with this entry. Decided by the maintainer
-  (sovtech): the network is still the testnet, three amendments in two weeks showed the
-  freeze was early, and the open findings against NFX-05, -06, -10 and -11 are edits to make,
-  not exceptions to record. From here until 0.10.0 a change to any document is an edit in
-  place with a line in its changelog and a regenerated vector where it touches one. At 0.10.0
-  the documents that are ready are frozen again, and NFX-01 §4's gate applies from then.
+  (M0, M1) to Draft; no text in them changes with this entry. The maintainer's decision
+  (sovtech). Where things stood that day: the network is the testnet, NFX-04 had been amended
+  in place three times between 2026-11-18 and 2026-11-24 as exceptions to the freeze, and
+  findings were open against NFX-05, -06, -10 and -11. From here until 0.10.0 a change to
+  any document is an edit in place with a line in its changelog and a regenerated vector
+  where it touches one. At 0.10.0 the documents that are ready are frozen again, and NFX-01
+  §4's gate applies from then.
