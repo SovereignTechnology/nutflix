@@ -2,8 +2,8 @@
 //!
 //! It makes itself non-dumpable, so no other process of this user can read its memory
 //! through `ptrace` or `/proc/<pid>/mem`, and takes no new privileges, so nothing it starts
-//! can gain any through a setuid file. Both are inherited by the own node it starts (the
-//! dumpable flag is reset on exec, and the node sets its own).
+//! can gain any through a setuid file. The own node it starts inherits `no_new_privs`, but
+//! not the dumpable flag, which exec resets: `nfxd` does not set its own yet.
 //!
 //! A file and network sandbox (Landlock) comes in a later change; until then the window
 //! says so on its Overview.
