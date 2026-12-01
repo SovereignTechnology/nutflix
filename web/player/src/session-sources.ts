@@ -47,7 +47,9 @@ export interface FileProvider {
   declines?(want: FileWant): boolean;
   /**
    * The file's bytes, which `verify` has accepted, or null when it does not hold them or cannot
-   * get them: never a throw for that. Stops, with null, when `signal` aborts.
+   * get them: never a throw for that. Stops, with null, when `signal` aborts, and settles in a
+   * time it bounds itself: a round that failed in every tier ends, and is tried again, when the
+   * last of them has said so.
    */
   get(want: FileWant, verify: (bytes: Uint8Array) => boolean, signal: AbortSignal): Promise<Uint8Array | null>;
   /** Told of the file's bytes, verified, when another tier (`source`) delivered them. */
@@ -311,11 +313,6 @@ export class SessionSources {
     return got;
   }
 
-  /** Whether HTTP has a source left to ask: one not out for the session. */
-  #httpChance(): boolean {
-    return this.set.list(this.#env.now()).some((s) => !s.bad);
-  }
-
   /** Every tier, again and again (after `ALL_FAILED_WAIT_MS`), until one delivers; with `once`, a single round. */
   async #tiered(
     want: FileWant,
@@ -348,8 +345,8 @@ export class SessionSources {
   }
 
   /**
-   * One round over the tiers: each provider that does not decline, then HTTP if a source is
-   * left. A tier starts when the one before it answers null or reaches its deadline; the first
+   * One round over the tiers: each provider that does not decline, then HTTP if a source can be
+   * asked now. A tier starts when the one before it answers null or reaches its deadline; the first
    * bytes that verify win and stop the rest. Null when every tier has failed.
    */
   #round(
@@ -368,7 +365,7 @@ export class SessionSources {
         return false;
       }
     });
-    const tiers: (FileProvider | null)[] = [...providers, ...(this.#httpChance() ? [null] : [])];
+    const tiers: (FileProvider | null)[] = [...providers, ...(this.set.any(spec.rendition, env.now()) ? [null] : [])];
     if (tiers.length === 0) return Promise.resolve(null);
     const ctl = new AbortController();
     return new Promise<FetchResult | null>((resolve, reject) => {

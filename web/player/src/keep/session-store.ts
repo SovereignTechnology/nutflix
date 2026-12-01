@@ -28,6 +28,8 @@ import type { Keeper, PutResult } from './store';
 
 /** How long the keep tier is waited for before the next tier starts too. */
 export const KEEP_DEADLINE_MS = 1_500;
+/** How long a read of the keep tier may take altogether: past it the store counts as not holding the file. */
+export const KEEP_GIVE_UP_MS = 10_000;
 /** NFX-18 §2.1's minimum: 60 s by default, never below 30 s but on a loopback page (tests). */
 export const DEFAULT_MINIMUM_S = 60;
 export const MIN_MINIMUM_S = 30;
@@ -62,6 +64,9 @@ export interface KeepSessionOptions {
   onState?: (state: KeepState, why?: string) => void;
   /** ms of a clock that goes on while a tab is throttled (default `performance.now`). */
   now?: () => number;
+  /** Tests: `KEEP_DEADLINE_MS` and `KEEP_GIVE_UP_MS`. */
+  deadlineMs?: number;
+  giveUpMs?: number;
 }
 
 /** What the verified hash list says the session needs to know. */
@@ -122,7 +127,8 @@ export function playlistLayout(text: string): { init: string | null; segments: s
 
 export class KeepSession implements FileProvider {
   readonly name = 'keep:';
-  readonly deadlineMs = KEEP_DEADLINE_MS;
+  readonly deadlineMs: number;
+  readonly #giveUpMs: number;
   readonly #keeper: Keeper;
   readonly #root: string;
   readonly #minimum: number;
@@ -177,6 +183,8 @@ export class KeepSession implements FileProvider {
     this.#log = o.log ?? (() => {});
     this.#onState = o.onState ?? (() => {});
     this.#now = o.now ?? (() => performance.now());
+    this.deadlineMs = o.deadlineMs ?? KEEP_DEADLINE_MS;
+    this.#giveUpMs = o.giveUpMs ?? KEEP_GIVE_UP_MS;
   }
 
   /** Read what the store holds of the video, and mark it as playing (never evicted while it plays). */
@@ -234,6 +242,24 @@ export class KeepSession implements FileProvider {
     layout.segments.forEach((sha, index) => {
       if (!this.#at.has(sha)) this.#at.set(sha, { rendition, index });
     });
+    if (this.#held.includes(rendition)) this.#setHeld(this.#held);
+  }
+
+  /** Every file NFX-18 §1 names for a rendition whose playlist is known; none otherwise. */
+  #members(id: string): string[] {
+    const lay = this.#layout.get(id);
+    return lay === undefined ? [] : [...this.#shared, ...(lay.init === null ? [] : [lay.init]), ...lay.segments];
+  }
+
+  /** The renditions the store says it holds whole: each file of theirs is in it, whichever tab wrote it. */
+  #setHeld(ids: string[]): void {
+    const more = ids.filter((id) => !this.#held.includes(id));
+    this.#held = ids;
+    for (const id of ids) for (const m of this.#members(id)) this.#stored.add(m);
+    for (const id of more) {
+      const swarm = this.swarmOf(id);
+      if (swarm !== null) for (const s of this.#storages) s.changed(swarm);
+    }
   }
 
   /**
@@ -293,12 +319,14 @@ export class KeepSession implements FileProvider {
     this.#pending.clear();
     this.#pendingBytes = 0;
     for (const p of pending) this.#write(p);
-    for (const s of this.#storages) for (const it of s.items()) this.#write({ sha256: it.sha256, bytes: it.bytes, role: 'segment' });
+    for (const s of this.#storages) for (const it of s.items()) if (!this.#stored.has(it.sha256)) this.#write({ sha256: it.sha256, bytes: it.bytes, role: 'segment' });
   }
 
   /** A file the session fetched: written when keeping, held in RAM before the minimum. */
   #arrived(p: Pending): void {
-    if (this.#closed || this.#stored.has(p.sha256) || this.#queued.has(p.sha256)) return;
+    // One the store has too is offered to it again: another tier won the file, so the store's
+    // copy may be gone (a read still under way finds out). It is `already` when it is there.
+    if (this.#closed || this.#queued.has(p.sha256)) return;
     if (this.#state === 'keeping' && this.#video !== null) {
       this.#write(p);
       return;
@@ -308,7 +336,7 @@ export class KeepSession implements FileProvider {
     if (this.#pendingBytes + p.bytes.byteLength > PENDING_MAX_BYTES) {
       if (!this.#pendingFull) this.#log(`keep: over ${PENDING_MAX_BYTES / BYTES_PER_MIB} MiB held before the minimum; later files are not kept`);
       this.#pendingFull = true;
-      this.#leftOut.add(p.sha256);
+      if (!this.#stored.has(p.sha256)) this.#leftOut.add(p.sha256);
       return;
     }
     this.#pending.set(p.sha256, p);
@@ -321,17 +349,16 @@ export class KeepSession implements FileProvider {
     const out: { id: string; members: string[] }[] = [];
     for (const id of ids) {
       if (this.#held.includes(id)) continue;
-      const lay = this.#layout.get(id);
-      if (!lay) continue;
+      const members = this.#members(id);
       // The put decides from the store itself: another tab may have written the rest.
-      out.push({ id, members: [...this.#shared, ...(lay.init === null ? [] : [lay.init]), ...lay.segments] });
+      if (members.length > 0) out.push({ id, members });
     }
     return out;
   }
 
   #write(p: Pending): void {
     const video = this.#video;
-    if (video === null || this.#stored.has(p.sha256) || this.#queued.has(p.sha256)) return;
+    if (video === null || this.#queued.has(p.sha256)) return;
     this.#queued.add(p.sha256);
     const rendition = p.role === 'init' || p.role === 'segment' ? (this.#at.get(p.sha256)?.rendition ?? null) : null;
     void this.#keeper
@@ -365,7 +392,7 @@ export class KeepSession implements FileProvider {
             case 'already':
               this.#stored.add(p.sha256);
               this.#leftOut.delete(p.sha256);
-              this.#held = r.renditions.filter((x) => x.state === 'held').map((x) => x.id);
+              this.#setHeld(r.renditions.filter((x) => x.state === 'held').map((x) => x.id));
               if (r.kind === 'stored') {
                 this.#written += 1;
                 this.#writtenBytes += p.bytes.byteLength;
@@ -432,6 +459,41 @@ export class KeepSession implements FileProvider {
     }
   }
 
+  /**
+   * The playlists of `renditions` the store holds (their text), each with the init it names when
+   * the store holds that too (its sha256): for the probes of `open()`, read before any origin is
+   * asked, and within `deadlineMs` altogether, so no origin has less time to answer for it.
+   */
+  async startFiles(renditions: readonly { id: string; playlist: string }[], signal?: AbortSignal): Promise<Map<string, { text: string; init: string | null }>> {
+    const out = new Map<string, { text: string; init: string | null }>();
+    const late = new AbortController();
+    const stop = (): void => late.abort();
+    if (signal?.aborted) return out;
+    signal?.addEventListener('abort', stop, { once: true });
+    const timer = setTimeout(stop, this.deadlineMs);
+    const read = (sha: string): Promise<Uint8Array | null> => until(this.readFile(sha, undefined, late.signal), late.signal);
+    try {
+      await Promise.all(
+        renditions.map(async ({ id, playlist }) => {
+          const bytes = await read(playlist);
+          if (bytes === null) return;
+          let text: string;
+          try {
+            text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+          } catch {
+            return;
+          }
+          const { init } = playlistLayout(text);
+          out.set(id, { text, init: init !== null && (await read(init)) !== null ? init : null });
+        }),
+      );
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', stop);
+    }
+    return out;
+  }
+
   /** A file the store no longer holds (gone, or `refused`: it did not verify): fetched again, and its renditions not held. */
   #lost(sha: string, refused: boolean): void {
     this.#stored.delete(sha);
@@ -443,9 +505,7 @@ export class KeepSession implements FileProvider {
     const at = this.#at.get(sha);
     this.#held = at === undefined ? [] : this.#held.filter((id) => id !== at.rendition);
     void this.#keeper.video(this.#root).then(
-      (v) => {
-        this.#held = v === null ? [] : v.renditions.filter((r) => r.state === 'held').map((r) => r.id);
-      },
+      (v) => this.#setHeld(v === null ? [] : v.renditions.filter((r) => r.state === 'held').map((r) => r.id)),
       () => {},
     );
   }
@@ -456,16 +516,12 @@ export class KeepSession implements FileProvider {
     if (this.#closed || signal.aborted) return null;
     const ram = this.#pending.get(want.sha256)?.bytes ?? this.#inStorages(want.sha256);
     if (ram && verify(ram)) return ram;
-    return until(this.readFile(want.sha256, verify, signal), signal);
+    return this.readWithin(want.sha256, verify, this.#giveUpMs, signal);
   }
 
   delivered(want: FileWant, bytes: Uint8Array, _source: string): void {
     // With the mesh, segments come through the engine's storage instead.
     if (want.role === 'segment' && this.meshOn) return;
-    // Another tier won this file, so the store did not serve it in time: its copy may be gone
-    // (a read still repairing it), and it is offered to the store again; one still there is
-    // `already`, and held again.
-    this.#stored.delete(want.sha256);
     this.#arrived({ sha256: want.sha256, bytes, role: want.role });
   }
 
@@ -525,9 +581,6 @@ export class KeepSession implements FileProvider {
 
   /** A segment the engine stored, verified as one of the session's playlists': held before the minimum, written after. */
   segmentStored(sha: string, bytes: Uint8Array): void {
-    // As `delivered`: a copy the engine had to fetch is one the store did not serve, which a read
-    // still under way may find gone; offered again, `already` when it is there.
-    this.#stored.delete(sha);
     this.#arrived({ sha256: sha, bytes, role: 'segment' });
   }
 
@@ -600,6 +653,14 @@ export class KeepSegmentStorage implements SegmentStorage {
   #secondary: StreamConfig | null = null;
   #cb: ((streamSwarmId: string) => void) | undefined;
   #strays = 0;
+  /** Reads of the store that did not answer in time, and have not yet. */
+  #overdue = 0;
+  /**
+   * No segment of the store's is said to be here: the engine's queue skips a segment that is,
+   * and so would wait for good for the one whose read was handed on. Until the engine next asks
+   * for a segment with no read overdue.
+   */
+  #diskOff = false;
 
   constructor(keep: KeepSession) {
     this.#keep = keep;
@@ -617,6 +678,12 @@ export class KeepSegmentStorage implements SegmentStorage {
 
   onSegmentRequested(): void {
     this.#requested = true;
+    if (this.#overdue === 0) this.#diskOff = false;
+  }
+
+  /** Other segments of `streamSwarmId` are here now: to be announced. */
+  changed(streamSwarmId: string): void {
+    this.#cb?.(streamSwarmId);
   }
 
   async storeSegment(
@@ -655,7 +722,20 @@ export class KeepSegmentStorage implements SegmentStorage {
     if (it) return it.data;
     const sha = this.#keep.shaAt(streamSwarmId, segmentId);
     if (sha === null || !this.#keep.onDisk(sha)) return undefined;
-    const bytes = await this.#keep.readFile(sha);
+    const late = new AbortController();
+    const read = this.#keep.readFile(sha, undefined, late.signal);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const bytes = await Promise.race([read, new Promise<'late'>((r) => (timer = setTimeout(() => r('late'), this.#keep.deadlineMs)))]);
+    clearTimeout(timer);
+    if (bytes === 'late') {
+      // To the network now, the store's copy left as it is: it may only be slow.
+      late.abort();
+      if (!this.#diskOff) this.#keep.note(`keep: a stored segment was not read within ${this.#keep.deadlineMs} ms; the network meanwhile`);
+      this.#diskOff = true;
+      this.#overdue += 1;
+      void read.finally(() => (this.#overdue -= 1));
+      return undefined;
+    }
     if (bytes === null) {
       // Gone, or did not verify: no longer held, and fetched as any missing segment.
       this.#cb?.(streamSwarmId);
@@ -676,7 +756,7 @@ export class KeepSegmentStorage implements SegmentStorage {
   hasSegment(_swarmId: string, streamSwarmId: string, segmentId: number): boolean {
     if (this.#items.has(`${streamSwarmId}|${segmentId}`)) return true;
     const sha = this.#keep.shaAt(streamSwarmId, segmentId);
-    return sha !== null && this.#keep.onDisk(sha);
+    return sha !== null && !this.#diskOff && this.#keep.onDisk(sha);
   }
 
   getStoredSegmentIds(_swarmId: string, streamSwarmId: string): number[] {

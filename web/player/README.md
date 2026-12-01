@@ -90,10 +90,12 @@ await store.remove(root); // everything of one video
   without playback waiting for it. Nothing is fetched over HTTPS for keeping. Until the
   minimum at most 256 MiB is held in memory: files past that are not kept by this play
   (`leftOut` counts them) unless it fetches them again after the minimum.
-- **Removing** a video ends keeping it for the sessions that play it (state `removed`): in
-  this tab every one, in the origin's other tabs each that has written anything of it or
-  found it kept when it started. A session that starts later keeps it as any other. Nothing
-  that says a video was removed is left in the store.
+- **Removing** a video ends keeping it for the sessions that play it: in this tab every one,
+  in the origin's other tabs each that has written anything of it or found it kept when it
+  started. Such a session writes nothing more of it, and says `removed` when it next has
+  something to write (one that has nothing more to write goes on saying `keeping`). A session
+  that starts later keeps it as any other. Nothing that says a video was removed is left in
+  the store.
 - **Replaying.** The keep store is the first place a session asks for every file, before
   the network: the hash list, the playlists, the init and, with or without a mesh, the
   segments. A rendition whose playlist and init the store holds is offered whatever the
@@ -110,6 +112,8 @@ await store.remove(root); // everything of one video
   unchanged), the store behind it. Only segments in RAM, and those of renditions the store
   holds whole, are announced to peers. Seeding kept videos outside a play is not part of
   this version.
+- A page without Web Locks (one that is not served over HTTPS or from loopback) cannot keep:
+  `openKeepStore()` rejects, because its tabs could not tell each other what they play.
 - A page that keeps must tell its user, before it seeds, what NFX-18 §6 says; keeping alone
   shares nothing.
 

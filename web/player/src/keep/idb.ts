@@ -112,6 +112,11 @@ export function openIdbBackend(name: string = KEEP_DB): Promise<KeepBackend> {
   });
 }
 
+/** Whether the page can tell its other tabs what it plays (Web Locks: a secure page). */
+export function canTellTabs(): boolean {
+  return locks() !== null;
+}
+
 function locks(): LockManager | null {
   return typeof navigator !== 'undefined' && 'locks' in navigator && navigator.locks ? navigator.locks : null;
 }
@@ -124,7 +129,8 @@ function locks(): LockManager | null {
  */
 export async function claimRoots(roots: readonly string[]): Promise<Claim> {
   const l = locks();
-  if (l === null) return { held: new Set(roots), release: () => {} };
+  // Nothing says whether another tab plays them: none is taken.
+  if (l === null) return { held: new Set(), release: () => {} };
   const held = new Set<string>();
   const releases: (() => void)[] = [];
   for (const root of roots) {
@@ -148,12 +154,11 @@ export async function claimRoots(roots: readonly string[]): Promise<Claim> {
 
 /**
  * Hold `root` as playing (a shared Web Lock) until `release`. `granted` is true once the lock
- * is held, false if the request fails. Without Web Locks there is no other tab to tell, and
- * it is true at once.
+ * is held, false if the request fails or the page has no Web Locks.
  */
 export function holdPlaying(root: string): Hold {
   const l = locks();
-  if (l === null) return { granted: Promise.resolve(true), release: () => {} };
+  if (l === null) return { granted: Promise.resolve(false), release: () => {} };
   let release!: () => void;
   const until = new Promise<void>((r) => (release = r));
   let granted!: (held: boolean) => void;

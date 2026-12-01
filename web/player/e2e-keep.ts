@@ -83,7 +83,13 @@ function start(cmd: string, args: string[], waitFor: RegExp[]): Promise<{ matche
 
 function listen(server: Server): Promise<number> {
   servers.push(server);
-  return new Promise((ok) => server.listen(0, '127.0.0.1', () => ok((server.address() as AddressInfo).port)));
+  return new Promise((ok, fail) => {
+    server.once('error', fail);
+    server.listen(0, '127.0.0.1', () => {
+      server.off('error', fail);
+      ok((server.address() as AddressInfo).port);
+    });
+  });
 }
 
 async function pageServer(): Promise<string> {
@@ -399,6 +405,7 @@ async function main(): Promise<void> {
         g.log().some((x) => !x.refused) ? 'the gate let a request through' : '',
         r.v.rejected.length !== 0 ? `rejected ${JSON.stringify(r.v.rejected)}` : '',
         (r.v.mesh?.rejected ?? []).length !== 0 ? `mesh rejected ${JSON.stringify(r.v.mesh?.rejected)}` : '',
+        name === 'replay, no mesh' && r.v.mesh !== null ? 'a mesh in the run without one' : '',
         name === 'replay, mesh' && r.v.mesh?.segments?.http !== 0 ? `${r.v.mesh?.segments?.http} segments over HTTP` : '',
         ...r.consoles,
       ], res);

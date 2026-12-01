@@ -24,6 +24,7 @@ import { createHash } from 'node:crypto';
 import type { CommonCoreConfig, StreamConfig } from 'p2p-media-loader-core';
 
 import { ALL_FAILED_WAIT_MS } from './src/fetcher';
+import { canTellTabs, claimRoots, holdPlaying } from './src/keep/idb';
 import { KeepSession, PENDING_MAX_BYTES, type PlayClockElement, playlistLayout } from './src/keep/session-store';
 import { type KeepBackend, type KeepTx, Keeper, STORES, type StoreName } from './src/keep/store';
 import { type FileProvider, type FileWant, SessionSources, type SourcesEnv } from './src/session-sources';
@@ -52,7 +53,10 @@ const flush = async (): Promise<void> => {
   for (let i = 0; i < 30; i++) await new Promise((r) => setImmediate(r));
 };
 
-/** IndexedDB's semantics, in memory: a transaction's writes land together when it ends, or not at all. */
+/**
+ * IndexedDB's semantics, in memory: a transaction's writes land together when it ends, or not
+ * at all, and transactions run one after another (IndexedDB's overlapping ones do).
+ */
 class MemBackend implements KeepBackend {
   readonly data = new Map<StoreName, Map<string, unknown>>(STORES.map((s) => [s, new Map()]));
   /** Fail the put that matches (an injected error, as a quota error would be). */
@@ -62,8 +66,15 @@ class MemBackend implements KeepBackend {
   transactions = 0;
   /** How often every value of a store was read. */
   scans = 0;
+  #tail: Promise<unknown> = Promise.resolve();
 
-  async run<T>(stores: readonly StoreName[], mode: 'readonly' | 'readwrite', fn: (tx: KeepTx) => Promise<T>): Promise<T> {
+  run<T>(stores: readonly StoreName[], mode: 'readonly' | 'readwrite', fn: (tx: KeepTx) => Promise<T>): Promise<T> {
+    const r = this.#tail.then(() => this.#one(stores, mode, fn));
+    this.#tail = r.catch(() => {});
+    return r;
+  }
+
+  async #one<T>(stores: readonly StoreName[], mode: 'readonly' | 'readwrite', fn: (tx: KeepTx) => Promise<T>): Promise<T> {
     this.transactions += 1;
     if (this.hold !== null) await this.hold;
     const work = new Map(stores.map((s) => [s, new Map(this.data.get(s))]));
@@ -238,7 +249,9 @@ async function storeChecks(): Promise<void> {
   const tampered = await keeper.read(v.root, v.segShas[0]!);
   eq('store: a tampered file is refused', [tampered.bytes, tampered.refused], [null, true]);
   eq('store: and dropped, entry and bytes', [be.data.get('bytes')!.has(k), be.data.get('files')!.has(k)], [false, false]);
-  eq('store: no file left, no video left', [be.count('videos'), await keeper.usage()], [0, 0]);
+  eq('store: no file left: the record stays, holding nothing', [(await keeper.list()).map((x) => [x.root, x.files, x.bytes]), await keeper.usage()], [[[v.root, 0, 0]], 0]);
+  await keeper.remove(v.root);
+  eq('store: until it is removed', be.count('videos'), 0);
 
   // Eviction at the cap: watched-only, least recently played first, never playing or downloaded.
   const fill = async (label: string, at: number, reason: 'watched' | 'downloaded' = 'watched'): Promise<string> => {
@@ -410,6 +423,40 @@ async function storeChecks(): Promise<void> {
   const third = await putT(tabs[1], 2, null);
   eq('tabs: a session that started after it keeps, under a new id', [third.kind, third.kind === 'stored' && third.gen !== genA], ['stored', true]);
   eq('tabs: and the older one still writes nothing, the record being another', [(await putT(tabs[0], 1, genA)).kind, bt.count('files')], ['removed', 1]);
+
+  // Two tabs that fill the store at once: the one that finds less room than it looked at looks again.
+  const bg = new MemBackend();
+  const claims: string[] = [];
+  const full = [0, 1].map(() => new Keeper(bg, 16_000, { sha256: sha, now: () => 5_000, claim: async (rs) => (claims.push(...rs), { held: new Set(rs), release: () => {} }) })) as [Keeper, Keeper];
+  const bytesOf = (label: string, n: number) => ({ root: video(label).root, video: label, b: blob(label, n) });
+  const putG = (k: Keeper, x: { root: string; video: string; b: Uint8Array }) => k.put({ root: x.root, video: x.video, sha256: sha(x.b), role: 'segment', rendition: '360p', bytes: x.b, reason: 'watched' });
+  const idle = bytesOf('g-idle', 10_000);
+  await putG(new Keeper(bg, 16_000, { sha256: sha, now: () => 1_000 }), idle);
+  const both = await Promise.all([putG(full[0], bytesOf('g-a', 4_000)), putG(full[1], bytesOf('g-b', 4_000))]);
+  eq('tabs: both at once: both stored, the idle video gone', [both.map((r) => r.kind), (await full[0].list()).some((x) => x.root === idle.root), claims], [['stored', 'stored'], false, [idle.root]]);
+  // And full is full: nothing to take is not looked for again and again.
+  const bq = new MemBackend();
+  const kq = new Keeper(bq, 16_000, { sha256: sha, now: () => 5_000, claim: async () => ({ held: new Set<string>(), release: () => {} }) });
+  await putG(kq, idle);
+  const txBefore = bq.transactions;
+  eq('tabs: full when the store it looked at has no room', [(await putG(kq, bytesOf('g-c', 8_000))).kind, bq.transactions - txBefore], ['full', 2]);
+
+  // When a video was played last never goes back: a touch another tab overtook, and a write.
+  const bu = new MemBackend();
+  const late = new Keeper(bu, 1 << 20, { sha256: sha, now: () => 100 });
+  const newer = new Keeper(bu, 1 << 20, { sha256: sha, now: () => 200 });
+  const ub = bytesOf('used', 500);
+  const ub2 = { ...ub, b: blob('used2', 500) };
+  await putG(newer, ub);
+  await late.touch(ub.root);
+  await putG(late, ub2);
+  eq('tabs: an older touch or write leaves the newer time', (await late.list()).map((x) => x.playedAt), [200]);
+
+  // A page without Web Locks takes nothing and is never heard.
+  const nav = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  Object.defineProperty(globalThis, 'navigator', { value: {}, configurable: true });
+  eq('no Web Locks: nothing can be told, nothing is taken, no hold is granted', [canTellTabs(), (await claimRoots([ub.root])).held.size, await holdPlaying(ub.root).granted], [false, 0, false]);
+  if (nav) Object.defineProperty(globalThis, 'navigator', nav);
 
   // Held is recorded in the commit that completes the rendition, and only then.
   const kh = new Keeper(new MemBackend(), 1 << 20, { sha256: sha, now: () => now.t });
@@ -652,8 +699,8 @@ async function sessionChecks(): Promise<void> {
 }
 
 /** A session over `keeper` that has learnt `v`, its clock driven by hand. */
-async function sessionOf(keeper: Keeper, v: ReturnType<typeof video>, minimumSeconds: number, clock: { t: number }) {
-  const s = new KeepSession({ keeper, root: v.root, minimumSeconds, sha256: sha, now: () => clock.t });
+async function sessionOf(keeper: Keeper, v: ReturnType<typeof video>, minimumSeconds: number, clock: { t: number }, limits: { deadlineMs?: number; giveUpMs?: number } = {}) {
+  const s = new KeepSession({ keeper, root: v.root, minimumSeconds, sha256: sha, now: () => clock.t, ...limits });
   await s.start();
   s.learnList(v.list);
   s.learnPlaylist(new TextDecoder().decode(v.playlist), '360p');
@@ -742,6 +789,7 @@ async function reviewChecks(): Promise<void> {
     // A write already queued when the damaged copy goes: no removal for it either.
     s.delivered(want(v.root, v.segShas[1]!, 'segment', 'm4s', '360p'), v.segs[1]!, 'https://o.test');
     eq('damaged: refused', await damaged, null);
+    eq('damaged: counted', s.stats().refused, 1);
     await flush();
     s.delivered(want(v.root, v.segShas[0]!, 'segment', 'm4s', '360p'), v.segs[0]!, 'https://o.test');
     await k.idle();
@@ -759,11 +807,38 @@ async function reviewChecks(): Promise<void> {
     await k.idle();
     await flush();
     be.data.get('bytes')!.delete(`${v.root}/${v.segShas[0]}`);
-    eq('gone: a miss, and the record with it', [await s.readFile(v.segShas[0]!), be.count('videos')], [null, 0]);
+    eq('gone: a miss, the entry with it, the record not', [await s.readFile(v.segShas[0]!), be.count('files'), be.count('videos')], [null, 0, 1]);
     s.delivered(want(v.root, v.segShas[0]!, 'segment', 'm4s', '360p'), v.segs[0]!, 'https://o.test');
     await k.idle();
     await flush();
     eq('gone: stored again, the session still keeps', [s.stats().state, (await k.storedShas(v.root)).size], ['keeping', 1]);
+    s.close();
+  }
+  {
+    // Another tab drops the only, damaged file: no removal for this one either.
+    const be = new MemBackend();
+    const a = new Keeper(be, 1 << 24, { sha256: sha, now: () => 1 });
+    const b = new Keeper(be, 1 << 24, { sha256: sha, now: () => 1 });
+    const { s, el } = await sessionOf(a, v, 1, { t: 0 });
+    el.play(2);
+    s.delivered(want(v.root, v.segShas[0]!, 'segment', 'm4s', '360p'), v.segs[0]!, 'https://o.test');
+    await a.idle();
+    await flush();
+    be.data.get('bytes')!.delete(`${v.root}/${v.segShas[0]}`);
+    eq('dropped elsewhere: the other tab finds it gone', (await b.read(v.root, v.segShas[0]!)).bytes, null);
+    s.delivered(want(v.root, v.segShas[1]!, 'segment', 'm4s', '360p'), v.segs[1]!, 'https://o.test');
+    await a.idle();
+    await flush();
+    eq('dropped elsewhere: this one keeps on', [s.stats().state, be.count('files')], ['keeping', 1]);
+    // This tab drops it, the other keeps the video again and then removes it: that is a removal.
+    be.data.get('bytes')!.delete(`${v.root}/${v.segShas[1]}`);
+    eq('dropped here: gone', await s.readFile(v.segShas[1]!), null);
+    await store(b, v.segs[2]!);
+    await b.remove(v.root);
+    s.delivered(want(v.root, v.segShas[3]!, 'segment', 'm4s', '360p'), v.segs[3]!, 'https://o.test');
+    await a.idle();
+    await flush();
+    eq('dropped here, then removed elsewhere: nothing more is written', [s.stats().state, be.count('files'), be.count('videos')], ['removed', 0, 0]);
     s.close();
   }
   {
@@ -789,6 +864,39 @@ async function reviewChecks(): Promise<void> {
     await k.idle();
     await flush();
     eq('held: the store decides, not what the session wrote', s.stats().held, ['360p']);
+    const st = s.segmentStorage();
+    await st.initialize(core, stream, stream);
+    eq('held: the other session\'s segments are announced', st.getStoredSegmentIds(v.root, v.swarm), [0, 1, 2, 3]);
+    const read = await Promise.all([1, 2].map((i) => st.getSegmentData(v.root, v.swarm, i)));
+    eq('held: and read', read.map((b) => (b === undefined ? null : sha(new Uint8Array(b)))), [v.segShas[1], v.segShas[2]]);
+    s.close();
+  }
+  {
+    // The engine hears of it when a rendition turns held: the segments of other sessions are to be announced.
+    const be = new MemBackend();
+    const k = new Keeper(be, 1 << 24, { sha256: sha, now: () => 1 });
+    for (const b of [v.hashList, v.master, v.playlist, v.segs[0]!, v.segs[1]!, v.segs[2]!, v.segs[3]!]) await store(k, b);
+    const { s, el } = await sessionOf(k, v, 1, { t: 0 });
+    const st = s.segmentStorage();
+    await st.initialize(core, stream, stream);
+    const told: string[] = [];
+    st.setSegmentChangeCallback((id) => told.push(id));
+    el.play(2);
+    eq('held: not yet, the init is missing', [st.getStoredSegmentIds(v.root, v.swarm), told], [[], []]);
+    s.delivered(want(v.root, v.initSha, 'init', 'mp4', '360p'), v.init, 'https://o.test');
+    await k.idle();
+    await flush();
+    eq('held: the engine is told, and has them', [told, st.getStoredSegmentIds(v.root, v.swarm)], [[v.swarm], [0, 1, 2, 3]]);
+    s.close();
+  }
+  {
+    // A copy in the store that another tier beat stays known: the next request reads it.
+    const be = new MemBackend();
+    const k = new Keeper(be, 1 << 24, { sha256: sha, now: () => 1 });
+    for (const b of every) await store(k, b);
+    const { s } = await sessionOf(k, v, 60, { t: 0 });
+    s.delivered(want(v.root, v.segShas[0]!, 'segment', 'm4s', '360p'), new Uint8Array(PENDING_MAX_BYTES + 1), 'https://o.test');
+    eq('slow copy: still read, with no room in memory for the other', [sha((await s.readFile(v.segShas[0]!)) ?? ''), s.stats().leftOut], [v.segShas[0], 0]);
     s.close();
   }
   {
@@ -837,7 +945,7 @@ async function reviewChecks(): Promise<void> {
     const be = new MemBackend();
     const k = new Keeper(be, 1 << 24, { sha256: sha, now: () => 1 });
     for (const b of every) await store(k, b);
-    const { s } = await sessionOf(k, v, 1, { t: 0 });
+    const { s } = await sessionOf(k, v, 1, { t: 0 }, { giveUpMs: 60 });
     const w = want(v.root, v.initSha, 'init', 'mp4', '360p');
     const off = new AbortController();
     off.abort();
@@ -852,6 +960,7 @@ async function reviewChecks(): Promise<void> {
     const from0 = s.stats().fromStore;
     eq('abort: while the disk is slow: null at once', await s.get(w, () => true, abortSoon(20)), null);
     eq('stall: a read waited for so long and no longer', await s.readWithin(v.initSha, () => true, 20), null);
+    eq('stall: the keep tier gives up by itself', await s.get(w, () => true, new AbortController().signal), null);
     be.hold = null;
     open();
     await flush();
@@ -877,13 +986,78 @@ async function reviewChecks(): Promise<void> {
     await st.storeSegment(v.root, v.swarm, 1, v.segs[1]!.slice().buffer, 4, 8, 'main', false);
     be.hold = null;
     open();
-    eq('repair: the read finds nothing', await reading, null);
+    eq('repair: the read that found nothing gets the engine\'s copy', sha((await reading) ?? ''), v.segShas[1]);
+    eq('repair: and the segment is still on disk', s.onDisk(v.segShas[1]!), true);
     await k.idle();
     await flush();
     await k.idle();
     await flush();
     eq('repair: the engine\'s copy is in the store, the rendition held', [be.data.get('bytes')!.has(`${v.root}/${v.segShas[1]}`), s.stats().held], [true, ['360p']]);
     s.close();
+  }
+}
+
+/** A stored segment the disk is slow to give, and the start files of `open()`'s probes. */
+async function stallChecks(): Promise<void> {
+  const v = video('stall');
+  const role = (b: Uint8Array): 'hashlist' | 'playlist-master' | 'playlist' | 'init' | 'segment' =>
+    b === v.hashList ? 'hashlist' : b === v.master ? 'playlist-master' : b === v.playlist ? 'playlist' : b === v.init ? 'init' : 'segment';
+  const all = [v.hashList, v.master, v.playlist, v.init, ...v.segs];
+  const members = [v.root, v.masterSha, v.playlistSha, v.initSha, ...v.segShas];
+  const filled = async (files: Uint8Array[] = all): Promise<[MemBackend, Keeper]> => {
+    const be = new MemBackend();
+    const k = new Keeper(be, 1 << 24, { sha256: sha, now: () => 1 });
+    for (const b of files) await k.put({ root: v.root, video: v.list.video, sha256: sha(b), role: role(b), rendition: role(b) === 'init' || role(b) === 'segment' ? '360p' : null, bytes: b, reason: 'watched', completes: [{ id: '360p', members }] });
+    return [be, k];
+  };
+  {
+    const [be, k] = await filled();
+    const { s } = await sessionOf(k, v, 60, { t: 0 }, { deadlineMs: 30 });
+    const st = s.segmentStorage();
+    await st.initialize(core, stream, stream);
+    st.setSegmentChangeCallback(() => {});
+    const has = () => [0, 1].map((i) => st.hasSegment(v.root, v.swarm, i));
+    st.onSegmentRequested(v.root, v.swarm, 0, 0, 4, 'main', false);
+    eq('slow disk: the segments are here', has(), [true, true]);
+    let open: () => void = () => {};
+    be.hold = new Promise<void>((r) => (open = r));
+    eq('slow disk: a read that does not answer in time is handed on', await st.getSegmentData(v.root, v.swarm, 0), undefined);
+    // The engine's queue takes only segments the storage does not have.
+    eq('slow disk: so the engine may fetch it, and the ones after it', has(), [false, false]);
+    st.onSegmentRequested(v.root, v.swarm, 1, 4, 8, 'main', false);
+    eq('slow disk: still, while the read is overdue', has(), [false, false]);
+    be.hold = null;
+    open();
+    await flush();
+    eq('slow disk: and until the engine next asks (a request handed on is not skipped)', has(), [false, false]);
+    st.onSegmentRequested(v.root, v.swarm, 1, 4, 8, 'main', false);
+    const got = await st.getSegmentData(v.root, v.swarm, 1);
+    eq('slow disk: then the store is asked again; nothing was lost', [has(), got === undefined ? null : sha(new Uint8Array(got)), s.stats().held, s.stats().refused], [[true, true], v.segShas[1], ['360p'], 0]);
+    eq('slow disk: the late bytes were not counted as given', s.stats().fromStore, 1);
+    s.close();
+  }
+  {
+    // The probes' files: the text of a playlist held here, with its init when that is too.
+    const [be, k] = await filled();
+    const { s } = await sessionOf(k, v, 60, { t: 0 }, { deadlineMs: 30 });
+    const asked = [{ id: '360p', playlist: v.playlistSha }, { id: '720p', playlist: 'f'.repeat(64) }];
+    const here = await s.startFiles(asked);
+    eq('start files: what the store holds', [[...here.keys()], here.get('360p')?.text === new TextDecoder().decode(v.playlist), here.get('360p')?.init], [['360p'], true, v.initSha]);
+    let open: () => void = () => {};
+    be.hold = new Promise<void>((r) => (open = r));
+    const t0 = performance.now();
+    eq('start files: a store that does not answer holds nothing, in one deadline', [(await s.startFiles(asked)).size, performance.now() - t0 < 1_000], [0, true]);
+    be.hold = null;
+    open();
+    await flush();
+    const off = new AbortController();
+    off.abort();
+    eq('start files: none once aborted', (await s.startFiles(asked, off.signal)).size, 0);
+    s.close();
+    const [, k2] = await filled([v.hashList, v.master, v.playlist, ...v.segs]);
+    const two = await sessionOf(k2, v, 60, { t: 0 });
+    eq('start files: a playlist without its init', (await two.s.startFiles(asked)).get('360p')?.init, null);
+    two.s.close();
   }
 }
 
@@ -1050,6 +1224,17 @@ async function tierChecks(): Promise<void> {
     eq('tiers: timed from the request, the wait between rounds included', (r.done()?.firstByteMs ?? 0) >= ALL_FAILED_WAIT_MS, true);
   }
   {
+    // An origin that rests after its strikes cannot be asked: the provider is told it is the last chance.
+    const c = new Clock();
+    const log: string[] = [];
+    const asked: string[] = [];
+    const { src } = setup([provider('file-channel:', c, log, { deadlineMs: 500, after: 2_000, answer: v.init })], ['https://o.test'], c, asked);
+    for (let i = 0; i < 2; i++) src.set.outcome('https://o.test', { kind: 'error' }, c.t);
+    const r = settle(src.get(initPath, okInit));
+    await c.advance(3_000);
+    eq('tiers: a resting origin leaves the provider the last chance', [r.done()?.source, log, asked], ['file-channel:', ['file-channel:@0 last'], []]);
+  }
+  {
     // An abort stops every tier.
     const c = new Clock();
     const log: string[] = [];
@@ -1079,6 +1264,7 @@ async function tierChecks(): Promise<void> {
 await storeChecks();
 await sessionChecks();
 await reviewChecks();
+await stallChecks();
 await tierChecks();
 console.log(`keep: ${ran - bad}/${ran} passed`);
 process.exit(bad === 0 ? 0 : 1);

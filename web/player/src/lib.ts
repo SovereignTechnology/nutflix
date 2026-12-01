@@ -98,8 +98,8 @@ import { MAX_REMOTE_CANDIDATES as SDP_MAX_REMOTE_CANDIDATES, filterRemoteSdp as 
 import { NostrSignaler } from './signal-nostr';
 import { StunFallbackBook } from './stun-fallback';
 import { resolveManifest as resolveOverRelays, watchEndpoints as watchBeacons } from './resolve';
-import { claimRoots, holdPlaying, openIdbBackend } from './keep/idb';
-import { DEFAULT_MINIMUM_S, KEEP_DEADLINE_MS, KeepSession, MAX_MINIMUM_S, MIN_MINIMUM_S } from './keep/session-store';
+import { canTellTabs, claimRoots, holdPlaying, openIdbBackend } from './keep/idb';
+import { DEFAULT_MINIMUM_S, KeepSession, MAX_MINIMUM_S, MIN_MINIMUM_S } from './keep/session-store';
 import { DEFAULT_CAP_BYTES, Keeper, MIN_CAP_BYTES } from './keep/store';
 import { contentHash } from './levels';
 import { SessionSources, bufferedAhead } from './session-sources';
@@ -255,6 +255,8 @@ export async function init(options: InitOptions = {}): Promise<void> {
 export async function openKeepStore(options: KeepStoreOptions = {}): Promise<KeepStore> {
   const cap = options.capBytes ?? DEFAULT_CAP_BYTES;
   if (!(Number.isSafeInteger(cap) && cap >= MIN_CAP_BYTES)) throw new TypeError(`nfx: capBytes must be a whole number of bytes, at least ${MIN_CAP_BYTES}`);
+  // Two tabs that cannot tell each other what they play would delete from under each other.
+  if (!canTellTabs()) throw new Error('nfx: keeping needs Web Locks, which a browser gives to secure pages only');
   await loadWasm();
   const backend = await openIdbBackend();
   return new Keeper(backend, cap, { sha256: sha256Hex, now: () => Date.now(), claim: claimRoots, hold: holdPlaying });
@@ -470,6 +472,8 @@ async function openWith(
     files,
     renditions: list.renditions.map((r) => ({ id: r.id, playlist: r.playlist, swarm: list.streamSwarmId(`/${root}/${r.playlist}.m3u8`) ?? null })),
   });
+  const here = keep === null ? new Map<string, { text: string; init: string | null }>() : await keep.startFiles(list.renditions, signal);
+  if (signal?.aborted) throw abortError(signal);
   // A hash list from the keep store names no origin that delivered it.
   const fromHttp = sources.isProvider(delivered) ? null : delivered;
 
@@ -488,7 +492,7 @@ async function openWith(
     let picked: Selection;
     // A rendition whose playlist and init the keep store holds is held here, whatever the origin answers.
     const local = new Set<string>();
-    const probe = initProbe(loaded, keep, local);
+    const probe = initProbe(loaded, keep, here, local);
     try {
       // A RangeError (an id the hash list lacks) ends open(), before any probe: every
       // origin serves the same list.
@@ -531,31 +535,22 @@ async function openWith(
  * under `<origin>/<root>/`: the playlist's content name, and the init's, read from bytes
  * that verified.
  *
- * With `keep`, each of the two comes from the keep store when it holds it, verified, and
- * from the origin otherwise: a rendition both come from the store for is held here (added to
- * `local`, NFX-10 §7.3); one the origin served either for is the origin's answer.
+ * `here` is what the keep store holds of the two (`KeepSession.startFiles`), the rest comes
+ * from the origin: a rendition both come from the store for is held here (added to `local`,
+ * NFX-10 §7.3); one the origin served either for is the origin's answer.
  */
 /** `<sha256>.<ext>`: a content name (NFX-05 §3), with no path, query or fragment. */
 const CONTENT_NAME = /^[0-9a-f]{64}\.[0-9A-Za-z]{1,8}$/;
 
-function initProbe(anchor: Anchor, keep: KeepSession | null = null, local: Set<string> = new Set()): Probe {
+function initProbe(anchor: Anchor, keep: KeepSession | null, here: ReadonlyMap<string, { text: string; init: string | null }>, local: Set<string>): Probe {
   const base = `${anchor.origin}/${anchor.root}/`;
-  const decode = (bytes: Uint8Array): string | null => {
-    try {
-      return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-    } catch {
-      return null;
-    }
-  };
   return async (id, signal) => {
     const r = anchor.renditions.find((x) => x.id === id);
     if (r === undefined) throw new Error('not a rendition of the hash list');
     const playlistUrl = `${base}${r.playlist}.m3u8`;
-    // Waited for no longer than the keep tier is: a read that does not settle leaves time to ask HTTP.
-    const kept = keep === null ? null : await keep.readWithin(r.playlist, verifies(anchor, playlistUrl), KEEP_DEADLINE_MS, signal);
-    let text = kept === null ? null : decode(kept);
-    const playlistHere = text !== null;
-    if (text === null) {
+    const kept = here.get(id);
+    let text = kept?.text;
+    if (text === undefined) {
       try {
         const bytes = await anchor.fetchChecked(playlistUrl, Math.min(r.playlistSize ?? MAX_HASH_LIST_BYTES, MAX_HASH_LIST_BYTES), signal);
         text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
@@ -569,9 +564,8 @@ function initProbe(anchor: Anchor, keep: KeepSession | null = null, local: Set<s
     const init = initUrl(text, playlistUrl);
     if (init === null || !init.startsWith(base) || !CONTENT_NAME.test(init.slice(base.length))) throw new Error('its playlist names no init');
     anchor.expected(init); // throws for a file the hash list does not name
-    const initSha = keep === null ? null : contentHash(init);
-    if (keep !== null && initSha !== null && (await keep.readWithin(initSha, verifies(anchor, init), KEEP_DEADLINE_MS, signal)) !== null) {
-      if (playlistHere) local.add(id);
+    if (kept !== undefined && kept.init !== null && kept.init === contentHash(init)) {
+      local.add(id);
       return 200;
     }
     return probeStatus((url, req) => fetch(url, req), init, signal);

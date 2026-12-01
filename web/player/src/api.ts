@@ -586,7 +586,9 @@ export interface OpenCommon {
  * actually played: a seek counts nothing); a session that ends sooner writes nothing, and what
  * it fetched is gone with it. From then on every file the session fetched for the video, and
  * every one it fetches later, is verified and written to `store`, under the hash list's root
- * and the file's sha256; playback never waits for a write. A later session of the same video
+ * and the file's sha256; playback never waits for a write. Not written: what did not fit in
+ * the 256 MiB held in memory before that point and is not fetched again (`KeepStats.leftOut`
+ * counts it). A later session of the same video
  * takes every file the store holds from there first, checked against its sha256 again on each
  * read: a copy that fails is dropped and fetched again. Nothing is fetched over HTTPS for
  * keeping: what is kept is what was played.
@@ -662,7 +664,7 @@ export interface KeepStats {
    * `waiting`: not yet past the minimum, nothing written; `keeping`: past it, writing what is
    * fetched; `full`: the store is at its cap and nothing in it may be removed; `failed`: the
    * store could not be read or written; `removed`: this video was removed while it played, by
-   * this page or by another tab of its origin.
+   * this page or by another tab of its origin (seen at the session's next write).
    */
   state: KeepState;
   /** Seconds of media played, and the minimum. */
