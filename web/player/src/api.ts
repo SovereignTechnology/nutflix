@@ -648,7 +648,7 @@ export interface KeepStore {
   list(): Promise<KeptVideo[]>;
   /** Bytes stored, every video together. */
   usage(): Promise<number>;
-  /** Remove a kept video, everything of it. A session playing it, in any tab, keeps nothing more of it. */
+  /** Remove a kept video, everything of it. A session that keeps it, in any tab, writes nothing more of it. */
   remove(root: string): Promise<void>;
   /** Resolves once every write queued so far has finished. */
   idle(): Promise<void>;

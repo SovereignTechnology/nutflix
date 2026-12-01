@@ -90,9 +90,10 @@ await store.remove(root); // everything of one video
   without playback waiting for it. Nothing is fetched over HTTPS for keeping. Until the
   minimum at most 256 MiB is held in memory: files past that are not kept by this play
   (`leftOut` counts them) unless it fetches them again after the minimum.
-- **Removing** a video ends keeping it for every session that already plays it, in this tab
-  and the others of the origin (state `removed`); a session that starts later keeps it as any
-  other. Nothing that says a video was removed is left in the store.
+- **Removing** a video ends keeping it for the sessions that play it (state `removed`): in
+  this tab every one, in the origin's other tabs each that has written anything of it or
+  found it kept when it started. A session that starts later keeps it as any other. Nothing
+  that says a video was removed is left in the store.
 - **Replaying.** The keep store is the first place a session asks for every file, before
   the network: the hash list, the playlists, the init and, with or without a mesh, the
   segments. A rendition whose playlist and init the store holds is offered whatever the

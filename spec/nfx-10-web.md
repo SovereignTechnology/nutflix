@@ -732,8 +732,8 @@ NFX-18's.
   HTTPS for keeping (NFX-18 §2.1, decision record 0109). It MAY bound the memory it holds
   files in before the minimum; a file over that bound is not kept by the play, unless the
   play fetches it again after the minimum.
-- A video its user removes stays removed: a play of it that began before the removal, in any
-  of the origin's tabs, writes nothing more of it.
+- A video its user removes stays removed: a play that has written anything of it, or found it
+  kept when it began, writes nothing more of it, in any of the origin's tabs.
 - Keeping SHOULD NOT change what the player fetches ahead: what a page holds in storage does
   not count against the memory the player budgets for segments ahead of the playhead.
 
