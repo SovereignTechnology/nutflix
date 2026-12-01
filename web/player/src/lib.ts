@@ -99,7 +99,7 @@ import { NostrSignaler } from './signal-nostr';
 import { StunFallbackBook } from './stun-fallback';
 import { resolveManifest as resolveOverRelays, watchEndpoints as watchBeacons } from './resolve';
 import { claimRoots, holdPlaying, openIdbBackend } from './keep/idb';
-import { DEFAULT_MINIMUM_S, KeepSession, MAX_MINIMUM_S, MIN_MINIMUM_S } from './keep/session-store';
+import { DEFAULT_MINIMUM_S, KEEP_DEADLINE_MS, KeepSession, MAX_MINIMUM_S, MIN_MINIMUM_S } from './keep/session-store';
 import { DEFAULT_CAP_BYTES, Keeper, MIN_CAP_BYTES } from './keep/store';
 import { contentHash } from './levels';
 import { SessionSources, bufferedAhead } from './session-sources';
@@ -551,7 +551,8 @@ function initProbe(anchor: Anchor, keep: KeepSession | null = null, local: Set<s
     const r = anchor.renditions.find((x) => x.id === id);
     if (r === undefined) throw new Error('not a rendition of the hash list');
     const playlistUrl = `${base}${r.playlist}.m3u8`;
-    const kept = keep === null ? null : await keep.readFile(r.playlist, verifies(anchor, playlistUrl));
+    // Waited for no longer than the keep tier is: a read that does not settle leaves time to ask HTTP.
+    const kept = keep === null ? null : await keep.readWithin(r.playlist, verifies(anchor, playlistUrl), KEEP_DEADLINE_MS, signal);
     let text = kept === null ? null : decode(kept);
     const playlistHere = text !== null;
     if (text === null) {
@@ -569,7 +570,7 @@ function initProbe(anchor: Anchor, keep: KeepSession | null = null, local: Set<s
     if (init === null || !init.startsWith(base) || !CONTENT_NAME.test(init.slice(base.length))) throw new Error('its playlist names no init');
     anchor.expected(init); // throws for a file the hash list does not name
     const initSha = keep === null ? null : contentHash(init);
-    if (keep !== null && initSha !== null && (await keep.readFile(initSha, verifies(anchor, init))) !== null) {
+    if (keep !== null && initSha !== null && (await keep.readWithin(initSha, verifies(anchor, init), KEEP_DEADLINE_MS, signal)) !== null) {
       if (playlistHere) local.add(id);
       return 200;
     }

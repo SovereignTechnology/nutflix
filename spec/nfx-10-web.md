@@ -729,7 +729,11 @@ NFX-18's.
   stored files. A stored file that fails its sha256 is still dropped (§7.1).
 - Once a play reaches the minimum, the page writes every file it fetched for the play and
   every file it fetches later, each verified before it is stored. It fetches nothing over
-  HTTPS for keeping (NFX-18 §2.1, decision record 0109).
+  HTTPS for keeping (NFX-18 §2.1, decision record 0109). It MAY bound the memory it holds
+  files in before the minimum; a file over that bound is not kept by the play, unless the
+  play fetches it again after the minimum.
+- A video its user removes stays removed: a play of it that began before the removal, in any
+  of the origin's tabs, writes nothing more of it.
 - Keeping SHOULD NOT change what the player fetches ahead: what a page holds in storage does
   not count against the memory the player budgets for segments ahead of the playhead.
 

@@ -77,7 +77,7 @@ import { openKeepStore, open } from './player.js';
 
 const store = await openKeepStore({ capBytes: 2 * 1024 ** 3 }); // IndexedDB `nfx-web-keep`; default cap 2 GiB
 const session = await open(videoElement, { ...options, keep: { store, minimumSeconds: 60 } });
-session.stats().keep;     // state, seconds played, files written, read from the store, refused, renditions held
+session.stats().keep;     // state, seconds played, files written, read from the store, refused, renditions held, left out
 await store.list();       // every kept video: root, reasons, renditions (held or filling), bytes, when played
 await store.remove(root); // everything of one video
 ```
@@ -87,7 +87,12 @@ await store.remove(root); // everything of one video
   nothing. A session that ends sooner writes nothing, and what it fetched goes with it. From
   the minimum on, every file the session fetched, and every one it fetches later, is
   verified and written, one transaction per file (its bytes and its index entry together),
-  without playback waiting for it. Nothing is fetched over HTTPS for keeping.
+  without playback waiting for it. Nothing is fetched over HTTPS for keeping. Until the
+  minimum at most 256 MiB is held in memory: files past that are not kept by this play
+  (`leftOut` counts them) unless it fetches them again after the minimum.
+- **Removing** a video ends keeping it for every session that already plays it, in this tab
+  and the others of the origin (state `removed`); a session that starts later keeps it as any
+  other. Nothing that says a video was removed is left in the store.
 - **Replaying.** The keep store is the first place a session asks for every file, before
   the network: the hash list, the playlists, the init and, with or without a mesh, the
   segments. A rendition whose playlist and init the store holds is offered whatever the

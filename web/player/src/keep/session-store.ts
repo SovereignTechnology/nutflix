@@ -60,6 +60,8 @@ export interface KeepSessionOptions {
   sha256: (bytes: Uint8Array) => string;
   log?: (m: string) => void;
   onState?: (state: KeepState, why?: string) => void;
+  /** ms of a clock that goes on while a tab is throttled (default `performance.now`). */
+  now?: () => number;
 }
 
 /** What the verified hash list says the session needs to know. */
@@ -80,6 +82,17 @@ const ORDER: readonly FileRole[] = ['hashlist', 'playlist-master', 'playlist', '
 
 function message(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
+}
+
+/** `p`, or null once `signal` aborts: what does not settle holds no caller. */
+function until<T>(p: Promise<T>, signal: AbortSignal): Promise<T | null> {
+  return new Promise((resolve, reject) => {
+    const stop = (): void => resolve(null);
+    const end = (): void => signal.removeEventListener('abort', stop);
+    p.then(resolve, reject).finally(end);
+    if (signal.aborted) stop();
+    else signal.addEventListener('abort', stop, { once: true });
+  });
 }
 
 /** The sha256 a content name (`<sha256>.<ext>`, the last element of `uri`) names, or null. */
@@ -116,6 +129,7 @@ export class KeepSession implements FileProvider {
   readonly sha256: (bytes: Uint8Array) => string;
   readonly #log: (m: string) => void;
   readonly #onState: (state: KeepState, why?: string) => void;
+  readonly #now: () => number;
 
   #state: KeepState = 'waiting';
   #played = 0;
@@ -123,6 +137,8 @@ export class KeepSession implements FileProvider {
   #release: (() => void) | null = null;
   /** The store's removals of the root when this session started (`Keeper.removedSince`). */
   #removalMark = 0;
+  /** The id of the video's record as this session last saw it, or null: a put tells when it is gone (`PutFile.gen`). */
+  #gen: string | null = null;
   #detach: (() => void) | null = null;
   /** Whether segments come through the engine (`storeSegment`), not `delivered`. */
   meshOn = false;
@@ -143,6 +159,8 @@ export class KeepSession implements FileProvider {
   readonly #pending = new Map<string, Pending>();
   #pendingBytes = 0;
   #pendingFull = false;
+  /** Files fetched before the minimum that were over `PENDING_MAX_BYTES`, and have not come again since. */
+  readonly #leftOut = new Set<string>();
   readonly #storages = new Set<KeepSegmentStorage>();
   #held: string[] = [];
 
@@ -158,6 +176,7 @@ export class KeepSession implements FileProvider {
     this.sha256 = o.sha256;
     this.#log = o.log ?? (() => {});
     this.#onState = o.onState ?? (() => {});
+    this.#now = o.now ?? (() => performance.now());
   }
 
   /** Read what the store holds of the video, and mark it as playing (never evicted while it plays). */
@@ -175,8 +194,10 @@ export class KeepSession implements FileProvider {
       return;
     }
     try {
-      this.#stored = await this.#keeper.storedShas(this.#root);
-      const v = await this.#keeper.video(this.#root);
+      // One transaction: the files and the renditions held are of the same moment.
+      const { shas, video: v, gen } = await this.#keeper.snapshot(this.#root);
+      this.#stored = shas;
+      this.#gen = gen;
       if (v !== null) {
         this.#held = v.renditions.filter((r) => r.state === 'held').map((r) => r.id);
         this.#log(`keep: ${v.files} file(s) of this video kept here (${v.reasons.join(', ')}); held: ${this.#held.join(', ') || 'none'}`);
@@ -215,17 +236,28 @@ export class KeepSession implements FileProvider {
     });
   }
 
-  /** Count what `el` plays: forward progress at most a few seconds at a time, nothing for a seek. */
+  /**
+   * Count what `el` plays, nothing for a seek. A late `timeupdate` counts in full: media goes
+   * forward no faster than the clock at its rate (and one second, for a clock and an element
+   * that do not agree to the millisecond); a jump past that is no play.
+   */
   attach(el: PlayClockElement): void {
     let last = el.currentTime;
+    let at = this.#now();
+    let rate = el.playbackRate;
     const onTime = (): void => {
       const t = el.currentTime;
       const d = t - last;
+      const now = this.#now();
+      const most = (Math.max(0, now - at) / 1000) * Math.max(1, rate, el.playbackRate) + 1;
       last = t;
-      if (!el.seeking && d > 0 && d < 2 * Math.max(1, el.playbackRate)) this.#addPlayed(d);
+      at = now;
+      rate = el.playbackRate;
+      if (!el.seeking && d > 0 && d <= most) this.#addPlayed(d);
     };
     const onSeek = (): void => {
       last = el.currentTime;
+      at = this.#now();
     };
     el.addEventListener('timeupdate', onTime);
     el.addEventListener('seeking', onSeek);
@@ -274,24 +306,25 @@ export class KeepSession implements FileProvider {
     if (this.#state !== 'waiting' && this.#state !== 'keeping') return;
     if (this.#pending.has(p.sha256)) return;
     if (this.#pendingBytes + p.bytes.byteLength > PENDING_MAX_BYTES) {
-      if (!this.#pendingFull) this.#log(`keep: over ${PENDING_MAX_BYTES / BYTES_PER_MIB} MiB held before the minimum; later files are not held`);
+      if (!this.#pendingFull) this.#log(`keep: over ${PENDING_MAX_BYTES / BYTES_PER_MIB} MiB held before the minimum; later files are not kept`);
       this.#pendingFull = true;
+      this.#leftOut.add(p.sha256);
       return;
     }
     this.#pending.set(p.sha256, p);
     this.#pendingBytes += p.bytes.byteLength;
   }
 
-  /** Renditions the store would hold whole with `sha` stored too (NFX-18 §1). */
-  #completes(sha: string, rendition: string | null): { id: string; members: string[] }[] {
+  /** Renditions a file of `rendition` (any, for null) may make whole (NFX-18 §1), with every file each needs. */
+  #completes(rendition: string | null): { id: string; members: string[] }[] {
     const ids = rendition !== null ? [rendition] : [...this.#layout.keys()];
     const out: { id: string; members: string[] }[] = [];
     for (const id of ids) {
       if (this.#held.includes(id)) continue;
       const lay = this.#layout.get(id);
       if (!lay) continue;
-      const members = [...this.#shared, ...(lay.init === null ? [] : [lay.init]), ...lay.segments];
-      if (members.every((m) => m === sha || this.#stored.has(m))) out.push({ id, members });
+      // The put decides from the store itself: another tab may have written the rest.
+      out.push({ id, members: [...this.#shared, ...(lay.init === null ? [] : [lay.init]), ...lay.segments] });
     }
     return out;
   }
@@ -308,7 +341,7 @@ export class KeepSession implements FileProvider {
           this.#setState('removed', 'the page removed this video from the store');
           return null;
         }
-        return this.#keeper.put({
+        const r = await this.#keeper.put({
           root: this.#root,
           video,
           sha256: p.sha256,
@@ -316,8 +349,12 @@ export class KeepSession implements FileProvider {
           rendition,
           bytes: p.bytes,
           reason: 'watched',
-          completes: this.#completes(p.sha256, rendition),
+          gen: this.#gen,
+          completes: this.#completes(rendition),
         });
+        // Before the next write of this session runs.
+        if (r.kind === 'stored' || r.kind === 'already') this.#gen = r.gen;
+        return r;
       })
       .then(
         (r) => {
@@ -325,13 +362,17 @@ export class KeepSession implements FileProvider {
           if (r === null) return;
           switch (r.kind) {
             case 'stored':
-              this.#stored.add(p.sha256);
-              this.#written += 1;
-              this.#writtenBytes += p.bytes.byteLength;
-              this.#held = r.renditions.filter((x) => x.state === 'held').map((x) => x.id);
-              return;
             case 'already':
               this.#stored.add(p.sha256);
+              this.#leftOut.delete(p.sha256);
+              this.#held = r.renditions.filter((x) => x.state === 'held').map((x) => x.id);
+              if (r.kind === 'stored') {
+                this.#written += 1;
+                this.#writtenBytes += p.bytes.byteLength;
+              }
+              return;
+            case 'removed':
+              this.#setState('removed', 'this video was removed from the store, in this tab or another');
               return;
             case 'full':
               this.#setState('full', 'the keep store is at its cap, and nothing in it may be removed');
@@ -353,7 +394,7 @@ export class KeepSession implements FileProvider {
    * counted. Bytes `verify` refuses (a request's own check, such as a hash list's binding to a
    * manifest) are a miss for that request only: they are the file, and stay.
    */
-  async readFile(sha: string, verify?: (bytes: Uint8Array) => boolean): Promise<Uint8Array | null> {
+  async readFile(sha: string, verify?: (bytes: Uint8Array) => boolean, signal?: AbortSignal): Promise<Uint8Array | null> {
     if (!this.#stored.has(sha)) return null;
     let got: { bytes: Uint8Array | null; refused: boolean };
     try {
@@ -370,8 +411,25 @@ export class KeepSession implements FileProvider {
       this.#log(`keep: the stored ${sha.slice(0, 12)}… is not what this request asks for; not used here`);
       return null;
     }
+    // Nobody waits for it any more.
+    if (signal?.aborted) return null;
     this.#fromStore += 1;
     return got.bytes;
+  }
+
+  /** `readFile`, waited for no longer than `ms` (null is a miss: the caller asks elsewhere). */
+  async readWithin(sha: string, verify: (bytes: Uint8Array) => boolean, ms: number, signal?: AbortSignal): Promise<Uint8Array | null> {
+    const late = new AbortController();
+    const stop = (): void => late.abort();
+    if (signal?.aborted) return null;
+    signal?.addEventListener('abort', stop, { once: true });
+    const timer = setTimeout(stop, ms);
+    try {
+      return await until(this.readFile(sha, verify, late.signal), late.signal);
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', stop);
+    }
   }
 
   /** A file the store no longer holds (gone, or `refused`: it did not verify): fetched again, and its renditions not held. */
@@ -394,11 +452,11 @@ export class KeepSession implements FileProvider {
 
   // ---- FileProvider ----
 
-  async get(want: FileWant, verify: (bytes: Uint8Array) => boolean, _signal: AbortSignal): Promise<Uint8Array | null> {
-    if (this.#closed) return null;
+  async get(want: FileWant, verify: (bytes: Uint8Array) => boolean, signal: AbortSignal): Promise<Uint8Array | null> {
+    if (this.#closed || signal.aborted) return null;
     const ram = this.#pending.get(want.sha256)?.bytes ?? this.#inStorages(want.sha256);
     if (ram && verify(ram)) return ram;
-    return this.readFile(want.sha256, verify);
+    return until(this.readFile(want.sha256, verify, signal), signal);
   }
 
   delivered(want: FileWant, bytes: Uint8Array, _source: string): void {
@@ -467,6 +525,9 @@ export class KeepSession implements FileProvider {
 
   /** A segment the engine stored, verified as one of the session's playlists': held before the minimum, written after. */
   segmentStored(sha: string, bytes: Uint8Array): void {
+    // As `delivered`: a copy the engine had to fetch is one the store did not serve, which a read
+    // still under way may find gone; offered again, `already` when it is there.
+    this.#stored.delete(sha);
     this.#arrived({ sha256: sha, bytes, role: 'segment' });
   }
 
@@ -484,6 +545,7 @@ export class KeepSession implements FileProvider {
       fromStore: this.#fromStore,
       refused: this.#refused,
       held: [...this.#held],
+      leftOut: this.#leftOut.size,
     };
   }
 

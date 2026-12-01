@@ -102,6 +102,11 @@ interface VideoRecord {
   files: number;
   createdAt: number;
   usedAt: number;
+  /**
+   * The record's own random id, made with it. A video removed and kept again has a new one, so
+   * a session that kept the removed one can tell (`PutFile.gen`). It goes with the record.
+   */
+  gen: string;
 }
 
 /** A file's index entry (the `files` store, by `<root>/<sha256>`); its bytes are in `bytes` under the same key. */
@@ -126,6 +131,12 @@ export interface PutFile {
   bytes: Uint8Array;
   reason: KeepReason;
   /**
+   * The id (`gen`) of the video's record this session last saw; null (or absent) when it has
+   * seen none. A put whose record is gone, or is another one, since then writes nothing: the video was
+   * removed, by this page or another tab of the origin.
+   */
+  gen?: string | null;
+  /**
    * Renditions this file may complete: each with every file NFX-18 §1 names for it (the hash
    * list, every playlist, thumb and subtitle file, its init and segments). Each one all of
    * whose files are then stored is recorded `held`, in the same transaction.
@@ -134,8 +145,10 @@ export interface PutFile {
 }
 
 export type PutResult =
-  | { kind: 'stored'; renditions: KeptRendition[] }
-  | { kind: 'already' }
+  | { kind: 'stored'; gen: string | null; renditions: KeptRendition[] }
+  | { kind: 'already'; gen: string | null; renditions: KeptRendition[] }
+  /** The video was removed since the caller saw its record (`PutFile.gen`): nothing written. */
+  | { kind: 'removed' }
   /** No room: the cap is reached and nothing may be evicted. */
   | { kind: 'full' }
   /** The bytes are not the file: nothing written. */
@@ -145,6 +158,11 @@ export type PutResult =
 export interface ReadResult {
   bytes: Uint8Array | null;
   refused: boolean;
+}
+
+/** A video record's random id. */
+function newGen(): string {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
 const SHA = /^[0-9a-f]{64}$/;
@@ -189,11 +207,14 @@ export class Keeper implements KeepStore {
   /** Roots a session of this page plays, counted: never evicted. */
   readonly #playing = new Map<string, number>();
   /**
-   * How many times the page removed each root, counted once each removal commits: a session
+   * How many times this page removed each root, counted once each removal commits: a session
    * that took its mark before a removal keeps nothing more (`removedSince`), and one that
-   * starts after it keeps as any other.
+   * starts after it keeps as any other. A removal in another tab is seen by the record's id
+   * (`PutFile.gen`).
    */
   readonly #removals = new Map<string, number>();
+  /** Records (by id) that went with their last file because it was damaged: no removal, for a put that saw one. */
+  readonly #emptied = new Set<string>();
   /** Every write, one after another. */
   #queue: Promise<unknown> = Promise.resolve();
   /** No new work is taken (`close`); what is queued still runs. */
@@ -299,12 +320,13 @@ export class Keeper implements KeepStore {
   async #claimVictims(root: string, size: number): Promise<Claim | null> {
     const claim = this.#deps.claim;
     if (claim === undefined) return null;
-    const { usage, videos } = await this.#backend.run(['videos', 'meta'], 'readonly', async (tx) => ({
-      usage: await tx.get('meta', 'usage'),
-      videos: await tx.values('videos'),
-    }));
-    const used = typeof usage === 'number' && Number.isFinite(usage) && usage >= 0 ? usage : 0;
-    if (used + size <= this.capBytes) return { held: new Set(), release: () => {} };
+    const { used, videos } = await this.#backend.run(['videos', 'meta'], 'readonly', async (tx) => {
+      const usage = await tx.get('meta', 'usage');
+      const u = typeof usage === 'number' && Number.isFinite(usage) && usage >= 0 ? usage : 0;
+      // The videos are read only when something may have to go.
+      return { used: u, videos: u + size <= this.capBytes ? null : await tx.values('videos') };
+    });
+    if (videos === null) return { held: new Set(), release: () => {} };
     const candidates = videos
       .filter(isVideo)
       .filter((v) => this.#evictable(v, root))
@@ -329,13 +351,18 @@ export class Keeper implements KeepStore {
     const now = this.#deps.now();
     return this.#backend.run(STORES, 'readwrite', async (tx): Promise<PutResult> => {
       const k = key(f.root, f.sha256);
+      const held = await tx.get('videos', f.root);
+      // The record this session saw is gone, or another one now: the video was removed.
+      const seen = f.gen == null || this.#emptied.has(f.gen) ? null : f.gen;
+      if (seen !== null && (!isVideo(held) || held.gen !== seen)) return { kind: 'removed' };
+      const copy = (v: VideoRecord): KeptRendition[] => v.renditions.map((r) => ({ ...r, reasons: [...r.reasons] }));
       if (isFile(await tx.get('files', k))) {
-        if (this.#intact(await tx.get('bytes', k), f.sha256)) return { kind: 'already' };
+        const told = isVideo(held) ? { gen: held.gen, renditions: copy(held) } : { gen: f.gen ?? null, renditions: [] };
+        if (this.#intact(await tx.get('bytes', k), f.sha256)) return { kind: 'already', ...told };
         // The entry's bytes are gone or wrong: put right in place. The entry, its size, the
         // usage and the video's counts already stand for this file.
         await tx.put('bytes', k, data);
-        const v = await tx.get('videos', f.root);
-        return { kind: 'stored', renditions: isVideo(v) ? v.renditions.map((r) => ({ ...r, reasons: [...r.reasons] })) : [] };
+        return { kind: 'stored', ...told };
       }
       const meta = await tx.get('meta', 'usage');
       let usage = typeof meta === 'number' && Number.isFinite(meta) && meta >= 0 ? meta : 0;
@@ -358,10 +385,9 @@ export class Keeper implements KeepStore {
         // A record that said more than its files hold: undo every eviction (the transaction aborts).
         if (usage + size > this.capBytes) throw new StillFull();
       }
-      const held = await tx.get('videos', f.root);
       const video: VideoRecord = isVideo(held)
         ? held
-        : { v: 1, root: f.root, video: f.video, reasons: [], renditions: [], bytes: 0, files: 0, createdAt: now, usedAt: now };
+        : { v: 1, root: f.root, video: f.video, reasons: [], renditions: [], bytes: 0, files: 0, createdAt: now, usedAt: now, gen: newGen() };
       if (!video.reasons.includes(f.reason)) video.reasons.push(f.reason);
       if (f.rendition !== null && !video.renditions.some((r) => r.id === f.rendition)) {
         video.renditions.push({ id: f.rendition, state: 'filling', reasons: [f.reason] });
@@ -374,7 +400,10 @@ export class Keeper implements KeepStore {
       video.usedAt = now;
       for (const c of f.completes ?? []) {
         let all = true;
-        for (const m of c.members) {
+        // Last member first: a play fills a rendition from its start, so a missing one is met at
+        // once and a write costs one read, not one for every segment stored so far. Entries only:
+        // an entry and its bytes go together, and the bytes are checked at every read.
+        for (const m of [...c.members].reverse()) {
           if (m !== f.sha256 && !isFile(await tx.get('files', key(f.root, m)))) {
             all = false;
             break;
@@ -387,7 +416,7 @@ export class Keeper implements KeepStore {
       }
       await tx.put('videos', f.root, video);
       await tx.put('meta', 'usage', usage + size);
-      return { kind: 'stored', renditions: video.renditions.map((r) => ({ ...r, reasons: [...r.reasons] })) };
+      return { kind: 'stored', gen: video.gen, renditions: copy(video) };
     });
   }
 
@@ -442,29 +471,32 @@ export class Keeper implements KeepStore {
   }
 
   #dropIf(root: string, sha256: string, onlyBroken: boolean): Promise<void> {
-    return this.enqueue(() =>
-      this.#backend.run(STORES, 'readwrite', async (tx) => {
+    return this.enqueue(async () => {
+      const emptied = await this.#backend.run(STORES, 'readwrite', async (tx): Promise<string | null> => {
         const k = key(root, sha256);
-        if (onlyBroken && this.#intact(await tx.get('bytes', k), sha256)) return;
+        if (onlyBroken && this.#intact(await tx.get('bytes', k), sha256)) return null;
         const f = await tx.get('files', k);
         await tx.delete('bytes', k);
-        if (!isFile(f)) return;
+        if (!isFile(f)) return null;
         await tx.delete('files', k);
         const meta = await tx.get('meta', 'usage');
         const usage = typeof meta === 'number' && Number.isFinite(meta) ? meta : f.size;
         await tx.put('meta', 'usage', Math.max(0, usage - f.size));
         const v = await tx.get('videos', root);
-        if (!isVideo(v)) return;
+        if (!isVideo(v)) return null;
         v.bytes = Math.max(0, v.bytes - f.size);
         v.files = Math.max(0, v.files - 1);
         if (v.files === 0) {
           await tx.delete('videos', root);
-          return;
+          return v.gen;
         }
         for (const r of v.renditions) if (f.rendition === null || r.id === f.rendition) r.state = 'filling';
         await tx.put('videos', root, v);
-      }),
-    );
+        return null;
+      });
+      // Before any write queued after it runs.
+      if (emptied !== null && onlyBroken) this.#emptied.add(emptied);
+    });
   }
 
   /** The sha256 of every file of `root` held. */
@@ -472,6 +504,16 @@ export class Keeper implements KeepStore {
     this.#check();
     const keys = await this.#backend.run(['files'], 'readonly', (tx) => tx.keys('files', lower(root), upper(root)));
     return new Set(keys.map((k) => k.slice(root.length + 1)));
+  }
+
+  /** What the store holds of `root`, as one transaction sees it: its files' sha256, its record, and that record's id. */
+  async snapshot(root: string): Promise<{ shas: Set<string>; video: KeptVideo | null; gen: string | null }> {
+    this.#check();
+    const { keys, v } = await this.#backend.run(['files', 'videos'], 'readonly', async (tx) => ({
+      keys: await tx.keys('files', lower(root), upper(root)),
+      v: await tx.get('videos', root),
+    }));
+    return { shas: new Set(keys.map((k) => k.slice(root.length + 1))), video: isVideo(v) ? publicVideo(v) : null, gen: isVideo(v) ? v.gen : null };
   }
 
   /** `root`'s record, or null. */

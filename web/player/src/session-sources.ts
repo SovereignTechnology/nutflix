@@ -325,9 +325,12 @@ export class SessionSources {
     once: boolean,
     signal: AbortSignal | undefined,
   ): Promise<FetchResult> {
+    // One start for every round, as `fetchFile` has one for its retries: what a request waited
+    // for is part of when its first byte came, never of how fast the bytes came after it.
+    const began = this.#env.now();
     for (;;) {
       if (signal?.aborted) throw abortReason(signal);
-      const got = await this.#round(want, spec, verify, http, signal);
+      const got = await this.#round(want, spec, verify, http, began, signal);
       if (got !== null) return got;
       if (signal?.aborted) throw abortReason(signal);
       if (once) throw new Error(`every source failed ${want.path}`);
@@ -354,10 +357,10 @@ export class SessionSources {
     spec: FileSpec,
     verify: (bytes: Uint8Array) => boolean,
     http: FetchDeps,
+    began: number,
     signal: AbortSignal | undefined,
   ): Promise<FetchResult | null> {
     const env = this.#env;
-    const began = env.now();
     const providers = this.#providers.filter((p) => {
       try {
         return !p.declines?.(want);
@@ -392,8 +395,8 @@ export class SessionSources {
       signal?.addEventListener('abort', onAbort, { once: true });
       const run = async (tier: FileProvider | null, last: boolean): Promise<FetchResult | null> => {
         if (tier === null) {
-          // Timed from the round's start, as the providers' answers are: a keep tier waited for
-          // first is time the file took, not time its transfer took less.
+          // Timed from the request's start (`began`), as the providers' answers are: a keep tier
+          // waited for first is time the file took, not time its transfer took less.
           const waited = Math.max(0, env.now() - began);
           try {
             const r = await fetchFile(spec, http, ctl.signal);

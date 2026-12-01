@@ -55,18 +55,29 @@ function start(cmd: string, args: string[], waitFor: RegExp[]): Promise<{ matche
   child.stdout!.on('data', take);
   child.stderr!.on('data', take);
   return new Promise((ok, fail) => {
+    const stop = (): void => {
+      clearInterval(timer);
+      clearTimeout(late);
+    };
     const timer = setInterval(() => {
       const matches = waitFor.map((re) => re.exec(text));
       if (matches.every(Boolean)) {
-        clearInterval(timer);
+        stop();
         ok({ matches: matches as RegExpExecArray[], text: () => text });
       }
     }, 100);
-    setTimeout(() => {
-      clearInterval(timer);
+    const late = setTimeout(() => {
+      stop();
       fail(new Error(`${cmd} never printed ${waitFor.join(', ')}:\n${text.slice(-4000)}`));
     }, 60_000);
-    child.on('exit', (code) => fail(new Error(`${cmd} exited ${code}:\n${text.slice(-4000)}`)));
+    child.on('error', (e) => {
+      stop();
+      fail(new Error(`${cmd} did not start: ${e.message}`));
+    });
+    child.on('exit', (code) => {
+      stop();
+      fail(new Error(`${cmd} exited ${code}:\n${text.slice(-4000)}`));
+    });
   });
 }
 
@@ -294,6 +305,8 @@ async function main(): Promise<void> {
     fail('fixture', [
       !String(fx.failed).includes('injected failure') ? `a failed commit: ${fx.failed}` : '',
       JSON.stringify(fx.afterFailure) !== JSON.stringify({ videos: 0, files: 0, bytes: 0, meta: 0 }) ? 'a failed commit left something' : '',
+      fx.syncThrow !== 'thrown at once' ? `a function that throws at once: ${fx.syncThrow}` : '',
+      JSON.stringify(fx.afterSyncThrow) !== JSON.stringify({ videos: 0, files: 0, bytes: 0, meta: 0 }) ? 'a function that throws at once left a write' : '',
       fx.put !== 'stored' ? `put: ${fx.put}` : '',
       JSON.stringify(fx.afterPut) !== JSON.stringify({ videos: 1, files: 1, bytes: 1, meta: 1 }) ? 'a commit is not bytes, entry, video and usage together' : '',
       fx.read !== true ? 'a stored file did not read back' : '',

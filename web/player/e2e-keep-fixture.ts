@@ -95,6 +95,14 @@ function failingEntries(real: KeepBackend): KeepBackend {
       out.failed = e instanceof Error ? e.message : String(e);
     }
     out.afterFailure = await counts();
+    // A function that throws before it returns a promise: what it wrote first is undone too.
+    out.syncThrow = await real
+      .run(['meta'], 'readwrite', (tx): Promise<void> => {
+        tx.put('meta', 'sync', 1).catch(() => {});
+        throw new Error('thrown at once');
+      })
+      .then(() => 'no error', (e: unknown) => (e instanceof Error ? e.message : String(e)));
+    out.afterSyncThrow = await counts();
     const keeper = new Keeper(real, 1 << 24, deps);
     out.put = (await keeper.put(file)).kind;
     out.afterPut = await counts();

@@ -648,7 +648,7 @@ export interface KeepStore {
   list(): Promise<KeptVideo[]>;
   /** Bytes stored, every video together. */
   usage(): Promise<number>;
-  /** Remove a kept video, everything of it. A session playing it keeps nothing more of it. */
+  /** Remove a kept video, everything of it. A session playing it, in any tab, keeps nothing more of it. */
   remove(root: string): Promise<void>;
   /** Resolves once every write queued so far has finished. */
   idle(): Promise<void>;
@@ -661,7 +661,8 @@ export interface KeepStats {
   /**
    * `waiting`: not yet past the minimum, nothing written; `keeping`: past it, writing what is
    * fetched; `full`: the store is at its cap and nothing in it may be removed; `failed`: the
-   * store could not be read or written; `removed`: the page removed this video while it played.
+   * store could not be read or written; `removed`: this video was removed while it played, by
+   * this page or by another tab of its origin.
    */
   state: KeepState;
   /** Seconds of media played, and the minimum. */
@@ -676,6 +677,12 @@ export interface KeepStats {
   refused: number;
   /** The video's renditions the store holds whole. */
   held: string[];
+  /**
+   * Files fetched before the minimum that did not fit in the 256 MiB held in memory until it,
+   * and were not fetched again since: this play does not keep them. 0 but for a play that
+   * fetches that much in under the minimum.
+   */
+  leftOut: number;
 }
 
 export type KeepState = 'waiting' | 'keeping' | 'full' | 'failed' | 'removed';

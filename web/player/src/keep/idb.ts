@@ -58,7 +58,14 @@ class IdbBackend implements KeepBackend {
         keys: (s, lo, hi) => request(t.objectStore(s).getAllKeys(IDBKeyRange.bound(lo, hi))).then((ks) => ks.filter((k): k is string => typeof k === 'string')),
         values: (s) => request(t.objectStore(s).getAll()),
       };
-      fn(tx).then(
+      let work: Promise<T>;
+      try {
+        work = fn(tx);
+      } catch (e) {
+        // Thrown before a promise: aborted below like a rejection, so a write it made first is undone.
+        work = Promise.reject(e);
+      }
+      work.then(
         (value) => {
           settled = { ok: true, value };
           fnDone();
