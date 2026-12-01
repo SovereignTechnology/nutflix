@@ -43,7 +43,7 @@ pub fn overview(app: &mut App, ui: &mut egui::Ui) {
             ui.end_row();
             if let Some(h) = &app.state.hello {
                 ui.label("Version");
-                ui.label(format!("nfxd {}", h.version));
+                ui.label(format!("nutflixd {}", h.version));
                 ui.end_row();
                 if let Some(id) = &h.node {
                     ui.label("Node id");

@@ -23,7 +23,7 @@ use crate::worker::{Connect, Link, Worker};
 pub enum Target {
     /// A socket named on the command line (`--socket`), such as one `ssh -L` forwards.
     Socket(PathBuf),
-    /// The service node's socket, `$XDG_RUNTIME_DIR/nfxd/control.sock`.
+    /// The service node's socket, `$XDG_RUNTIME_DIR/nutflixd/control.sock`.
     Service(PathBuf),
     /// The app's own node, whose socket is in the app's state directory.
     Own(PathBuf),

@@ -1,4 +1,4 @@
-//! A node in memory that answers as `nfxd` does (`docs/nfx/control.md` §4): for the tests,
+//! A node in memory that answers as `nutflixd` does (`docs/nfx/control.md` §4): for the tests,
 //! and for `nutflix-manager --demo`, which shows the window with no node at all.
 
 use std::sync::{Arc, Mutex};

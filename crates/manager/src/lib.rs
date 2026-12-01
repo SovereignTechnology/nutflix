@@ -1,8 +1,8 @@
-//! The Nutflix manager: a window onto an `nfxd`, over the node's private control socket
+//! The Nutflix manager: a window onto a `nutflixd`, over the node's private control socket
 //! (ADR 0113, `docs/nfx/control.md`). It holds no keys, opens no network socket and links no
 //! node code; the protocol's types are the node's own file, included below.
 
-#[path = "../../nfxd/src/control/proto.rs"]
+#[path = "../../nutflixd/src/control/proto.rs"]
 pub mod proto;
 
 pub mod app;

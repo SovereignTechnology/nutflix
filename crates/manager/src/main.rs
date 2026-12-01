@@ -11,7 +11,7 @@ const USAGE: &str = "\
 usage: nutflix-manager [--socket PATH | --demo]
 
 With no option it shows your own node if it is running, else the service node at
-$XDG_RUNTIME_DIR/nfxd/control.sock if there is one, else offers to start your own node.
+$XDG_RUNTIME_DIR/nutflixd/control.sock if there is one, else offers to start your own node.
 
   --socket PATH  the node whose control socket is PATH (for a remote node, forward its
                  socket with ssh -L to a directory only you can open)
@@ -91,7 +91,7 @@ fn target(args: Vec<std::ffi::OsString>) -> Result<Option<Target>, String> {
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
     {
-        let service = run.join("nfxd").join("control.sock");
+        let service = run.join("nutflixd").join("control.sock");
         if service.exists() {
             return Ok(Some(Target::Service(service)));
         }

@@ -1,15 +1,15 @@
 # nutflix-manager
 
-A small window onto an `nfxd`: what it holds, what it downloads and seeds, and its options.
+A small window onto a `nutflixd`: what it holds, what it downloads and seeds, and its options.
 It talks to the node over the node's private control socket (`docs/nfx/control.md`,
 ADR 0113) and nothing else.
 
 ## What it is, and is not
 
 - **Two programs.** The window holds no keys, opens no network socket and links no node
-  code: the node is always `nfxd`. The protocol's types are the node's own file
-  (`crates/nfxd/src/control/proto.rs`), included by path, so both sides decode the same
-  golden vectors (`crates/nfxd/src/control/vectors.json`).
+  code: the node is always `nutflixd`. The protocol's types are the node's own file
+  (`crates/nutflixd/src/control/proto.rs`), included by path, so both sides decode the same
+  golden vectors (`crates/nutflixd/src/control/vectors.json`).
 - **Pure Rust.** egui/eframe over OpenGL (glow); no web view, no JavaScript, no wgpu.
   The window draws its own title bar, so winit never shells out to `dbus-send`.
 - **Everything a node sends is untrusted text.** Titles, details and settings are cleaned
@@ -29,20 +29,20 @@ nutflix-manager --socket PATH  the node whose control socket is PATH
 nutflix-manager --demo         a node in memory, to look at the window
 ```
 
-- **Your own node** is the `nfxd` in the same directory as `nutflix-manager` (never one on
+- **Your own node** is the `nutflixd` in the same directory as `nutflix-manager` (never one on
   `PATH`; it must be root's or yours and closed to writes by others). It keeps its key,
   state, log and socket in `$XDG_STATE_HOME/nutflix-manager` (mode 0700), runs in its own
   process group with a fixed environment, and **keeps seeding after the window closes**.
   The next start attaches to it; **Stop node** on the Overview stops it. With
   `LD_PRELOAD`, `LD_AUDIT`, `LD_LIBRARY_PATH` or a proxy variable set, the window will not
   start it (the fixed environment would silently drop torsocks and the like): start
-  `nfxd` under that wrapper and attach with `--socket`.
-- **The service node**'s socket is `$XDG_RUNTIME_DIR/nfxd/control.sock`.
+  `nutflixd` under that wrapper and attach with `--socket`.
+- **The service node**'s socket is `$XDG_RUNTIME_DIR/nutflixd/control.sock`.
 - **A remote node** (on `server`, say): forward its socket into a directory only you can
   open, then attach:
   ```
   install -d -m 0700 ~/.local/state/nutflix-remote
-  ssh -N -L ~/.local/state/nutflix-remote/server.sock:/run/user/1000/nfxd/control.sock server &
+  ssh -N -L ~/.local/state/nutflix-remote/server.sock:/run/user/1000/nutflixd/control.sock server &
   nutflix-manager --socket ~/.local/state/nutflix-remote/server.sock
   ```
   The window refuses a socket whose directory is open to group or others, or not yours.

@@ -11,14 +11,14 @@ on:
     branches: ['**', '!probe/**']
     paths:
       - 'crates/manager/**'
-      - 'crates/nfxd/src/control/proto.rs'
-      - 'crates/nfxd/src/control/vectors.json'
+      - 'crates/nutflixd/src/control/proto.rs'
+      - 'crates/nutflixd/src/control/vectors.json'
       - '.github/workflows/manager.yml'
   pull_request:
     paths:
       - 'crates/manager/**'
-      - 'crates/nfxd/src/control/proto.rs'
-      - 'crates/nfxd/src/control/vectors.json'
+      - 'crates/nutflixd/src/control/proto.rs'
+      - 'crates/nutflixd/src/control/vectors.json'
       - '.github/workflows/manager.yml'
   workflow_dispatch:
 

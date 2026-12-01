@@ -1,7 +1,7 @@
-//! The app's own node: an `nfxd` the window starts, which keeps seeding after the window
+//! The app's own node: a `nutflixd` the window starts, which keeps seeding after the window
 //! closes (ADR 0113, "the app's own node").
 //!
-//! It is the `nfxd` in this program's own directory, never one found on `PATH`. It starts in
+//! It is the `nutflixd` in this program's own directory, never one found on `PATH`. It starts in
 //! its own process group with a fixed environment, its control socket, key and log in this
 //! app's state directory (mode 0700), not in `$XDG_RUNTIME_DIR`, which logind empties at
 //! logout while the node lives on. Stopping it is `shutdown` over its socket.
@@ -30,7 +30,7 @@ pub struct Setup {
 
 /// The variables that change what a program loads or where it connects. With any of them
 /// set, a trimmed environment would quietly drop it (torsocks works by `LD_PRELOAD`), so the
-/// window does not start the node: run `nfxd` under that wrapper and attach to it.
+/// window does not start the node: run `nutflixd` under that wrapper and attach to it.
 pub const REFUSED_ENV: [&str; 9] = [
     "LD_PRELOAD",
     "LD_AUDIT",
@@ -126,7 +126,7 @@ pub fn refused_env() -> Option<&'static str> {
         .find(|v| std::env::var_os(v).is_some())
 }
 
-/// The `nfxd` in this program's own directory. Refused unless it is a regular file (not a
+/// The `nutflixd` in this program's own directory. Refused unless it is a regular file (not a
 /// symlink) owned by root or this user that neither group nor others can write, in a
 /// directory that neither group nor others can write either.
 pub fn sibling() -> Result<PathBuf, String> {
@@ -134,7 +134,7 @@ pub fn sibling() -> Result<PathBuf, String> {
     let dir = exe
         .parent()
         .ok_or_else(|| "this program's directory is unknown".to_owned())?;
-    let nfxd = dir.join("nfxd");
+    let nutflixd = dir.join("nutflixd");
     let me = rustix::process::geteuid().as_raw();
     let trusted = |m: &std::fs::Metadata| (m.uid() == 0 || m.uid() == me) && m.mode() & 0o022 == 0;
     let d = std::fs::symlink_metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -144,15 +144,19 @@ pub fn sibling() -> Result<PathBuf, String> {
             dir.display()
         ));
     }
-    let f = std::fs::symlink_metadata(&nfxd)
-        .map_err(|_| format!("there is no nfxd beside this program in {}", dir.display()))?;
+    let f = std::fs::symlink_metadata(&nutflixd).map_err(|_| {
+        format!(
+            "there is no nutflixd beside this program in {}",
+            dir.display()
+        )
+    })?;
     if !f.is_file() || !trusted(&f) || f.mode() & 0o100 == 0 {
         return Err(format!(
             "{}: must be an executable file (not a symlink), root's or yours, that others cannot write",
-            nfxd.display()
+            nutflixd.display()
         ));
     }
-    Ok(nfxd)
+    Ok(nutflixd)
 }
 
 /// Start the own node with `setup`: make its key on the first start, then run it in the
@@ -160,21 +164,21 @@ pub fn sibling() -> Result<PathBuf, String> {
 pub fn start(app: &Path, setup: &Setup) -> Result<(), String> {
     if let Some(var) = refused_env() {
         return Err(format!(
-            "{var} is set, and the node would start without it: start nfxd under that wrapper yourself and attach with --socket"
+            "{var} is set, and the node would start without it: start nutflixd under that wrapper yourself and attach with --socket"
         ));
     }
     check_relays(&setup.relays)?;
     if !setup.store.is_absolute() {
         return Err("the storage folder must be an absolute path".into());
     }
-    let nfxd = sibling()?;
+    let nutflixd = sibling()?;
     private_dir(&app.join("run"))?;
     private_dir(&app.join("node"))?;
     std::fs::create_dir_all(&setup.store).map_err(|e| format!("{}: {e}", setup.store.display()))?;
 
     let key = app.join("node.key");
     if std::fs::symlink_metadata(&key).is_err() {
-        let made = fixed_env(Command::new(&nfxd))
+        let made = fixed_env(Command::new(&nutflixd))
             .arg("key")
             .arg("new")
             .arg(&key)
@@ -182,9 +186,9 @@ pub fn start(app: &Path, setup: &Setup) -> Result<(), String> {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
-            .map_err(|e| format!("{}: {e}", nfxd.display()))?;
+            .map_err(|e| format!("{}: {e}", nutflixd.display()))?;
         if !made.success() {
-            return Err("nfxd could not make the node's key".into());
+            return Err("nutflixd could not make the node's key".into());
         }
     }
 
@@ -195,7 +199,7 @@ pub fn start(app: &Path, setup: &Setup) -> Result<(), String> {
         .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
         .open(log(app))
         .map_err(|e| format!("the node's log: {e}"))?;
-    let mut cmd = fixed_env(Command::new(&nfxd));
+    let mut cmd = fixed_env(Command::new(&nutflixd));
     cmd.arg("run")
         .arg("--key")
         .arg(&key)
@@ -216,7 +220,7 @@ pub fn start(app: &Path, setup: &Setup) -> Result<(), String> {
         .process_group(0);
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("{}: {e}", nfxd.display()))?;
+        .map_err(|e| format!("{}: {e}", nutflixd.display()))?;
     // Reap it if it ends while the window is open; once the window is gone it is init's.
     std::thread::Builder::new()
         .name("node-reaper".into())

@@ -4,11 +4,11 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.98"
 publish = false
-description = "The Nutflix manager: a window onto an nfxd over its private control socket (ADR 0113). No node code, no keys, no network sockets"
+description = "The Nutflix manager: a window onto a nutflixd over its private control socket (ADR 0113). No node code, no keys, no network sockets"
 license = "AGPL-3.0-or-later"
 
 # Its own workspace, like crates/desktop: the window's dependency tree stays out of the main
-# crates/ graph and its lock. It links no nfxd code: the protocol is one serde-only file,
+# crates/ graph and its lock. It links no nutflixd code: the protocol is one serde-only file,
 # included by path (src/lib.rs).
 [workspace]
 
