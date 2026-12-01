@@ -918,7 +918,7 @@ pub struct KeyCreateOk {
     pub npub: String,
 }
 
-/// `publish`: a package made by `nfx-package`, under a creator key the node holds.
+/// `publish`: a package made by `nutflix-package`, under a creator key the node holds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Publish {
