@@ -8,18 +8,19 @@ Proposed 2026-11-26, for the maintainer (sovtech) to decide. The number is fixed
 
 It amends NFX-10 §§1, 2, 6, 6.1, 6.6, 6.7 and 6.8, which are a Draft, in place, and adds §6.9
 (video room) and §6.10 (file channel). NFX-11 (Living) gains two §3 rows and two §7 rows. It also
-amends **NFX-05 §2 and §6, which are frozen**, in place, as an exception to the freeze rule (README
-"Status model"), as NFX-04 was for #96, #104 and decision 0108:
+amends NFX-05 §2 and §6 in place. NFX-05 is a Draft again: nothing is frozen before nfx 0.10.0
+(`spec/README.md`, status model):
 
-| Frozen section | Was | Becomes |
+| Section | Was | Becomes |
 |---|---|---|
 | NFX-05 §2 | the hash list is fetched by `root` "from any origin/seeder and MUST NOT be trusted from any other source" | from any origin, seeder or peer (NFX-10 §6.10), trusted only because it hashes to `root` |
+| NFX-05 §2 | `renditions` has no limit | 1 to 32 entries, so a `have` can name each by its index (NFX-10 §6.10) |
 | NFX-05 §6 | "Every network needs ≥1 (manifest mirroring, browser genesis, censored-shutdown backstop)" | a network SHOULD have at least one, for manifest mirroring and as a backstop; a browser does not need one to start |
 
-No artifact changes and no reader of a frozen document changes behaviour: a hash list is still
-fetched by `root` and verified against it, wherever it comes from. The second change drops a
-deployment requirement that no implementation checks. The alternative, a `specver` bump, would change
-every namespace, room key and manifest.
+A hash list is still fetched by `root` and verified against it, wherever it comes from. The one
+check that changes for a reader is the limit: it refuses a hash list of more than 32 renditions, and
+none made so far has more. The last row drops a deployment requirement that no implementation
+checks.
 
 ## Context
 
@@ -162,9 +163,10 @@ every namespace, room key and manifest.
    a file that verified. Presence cannot carry beacons: readers drop a presence whose content is not
    empty (`crates/nfx-proto/src/signal.rs:472-474`), and NIP-DC defines it so.
 8. **Sources in tiers.** The web library's `SessionSources.get`
-   (`web/player/src/session-sources.ts`) asks file providers before its HTTP origins: the local
-   store another change adds, then the file channel. Which tiers a start-up file goes through
-   follows `segmentSource` (point 5): under `peers-then-https`, the local store, the file channel,
+   (`web/player/src/session-sources.ts`) asks its tiers in order, the next only when the one before
+   did not give the file. The tiers are the local store another change adds, the file channel and
+   the HTTP origins; which a start-up file goes through, and in what order, follows
+   `segmentSource` (point 5): under `peers-then-https`, the local store, the file channel,
    then HTTP; under `peers-only`, the local store, then the file channel; under `https-first`, the
    local store, then HTTP, and the file channel is a tier only when the session has no origin. What
    this decision needs from that interface:
@@ -205,7 +207,7 @@ every namespace, room key and manifest.
 | A video room per `<namespace>:<video-id>`, like stream swarm IDs | two creators who pick the same video-id would share it |
 | Guessing stream rooms (`720p`, `1080p`) before the hash list | rendition ids are the publisher's free choice |
 | Every pair in the video room connects (§6.6 unchanged) | started viewers would connect to each other for nothing; each newcomer would draw an offer from every lower key |
-| A `seeder` list in the manifest, to trust beacons by | a change to frozen NFX-02, and the creator would re-sign the manifest whenever a seeder comes or goes |
+| A `seeder` list in the manifest, to trust beacons by | a change to the signed manifest (NFX-02), and the creator would re-sign the manifest whenever a seeder comes or goes |
 | Beacons in presence content | readers drop a presence with content (NFX-10 §6.5, NIP-DC §5) |
 | Segments on the file channel too | a second path for what p2p-media-loader already carries, outside its availability map |
 | NFX-12's 65,536-byte `data` frames unchanged | past more peers' `max-message-size` (RFC 8841 §6), and each holds the channel four times as long |
@@ -277,8 +279,9 @@ every namespace, room key and manifest.
 
 ## Settled while drafting
 
-- NFX-05 §§2 and 6 are amended in place, not by a `specver` bump: the maintainer's direction of
-  2026-11-26 is that the spec is not locked while the network is `nfx:testnet:1`.
+- NFX-05 §§2 and 6 are amended in place, not by a `specver` bump, which would change every
+  namespace, room key and manifest: no document is frozen before nfx 0.10.0 (`spec/README.md`,
+  2026-11-27).
 - Viewers serve start-up files by default (`serveFiles: true`), and a node answers `beacons` with
   its own newest beacon by default (a flag turns it off): the end state is a network that needs no
   fixed host, and a newcomer needs some peer that can hand it both.

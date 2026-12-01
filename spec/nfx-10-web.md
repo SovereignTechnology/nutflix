@@ -1172,5 +1172,4 @@ that MUST close the channel and every beacon a reader MUST refuse.
   6.8 follow. (Was: the hash list, playlists and init segments came from an origin only, and
   rooms needed the hash list.) New vectors `file-channel.json` and
   `file-channel-invalid.json`, and `mesh-signal.json` gains `video_rooms`, all pending until
-  the reference implementation adds them. NFX-05 §§2 and 6 are amended in place to match (an
-  exception to the freeze rule).
+  the reference implementation adds them. NFX-05 §§2 and 6 are amended in place to match.
