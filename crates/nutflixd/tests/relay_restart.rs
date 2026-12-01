@@ -187,7 +187,7 @@ async fn without_state_a_restart_forgets_and_nothing_is_written() {
     assert_eq!(read_back(&url, &author).await.len(), 1);
     nutflixd.kill();
     assert!(
-        !root.join("store/.nfxd/relay-manifests").exists(),
+        !root.join("store/.nutflixd/relay-manifests").exists(),
         "the default state directory keeps no manifests"
     );
 
