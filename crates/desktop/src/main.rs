@@ -43,6 +43,13 @@ use tokio::sync::RwLock;
 
 /// How long a watch waits for a seeder (beacons republish every 60 s, NFX-03 §3).
 const WATCH_TIMEOUT: Duration = Duration::from_secs(150);
+/// The data directory's variable under the viewer's old name. A setup that still sets it keeps
+/// its node key and settings.
+const OLD_DATA_ENV: &str = "NFX_DESKTOP_DATA"; // nfx-desktop's name; nutflix-viewer reads it too
+/// Test mode's variable under the viewer's old name. It is not read: a start with only this one
+/// set is refused, so an old harness fails at once and never runs as a normal start on the
+/// saved settings.
+const OLD_TEST_ENV: &str = "NFX_DESKTOP_TEST"; // nfx-desktop's name; nutflix-viewer refuses it
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Settings {
@@ -511,6 +518,10 @@ fn main() {
             std::process::exit(2);
         });
     }
+    if test.is_none() && std::env::var_os(OLD_TEST_ENV).is_some() {
+        eprintln!("{OLD_TEST_ENV} is set: test mode reads NUTFLIX_VIEWER_TEST now, set that one");
+        std::process::exit(2);
+    }
     tauri::Builder::default()
         .plugin(
             tauri::plugin::Builder::<tauri::Wry, ()>::new("nav-guard")
@@ -520,7 +531,10 @@ fn main() {
         .setup(move |app| {
             let dir = match std::env::var_os("NUTFLIX_VIEWER_DATA") {
                 Some(d) => PathBuf::from(d),
-                None => app.path().app_data_dir()?,
+                None => match std::env::var_os(OLD_DATA_ENV) {
+                    Some(d) => PathBuf::from(d),
+                    None => app.path().app_data_dir()?,
+                },
             };
             std::fs::create_dir_all(&dir)?;
             let key_path = dir.join("node.key");
