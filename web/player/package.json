@@ -21,7 +21,7 @@
     "unit:policy": "npm run --silent engine && tsx policy-unit.ts"
   },
   "devDependencies": {
-    "@types/node": "22.18.0",
+    "@types/node": "26.6.6",
     "esbuild": "0.25.10",
     "hls.js": "1.7.4",
     "p2p-media-loader-core": "4.0.0",
