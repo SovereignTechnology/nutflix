@@ -20,13 +20,13 @@ signed release notice carries `d` = `nutflixd` from 0.1.5; up to 0.1.4 they are
 `nfx-<version>-linux-x64.tar.gz` and `d` = `nfx`. Records written before the change (reviews,
 decision records, release notes, spikes) keep the old names.
 
-**Status (2026-11-26):** this tree is NFX 0.1.4 plus what has merged since. A release is a
+**Status (2026-12-01):** NFX 0.1.4 is the latest release, cut on 2026-12-01 at `78eb6a8`. A release is a
 prebuilt node and packager for linux-x64 on the
-[Releases page](https://github.com/SovereignTechnology/nutflix/releases), free video only. 0.1.2
-is the latest one published; 0.1.3 and 0.1.4 are written up and wait for their signed tags
-(release notes: [0.1.4](docs/nfx/releases/v0.1.4.md), [0.1.3](docs/nfx/releases/v0.1.3.md),
+[Releases page](https://github.com/SovereignTechnology/nutflix/releases), free video only
+([release notes](docs/nfx/releases/v0.1.4.md); it includes [0.1.3](docs/nfx/releases/v0.1.3.md), which was not
+published on its own; earlier:
 [0.1.2](docs/nfx/releases/v0.1.2.md), [0.1.1](docs/nfx/releases/v0.1.1.md),
-[0.1.0](docs/nfx/releases/v0.1.0.md)). `nutflixd` serves
+[0.1.0](docs/nfx/releases/v0.1.0.md)). This tree is 0.1.4 plus what has merged since. `nutflixd` serves
 browsers directly, through NATs, signaling only over Nostr relays (its mesh endpoint, NFX-10 §6),
 and since 0.1.3 its embedded scoped relay can carry that signaling too (`--embed-relay-mesh`);
 since 0.1.4 that relay keeps its manifests across a restart (`--state`) and a client can find a

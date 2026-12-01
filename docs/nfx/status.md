@@ -16,14 +16,14 @@ rust-forward), `zizmor.yml`, `nightly.yml` (advisories, miri), `release.yml` and
 dormant twin: it runs nothing. What the sections below say of the private
 GitLab project, of GitLab CI and of its shared runner is as it stood before that.
 
-Updated 2026-11-27 · `main` = `56b913e` · plan: ADR 0008 + `spec/` · Phase A and M1 complete · no spec document frozen before 0.10.0
+Updated 2026-12-01 · `main` = `78eb6a8` · plan: ADR 0008 + `spec/` · Phase A and M1 complete · no spec document frozen before 0.10.0
 
 ## Since 2026-11-09
 
 The log below stops on 2026-11-09. This section lists what landed after it, one line each;
 the release notes and decision records have the detail. Releases 0.1.0 to 0.1.2 are tagged
-and published. 0.1.3 and 0.1.4 are written up and not yet tagged: their date is that of the
-release commit on `main`.
+and published. 0.1.3 was not published on its own: its changes ship in 0.1.4. 0.1.4 was cut
+on 2026-12-01 at `78eb6a8`, the commit its signed tag goes on.
 
 - **2026-11-06, [0.1.0](releases/v0.1.0.md)** (published): the first release, the headless
   node and the packager prebuilt for linux-x64, free video only.
@@ -33,17 +33,19 @@ release commit on `main`.
   through NATs with Nostr relays as the only signaling path (the mesh endpoint, NFX-10 §6);
   a STUN responder; seeders that hold only some renditions; one rendition by default; the
   browser player as a library.
-- **2026-11-19, [0.1.3](releases/v0.1.3.md)** (not yet tagged): a scoped relay may carry
-  mesh signaling (kind 25050, `--embed-relay-mesh`), by an amendment of frozen NFX-04 in
-  place.
-- **2026-11-25, [0.1.4](releases/v0.1.4.md)** (not yet tagged): the embedded relay keeps its
+- **2026-11-19, [0.1.3](releases/v0.1.3.md)** (not published on its own; it ships in 0.1.4):
+  a scoped relay may carry mesh signaling (kind 25050, `--embed-relay-mesh`), by an
+  amendment of frozen NFX-04 in place.
+- **2026-12-01, [0.1.4](releases/v0.1.4.md)** (cut at `78eb6a8`; first written up on
+  2026-11-25 at `226fd79`, then re-cut, #148): the embedded relay keeps its
   manifests across a restart (`--state`); STUN servers are found over Nostr, with the
-  node's `stun` subcommand; stats for nerds; an opt-in remote candidate filter in the web library.
+  node's `stun` subcommand; stats for nerds; an opt-in remote candidate filter in the web
+  library; and everything in the list below, which merged between those two commits.
   Decision records [0106](../decisions/0106-relay-manifest-persistence.md),
   [0107](../decisions/0107-stun-from-nostr-creator-or-fallback.md) and
   [0108](../decisions/0108-stun-at-your-own-relays.md).
 
-Merged after the 0.1.4 release commit (`226fd79`), so in no release's notes:
+Merged after the first 0.1.4 release commit (`226fd79`) and before the re-cut, so part of 0.1.4:
 
 - **2026-11-25, NFX-17, seeder lookup, Draft** (#119, `4b6095c`;
   [NFX-17](../../spec/nfx-17-seeder-lookup.md), decision record
@@ -83,9 +85,26 @@ Merged after the 0.1.4 release commit (`226fd79`), so in no release's notes:
   beacon, ticket or lookup answer sent to a relay reached at a public address names only
   public and configured external addresses; the full list goes only to relays reached at a
   private one. `nutflixd run --public-addrs-only` is for an embedded relay behind a proxy.
-- **2026-11-27, nothing is frozen before 0.10.0** ([`spec/README.md`](../../spec/README.md)):
-  NFX-01 to NFX-06 return from Frozen to Draft by the maintainer's decision; no rule changes
-  with it. Until 0.10.0 a spec change is an edit in place with a changelog line.
+- **2026-11-30, `nostr` 0.45.8, `nostr-sdk` 0.45.7 and curve25519-dalek 5.1.0** (#150,
+  `d6a7117`; [`crates/Cargo.toml`](../../crates/Cargo.toml)): the 0.45.6 versions of both
+  nostr crates were yanked, and RUSTSEC-2026-0620 names curve25519-dalek 5.0.0. The desktop
+  lock gains the two packages #134 added and cookie 0.18.3 (RUSTSEC-2026-0594).
+- **2026-11-30, lookup answers draw on the relay share** (#152, `5a1d7ef`;
+  [`relay_share.rs`](../../crates/nfx-node/src/relay_share.rs), NFX-17 §3): a tell goes to a
+  relay only within this key's share of it, at most 15 a minute, and a relay that answers
+  `rate-limited:` or `blocked:` pauses tells and beacons to it, from 1 minute doubling to 30.
+
+Merged after the 0.1.4 cut (`78eb6a8`), so in no release's notes:
+
+- **2026-12-01, new names** (#138): the node `nfxd` is `nutflixd`, the packager `nfx-package` is `nutflix-package`
+  and the viewer `nfx-desktop` (`crates/desktop`) is `nutflix-viewer`; this repository is
+  `nutflix` on GitHub, and on Nostr its identifier stays `nfx`. The protocol is still NFX and
+  the library crates keep their `nfx-` names. From 0.1.5 a release's tarball is
+  `nutflixd-<version>-linux-x64.tar.gz` and its signed notice carries `d` = `nutflixd`. The
+  living documents were checked against the tree in the same change.
+- **2026-12-01, nothing is frozen before 0.10.0** ([`spec/README.md`](../../spec/README.md)):
+  NFX-01 to NFX-06 return from Frozen to Draft by the maintainer's decision of 2026-11-27; no
+  rule changes with it. Until 0.10.0 a spec change is an edit in place with a changelog line.
 
 ## Since 2026-10-25
 
