@@ -46,15 +46,16 @@ Needs WebKitGTK plus these GStreamer plugins (spike S2):
 
 ## Data
 
-The data directory is the app's data dir, or `NUTFLIX_VIEWER_DATA`. When that is not set,
-`NFX_DESKTOP_DATA` (the variable's name while nutflix-viewer was nfx-desktop) is read instead,
-so a setup made before the rename keeps its key and settings. In the directory:
+The data directory is the app's data dir, or `NUTFLIX_VIEWER_DATA`:
 
 | Path | What |
 |---|---|
 | `node.key` | This node's Nostr key, mode 0600, created on first run. Never printed; only the public key is shown. |
 | `settings.json` | `relays` (Nostr scoped relays), `iroh_relays` (the network's own iroh relays; none disables relaying, so direct connections only), `share` (`false` unless turned on), and for seeder ratings `rating_root` (the user's key, hex; unset = off), `rating_trusted` (more keys, hex) and `general_relays`. |
-| `store/` | Content by sha256. `store/.nutflixd/` holds iroh-blobs' index (`store/.nfxd/` in a data directory made before the rename; it is kept and used). |
+| `store/` | Content by sha256. `store/.nutflixd/` holds iroh-blobs' index. A data directory made before the rename has `store/.nfxd/` instead: it is kept and used as long as there is no `store/.nutflixd/` (with both, `.nutflixd` is used). |
+
+`NFX_DESKTOP_DATA`, the variable's name while nutflix-viewer was nfx-desktop, is read when
+`NUTFLIX_VIEWER_DATA` is not set, so a setup made before the rename keeps its key and settings.
 
 ## Security
 
