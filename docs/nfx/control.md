@@ -93,7 +93,7 @@ there is one. Never a key, never a peer's address, never a path.
 ### 4.1 `hello` (read)
 
 ```json
-{"proto": 1, "client": "nfx-manager/0.1.0"}
+{"proto": 1, "client": "nutflix-manager/0.1.0"}
 ```
 
 `client` is at most 64 characters and is only written to the log.

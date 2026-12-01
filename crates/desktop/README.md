@@ -18,10 +18,9 @@ address (`38504:<creator>:<namespace>:<video-id>`). It then:
    off by default too;
 5. shows where the bytes came from in "Stats for nerds" (right-click the video, the button
    under it, or `n`; nfx #99): each iroh seeder by a short id with the bytes and blobs it
-   sent, what this node serves to browsers, and the player's own numbers (resolution,
-   buffer, dropped frames). Seeders' addresses and whether a path is direct or through a
-   relay appear only behind its "Show addresses" switch, which is off each time the panel
-   opens.
+   sent, and the player's own numbers (resolution, buffer, dropped frames). Seeders'
+   addresses and whether a path is direct or through a relay appear only behind its "Show
+   addresses" switch, which is off each time the panel opens.
 
 ```sh
 ./run.sh      # build (release) and start; needs web/player's npm ci for hls.js
@@ -53,7 +52,10 @@ The data directory is the app's data dir, or `NUTFLIX_VIEWER_DATA`:
 |---|---|
 | `node.key` | This node's Nostr key, mode 0600, created on first run. Never printed; only the public key is shown. |
 | `settings.json` | `relays` (Nostr scoped relays), `iroh_relays` (the network's own iroh relays; none disables relaying, so direct connections only), `share` (`false` unless turned on), and for seeder ratings `rating_root` (the user's key, hex; unset = off), `rating_trusted` (more keys, hex) and `general_relays`. |
-| `store/` | Content by sha256. `store/.nfxd/` holds iroh-blobs' index. |
+| `store/` | Content by sha256. `store/.nutflixd/` holds iroh-blobs' index. A data directory made before the rename has `store/.nfxd/` instead: it is kept and used as long as there is no `store/.nutflixd/` (with both, `.nutflixd` is used). |
+
+`NFX_DESKTOP_DATA`, the variable's name while nutflix-viewer was nfx-desktop, is read when
+`NUTFLIX_VIEWER_DATA` is not set, so a setup made before the rename keeps its key and settings.
 
 ## Security
 

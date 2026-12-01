@@ -1,4 +1,4 @@
-# 113. A manager window for nfxd over a private control socket
+# 113. A manager window for nutflixd over a private control socket
 
 Date: 2026-11-26
 
@@ -11,7 +11,7 @@ local to one machine and is not an NFX protocol document. Tracking issue: #135.
 
 ## Context
 
-- `nfxd` is headless. Its settings are command-line flags, its output is status lines on
+- `nutflixd` is headless. Its settings are command-line flags, its output is status lines on
   stderr, and a running node offers nothing to ask or change: no socket, no admin route,
   no status file. `Daemon` can start, report states and shut down; it cannot add, pause,
   remove or list a video.
@@ -26,16 +26,16 @@ local to one machine and is not an NFX protocol document. Tracking issue: #135.
 
 ## Decision
 
-1. **Two programs, never one.** The window is `nfx-manager`, a new crate in
+1. **Two programs, never one.** The window is `nutflix-manager`, a new crate in
    `crates/manager` with its own Cargo workspace, as `crates/desktop` has. It contains no
-   node code and links none of `nfxd`'s dependencies. The node is always the `nfxd`
+   node code and links none of `nutflixd`'s dependencies. The node is always the `nutflixd`
    binary built from the main workspace, so the node, and later the wallet, is always
    code the lock covers (`crates/ci/check-locked.sh`). A manager with a node inside it
    would be money code resolved by a lock file the lock never reads.
 2. **egui, not a web view.** The window is drawn by Rust code (egui and eframe, the glow
    renderer). There is no HTML, no JavaScript and no browser engine. The features that
    open links, read system fonts or keep state on disk are off.
-3. **One way in: a Unix socket.** `nfxd run --control <path>` opens a pathname
+3. **One way in: a Unix socket.** `nutflixd run --control <path>` opens a pathname
    `AF_UNIX` socket, mode 0600, in a directory it creates 0700. It refuses a directory
    that is a symlink, belongs to another user, or is open to group or other. It takes a
    lock file first, so a second node cannot take the socket from a running one. It checks
@@ -59,11 +59,11 @@ local to one machine and is not an NFX protocol document. Tracking issue: #135.
    refuses to delete the files of a video this node published: that copy may be the only
    one. `add` is refused at the storage cap; the manager never evicts to make room.
 8. **Its own node, in the background.** When no node is running the window offers to
-   start one. It starts the `nfxd` beside its own executable (found through
+   start one. It starts the `nutflixd` beside its own executable (found through
    `/proc/self/exe`, never `PATH`), in its own process group, and that node keeps seeding
    after the window closes. The window says so the first time, and **Stop node** ends it.
    Nothing is installed to start at login.
-9. **The tray icon is a third program.** `nfx-tray` owns the icon and is the only one of
+9. **The tray icon is a third program.** `nutflix-tray` owns the icon and is the only one of
    the three that talks to D-Bus. Closing the window ends the window's process; the icon
    stays and starts the window again. Its menu shows numbers only, never a title.
 10. **The window and the tray helper sandbox themselves.** At the start of `main`, after
@@ -78,7 +78,7 @@ local to one machine and is not an NFX protocol document. Tracking issue: #135.
     stay on a terminal. Attached to a node on another machine, the window ignores the
     capability unless its user turns it on for that node. This waits for #79 and M2.1;
     until then the wallet tab says it is not in this build.
-12. **Where the protocol's types live.** `crates/nfxd/src/control/proto.rs` holds them and
+12. **Where the protocol's types live.** `crates/nutflixd/src/control/proto.rs` holds them and
     depends on serde only. The manager includes that one file by path, and golden vectors
     hold the two sides together. They become a crate of their own at the re-pin M2.1
     needs anyway: a new member of the main workspace is a re-pin.
@@ -117,7 +117,7 @@ local to one machine and is not an NFX protocol document. Tracking issue: #135.
   `crates/manager/check.sh` is the gate, as `crates/desktop` is checked today.
 - **"Bytes sent" comes later.** Nothing in `nfx-node` counts what a node uploads. The
   library shows size, progress, bytes received and seeders known first.
-- **`nfxd` gains flags:** `--control`, `--control-allow-uid`, `--control-allow-shutdown`.
+- **`nutflixd` gains flags:** `--control`, `--control-allow-uid`, `--control-allow-shutdown`.
   Its `publish` and `delete` logic moves from the binary into the library, unchanged.
 - **Keep-and-seed (decision 0110, NFX-18) is the base.** A video the manager adds is kept
   for the reason `downloaded`, one it publishes for `published`, and neither is evicted to
