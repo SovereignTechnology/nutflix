@@ -863,7 +863,7 @@ ICE, and a NAT test.
   it is there (was: nothing, so a newcomer whose key is lower waited for the member's next
   presence, up to 30 s): on a newcomer's `connect`, a member whose key is higher sends its
   own out of turn, a page at most once per 30 s per room. No two `connect`s of a session in
-  one room go less than 10 s apart, as NFX-04 §2 admits (nfxd's 5 s was under it); one due
+  one room go less than 10 s apart, as NFX-04 §2 admits (nutflixd's 5 s was under it); one due
   sooner waits. §6.2 lets a client stop gathering 300 ms after its first server-reflexive
   candidate, so a STUN server that never answers no longer costs 5 s per side, and lets a
   native client reuse one gathering. Nothing on the wire changes.
