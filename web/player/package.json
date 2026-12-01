@@ -28,6 +28,6 @@
     "p2p-media-loader-hlsjs": "4.0.0",
     "playwright": "1.63.0",
     "tsx": "4.23.15",
-    "typescript": "5.9.3"
+    "typescript": "7.0.2"
   }
 }
