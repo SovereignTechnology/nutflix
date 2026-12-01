@@ -1,4 +1,4 @@
-//! The NFX desktop viewer (ADR 0008): `nfxd`'s [`Daemon`] behind a Tauri 2 window.
+//! The NFX desktop viewer (ADR 0008): `nutflixd`'s [`Daemon`] behind a Tauri 2 window.
 //!
 //! - **Resolve and fetch**: a manifest address (`a` tag) is resolved over the configured
 //!   scoped relays; seeders come from verified beacons; bytes arrive over iroh and are
@@ -15,7 +15,7 @@
 //!   user has answered it. The switch stops all announcing at once; kept files stay. No
 //!   address that is not public is ever announced (`public_addrs_only`), and the router is
 //!   never asked to open a port. Videos are fetched from an iroh endpoint with a fresh key
-//!   that serves nothing, never the one beacons name (NFX-18 §4: nfxd's `keep_on_request`
+//!   that serves nothing, never the one beacons name (NFX-18 §4: nutflixd's `keep_on_request`
 //!   does that). Kept videos share a disk cap (20 GiB unless set): the least recently
 //!   watched make room, never the one playing. A play that ends before the minute keeps
 //!   nothing: its files go when the next play starts, or at the next start.
@@ -34,8 +34,8 @@
 //! never printed), `settings.json` (relays, sharing, the notice, the cap, ratings),
 //! `kept.json`, `history.json`, and `store/` (content by sha256).
 //!
-//! Test mode (`NFX_DESKTOP_TEST` = `{"a", "relays", "iroh_relays", "share", "keep_after_s",
-//! "rating_root", "general_relays"}` JSON, optional `NFX_DESKTOP_DATA` = data directory):
+//! Test mode (`NUTFLIX_VIEWER_TEST` = `{"a", "relays", "iroh_relays", "share", "keep_after_s",
+//! "rating_root", "general_relays"}` JSON, optional `NUTFLIX_VIEWER_DATA` = data directory):
 //! the page plays that address by itself, reports each step on stdout as JSON lines and
 //! exits with `RESULT PASS|FAIL`.
 
@@ -44,9 +44,9 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use http_body_util::BodyExt as _;
-use nfxd::daemon::{Config, Daemon, VideoState};
-use nfxd::keep::{self, Budget, FsStore, History, Kept, KeptVideo};
-use nfxd::key;
+use nutflixd::daemon::{Config, Daemon, VideoState};
+use nutflixd::keep::{self, Budget, FsStore, History, Kept, KeptVideo};
+use nutflixd::key;
 use serde::{Deserialize, Serialize};
 use tauri::http::{Method, Response, StatusCode};
 use tauri::{Manager, State};
@@ -296,8 +296,8 @@ impl AppState {
             let store = self.store()?;
             match keep::sweep(&store, &lib.kept.roots()) {
                 Ok(0) => {}
-                Ok(n) => nfxd::status!("nfx-desktop: deleted {n} files no kept video uses"),
-                Err(e) => nfxd::status!("nfx-desktop: sweeping the store: {e}"),
+                Ok(n) => nutflixd::status!("nutflix-viewer: deleted {n} files no kept video uses"),
+                Err(e) => nutflixd::status!("nutflix-viewer: sweeping the store: {e}"),
             }
         }
         Ok(())
@@ -332,7 +332,7 @@ impl AppState {
             if let Some(a) = playing {
                 tauri::async_runtime::spawn(async move {
                     if let Err(e) = d.watch(&a, WATCH_TIMEOUT).await {
-                        nfxd::status!("nfx-desktop: watching again after a restart: {e}");
+                        nutflixd::status!("nutflix-viewer: watching again after a restart: {e}");
                     }
                 });
             }
@@ -376,7 +376,7 @@ impl AppState {
 
 fn logged<E: std::fmt::Display>(what: &str, r: Result<(), E>) {
     if let Err(e) = r {
-        nfxd::status!("nfx-desktop: {what}: {e}");
+        nutflixd::status!("nutflix-viewer: {what}: {e}");
     }
 }
 
@@ -1025,9 +1025,9 @@ fn load_settings(path: &Path) -> Settings {
 }
 
 fn main() {
-    let test: Option<TestConfig> = std::env::var("NFX_DESKTOP_TEST")
+    let test: Option<TestConfig> = std::env::var("NUTFLIX_VIEWER_TEST")
         .ok()
-        .map(|j| serde_json::from_str(&j).expect("NFX_DESKTOP_TEST is JSON"));
+        .map(|j| serde_json::from_str(&j).expect("NUTFLIX_VIEWER_TEST is JSON"));
     if test.is_some() {
         std::thread::spawn(|| {
             std::thread::sleep(Duration::from_secs(240));
@@ -1042,7 +1042,7 @@ fn main() {
                 .build(),
         )
         .setup(move |app| {
-            let dir = match std::env::var_os("NFX_DESKTOP_DATA") {
+            let dir = match std::env::var_os("NUTFLIX_VIEWER_DATA") {
                 Some(d) => PathBuf::from(d),
                 None => app.path().app_data_dir()?,
             };
@@ -1060,12 +1060,12 @@ fn main() {
             let (kept, kept_unreadable) = match Kept::load(&dir.join("kept.json")) {
                 Ok(kept) => (kept, false),
                 Err(e) => {
-                    nfxd::status!("nfx-desktop: kept.json: {e}; the store is not swept");
+                    nutflixd::status!("nutflix-viewer: kept.json: {e}; the store is not swept");
                     (Kept::default(), true)
                 }
             };
             let history = History::load(&dir.join("history.json")).unwrap_or_else(|e| {
-                nfxd::status!("nfx-desktop: history.json: {e}; starting a new one");
+                nutflixd::status!("nutflix-viewer: history.json: {e}; starting a new one");
                 History::default()
             });
             let keep_after = test
@@ -1125,7 +1125,7 @@ mod tests {
         DEFAULT_CAP_GIB, Play, SETTINGS_VERSION, Settings, SettingsForm, checked, keep_state,
         load_settings,
     };
-    use nfxd::daemon::VideoState;
+    use nutflixd::daemon::VideoState;
 
     /// NIP-19's example key.
     const NPUB: &str = "npub10elfcs4fr0l0r8af98jlmgdh9c8tcxjvz9qkw038js35mp4dma8qzvjptg";
@@ -1210,7 +1210,8 @@ mod tests {
 
     #[test]
     fn sharing_turns_on_once_at_the_upgrade_and_an_off_chosen_after_it_stays_off() {
-        let dir = std::env::temp_dir().join(format!("nfx-desktop-settings-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("nutflix-viewer-settings-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");

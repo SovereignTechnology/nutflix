@@ -1,6 +1,6 @@
 # NFX desktop viewer
 
-A Tauri 2 window around `nfxd`'s node. Give it one or more scoped relays and a video
+A Tauri 2 window around `nutflixd`'s node. Give it one or more scoped relays and a video
 address (`38504:<creator>:<namespace>:<video-id>`). It then:
 1. resolves the signed manifest (NFX-02) and learns seeders from verified beacons
    (NFX-03);
@@ -62,7 +62,7 @@ Needs WebKitGTK plus these GStreamer plugins (spike S2):
 
 ## Data
 
-The data directory is the app's data dir, or `NFX_DESKTOP_DATA`:
+The data directory is the app's data dir, or `NUTFLIX_VIEWER_DATA`:
 
 | Path | What |
 |---|---|

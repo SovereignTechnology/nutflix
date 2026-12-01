@@ -2,7 +2,7 @@
 //! user's watch history, which kept videos make room at a disk cap, and a budget on how much
 //! it starts to keep. Two small JSON files in the app's data directory, each written whole
 //! and atomically, and the NFX store, read here only to learn which files a video has and to
-//! delete them. `nfxd run` uses none of it; the desktop viewer does.
+//! delete them. `nutflixd run` uses none of it; the desktop viewer does.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::fs::{self, File};
@@ -425,7 +425,7 @@ mod tests {
     use super::*;
 
     fn tmp(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("nfxd-keep-{}-{name}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("nutflixd-keep-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
