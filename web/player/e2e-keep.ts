@@ -3,7 +3,7 @@
  * ephemeral ports): a browser keeps a video it played past the minimum in IndexedDB, and plays
  * it again from there with the origin refusing every file.
  *
- *   ffmpeg 16 s clip → nfx-package → nfxd seeding it (the origin, behind a gate that logs every
+ *   ffmpeg 16 s clip → nutflix-package → nutflixd seeding it (the origin, behind a gate that logs every
  *   request and can refuse them all; its embedded relay for the mesh's signaling, with no peer)
  *   → headless Chromium with a persistent profile in a temporary directory (never a real
  *   profile) on the test page with `&keep=1`.
@@ -207,25 +207,25 @@ interface KeptFile {
 async function main(): Promise<void> {
   if (!existsSync(join(here, 'out/player.js'))) throw new Error('no out/player.js: run npm run build first');
   if (!existsSync(join(here, 'out-e2e/e2e-keep-fixture.js'))) throw new Error('no out-e2e/e2e-keep-fixture.js: run npm run e2e:keep');
-  run('cargo', ['build', '--locked', '--manifest-path', join(crates, 'Cargo.toml'), '-p', 'nfxd', '-p', 'nfx-media', '--bins']);
+  run('cargo', ['build', '--locked', '--manifest-path', join(crates, 'Cargo.toml'), '-p', 'nutflixd', '-p', 'nfx-media', '--bins']);
 
   // ---- the video, and the node: origin, embedded relay, no mesh endpoint (no peer) ----
   const clip = join(work, 'clip.mp4');
   run(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=1280x720:rate=30', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000', '-t', String(CLIP_S), '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-c:a', 'aac', clip]);
   const pkg = join(work, 'pkg');
-  run(bin('nfx-package'), [clip, '--video', 'nfx:testnet:1:keep-e2e', '--out', pkg, '--max-height', '720', '--preset', 'veryfast']);
+  run(bin('nutflix-package'), [clip, '--video', 'nfx:testnet:1:keep-e2e', '--out', pkg, '--max-height', '720', '--preset', 'veryfast']);
   const meta = JSON.parse(readFileSync(join(pkg, 'nfx.json'), 'utf8')) as { root: string; video: string };
   const key = join(work, 'node.key'); // a throwaway key, made here, removed with `work`
-  const pubkey = run(bin('nfxd'), ['key', 'new', key]).split('\n')[0]!;
+  const pubkey = run(bin('nutflixd'), ['key', 'new', key]).split('\n')[0]!;
   const a = `38504:${pubkey}:${meta.video}`;
   const node = await start(
-    bin('nfxd'),
+    bin('nutflixd'),
     ['run', '--key', key, '--store', join(pkg, 'store'), '--seed', a, '--embed-relay', '127.0.0.1:0', '--origin', '127.0.0.1:0'],
     [/embedded relay: (ws:\/\/\S+)/, /origin: (http:\/\/\S+?)\/?\s/],
   );
   const relay = node.matches[0]![1]!;
   const origin = node.matches[1]![1]!.replace(/\/$/, '');
-  run(bin('nfxd'), ['publish', '--key', key, '--relay', relay, '--package', pkg, '--title', 'Keep e2e']);
+  run(bin('nutflixd'), ['publish', '--key', key, '--relay', relay, '--package', pkg, '--title', 'Keep e2e']);
   const seedBy = Date.now() + 60_000;
   while (!node.text().includes(`${a}: Seeding`)) {
     if (Date.now() > seedBy) throw new Error(`never seeding:\n${node.text().slice(-4000)}`);
