@@ -11,7 +11,7 @@ public network at that release; this page is the current state.
 | Service | Address | State |
 |---|---|---|
 | iroh relay | `https://iroh.nutflix.xyz/` | Running. |
-| Scoped Nostr relay (NFX-04) | `wss://relay.nutflix.xyz` | Running. Admits only NFX-04 events for `nfx:testnet:1`. |
+| Scoped Nostr relay (NFX-04) | `wss://relay.nutflix.xyz` | Running. Admits only NFX-04 events for `nfx:testnet:1`, and the testnet's mesh signaling (kind 25050), which names no network (see below). |
 
 The iroh relay is n0's `iroh-relay` 1.2.0 with a publicly trusted certificate, so no
 `--iroh-relay-ca` is needed. It listens on IPv4 only for now. QUIC address discovery is off,
