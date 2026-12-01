@@ -9,7 +9,7 @@
         "method": "hello",
         "params": {
           "proto": 1,
-          "client": "nfx-manager/0.1.0"
+          "client": "nutflix-manager/0.1.0"
         }
       }
     },
