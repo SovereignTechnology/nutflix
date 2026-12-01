@@ -37,8 +37,8 @@ const SLACK: Duration = Duration::from_secs(1);
 /// One relay's key, however its URL is spelled (a trailing slash, letter case): the form
 /// nostr-sdk's `RelayUrl` gives without its trailing slash, so every caller with its own
 /// client (the beacon loop, NFX-17's answerer) counts against the same share. A string that
-/// does not parse keys as itself.
-fn key(url: &str) -> String {
+/// does not parse keys as itself. [`crate::relay_class`] keys relays the same way.
+pub fn key(url: &str) -> String {
     nostr_sdk::prelude::RelayUrl::parse(url).map_or_else(
         |_| url.to_owned(),
         |u| u.as_str_without_trailing_slash().to_owned(),
@@ -161,11 +161,18 @@ impl RelayShare {
     }
 
     /// `url`'s answer to an event sent through this share: a refusal that asks to slow down
-    /// pauses it ([`PAUSE_MIN`], doubling to [`PAUSE_MAX`]); an acceptance ends the pause.
+    /// pauses it ([`PAUSE_MIN`], doubling to [`PAUSE_MAX`]); an acceptance ends the doubling.
     /// Other refusals (a relay down, an event it does not want) change nothing.
+    ///
+    /// Nothing is sent while a relay is paused, so an answer that arrives in a pause is to an
+    /// event sent before it and changes nothing: the refusals of one burst are one pause, and
+    /// a late acceptance does not cut it short.
     pub fn answered(&self, url: &str, answer: Result<(), &str>, now: Instant) {
         let mut map = self.relays.lock().unwrap_or_else(PoisonError::into_inner);
         let r = map.entry(key(url)).or_default();
+        if r.paused(now) {
+            return;
+        }
         match answer {
             Ok(()) => {
                 r.pause = Duration::ZERO;
@@ -322,6 +329,29 @@ mod tests {
         assert!(!s.tell("wss://scoped.example", now));
         s.answered("wss://g.example", Err("invalid: bad tag"), now + PAUSE_MIN);
         assert!(s.tell("wss://g.example", now + PAUSE_MIN));
+    }
+
+    #[test]
+    fn a_burst_of_refusals_is_one_pause_and_a_late_acceptance_does_not_end_it() {
+        let s = RelayShare::new(PERIOD, []);
+        let t0 = Instant::now();
+        let r = urls(&["wss://g.example"]);
+        let sec = Duration::from_secs(1);
+        // Tells go out together, so one refused burst comes back as several refusals.
+        for _ in 0..8 {
+            s.answered("wss://g.example", Err("rate-limited: slow down"), t0);
+        }
+        s.answered("wss://g.example", Err("blocked: no"), t0 + sec);
+        // The answer to an event sent before the refusal, read after it.
+        s.answered("wss://g.example", Ok(()), t0 + sec);
+        assert!(!s.tell("wss://g.example", t0 + PAUSE_MIN - sec));
+        assert_eq!(s.beacon("v", 1, &r, t0 + PAUSE_MIN - sec).paused, 1);
+        assert_eq!(s.beacon("v", 1, &r, t0 + PAUSE_MIN).paused, 0, "one pause");
+        // Refused again after it: the second pause, of 2 minutes.
+        let t1 = t0 + PAUSE_MIN;
+        s.answered("wss://g.example", Err("rate-limited:"), t1);
+        assert_eq!(s.beacon("v", 1, &r, t1 + PAUSE_MIN * 2 - sec).paused, 1);
+        assert_eq!(s.beacon("v", 1, &r, t1 + PAUSE_MIN * 2).paused, 0);
     }
 
     #[test]

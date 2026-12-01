@@ -21,6 +21,7 @@ use nfx_proto::lookup::{self, KIND_LOOKUP, Parsed, Type};
 use nostr_sdk::prelude as ns;
 
 use crate::nostr::{BEACON_TTL, from_nostr, to_nostr};
+use crate::relay_share::RelayShare;
 
 /// Asks verified per second per relay; the rest are dropped unverified.
 pub const VERIFY_PER_SEC: u32 = 32;
@@ -309,7 +310,16 @@ pub struct Answerer {
 impl Answerer {
     /// Connect to `relays`, without waiting for them, and start answering for the videos given
     /// to [`Answerer::serve`]. `secret` is the key this node signs its beacons with.
-    pub async fn start(relays: &[String], secret: [u8; 32]) -> crate::Result<Self> {
+    ///
+    /// Tells come out of `share`, this key's share of each relay (NFX-03 §7, decision record
+    /// 0111), which its beacons draw on too (NFX-17 §3): a tell with no room on a relay is not
+    /// sent there, and a relay's `rate-limited:` or `blocked:` answer to one pauses tells and
+    /// beacons to it alike.
+    pub async fn start(
+        relays: &[String],
+        secret: [u8; 32],
+        share: Arc<RelayShare>,
+    ) -> crate::Result<Self> {
         let client = ns::Client::default();
         for url in relays {
             client
@@ -319,7 +329,7 @@ impl Answerer {
         }
         client.connect().await;
         let book = Arc::new(Mutex::new(Book::new(now_ms())));
-        let task = tokio::spawn(run(client.clone(), book.clone(), secret));
+        let task = tokio::spawn(run(client.clone(), book.clone(), secret, share));
         Ok(Self {
             book,
             client,
@@ -350,7 +360,7 @@ impl Answerer {
 /// A subscription as held: its id, its network and the videos it asks about.
 type Held = (ns::SubscriptionId, String, Vec<String>);
 
-async fn run(client: ns::Client, book: Arc<Mutex<Book>>, secret: [u8; 32]) {
+async fn run(client: ns::Client, book: Arc<Mutex<Book>>, secret: [u8; 32], share: Arc<RelayShare>) {
     let mut notes = client.notifications();
     let mut check = tokio::time::interval(SUBSCRIPTION_CHECK);
     check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -371,9 +381,23 @@ async fn run(client: ns::Client, book: Arc<Mutex<Book>>, secret: [u8; 32]) {
                         .unwrap_or_else(PoisonError::into_inner)
                         .offer(&ask, relay_url.as_str(), &secret, now_ms());
                     let Some(tell) = tell.and_then(|t| to_nostr(&t).ok()) else { continue };
+                    // Within this key's share of the relay, or not at all: the periodic beacon
+                    // covers the viewer.
+                    if !share.tell(relay_url.as_str(), tokio::time::Instant::now()) {
+                        continue;
+                    }
                     if let Some(relay) = client.relays().await.get(&relay_url).cloned() {
+                        let share = share.clone();
                         tokio::spawn(async move {
-                            let _ = relay.send_event(&tell).ok_timeout(SEND_TIMEOUT).await;
+                            let sent = relay.send_event(&tell).ok_timeout(SEND_TIMEOUT).await;
+                            // A refusal's pause runs from its answer. A timeout is no answer,
+                            // and changes nothing (`RelayShare::answered`).
+                            let why = sent.err().map(|e| e.to_string());
+                            share.answered(
+                                relay_url.as_str(),
+                                why.as_deref().map_or(Ok(()), Err),
+                                tokio::time::Instant::now(),
+                            );
                         });
                     }
                 }
