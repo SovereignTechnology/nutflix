@@ -1,4 +1,4 @@
-//! Publishing a creator's video (NFX-02): what `nfxd publish` does, as functions, so a
+//! Publishing a creator's video (NFX-02): what `nutflixd publish` does, as functions, so a
 //! running node can do the same over the relays it already holds.
 
 use nfx_node::nostr::{Relays, sign_manifest};
