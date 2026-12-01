@@ -16,7 +16,7 @@ rust-forward), `zizmor.yml`, `nightly.yml` (advisories, miri), `release.yml` and
 dormant twin: it runs nothing. What the sections below say of the private
 GitLab project, of GitLab CI and of its shared runner is as it stood before that.
 
-Updated 2026-12-01 · `main` = `78eb6a8` · plan: ADR 0008 + `spec/` · Phase A and M1 complete · no spec document frozen before 0.10.0
+Updated 2026-12-01 · `main` = `66e086d` · plan: ADR 0008 + `spec/` · Phase A and M1 complete · no spec document frozen before 0.10.0
 
 ## Since 2026-11-09
 
