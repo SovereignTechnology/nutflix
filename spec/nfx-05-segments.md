@@ -1,6 +1,6 @@
 # NFX-05 — Segments & content integrity
 
-**Status: Frozen (M1)** · 2026-09-24 · depends on NFX-01/02
+**Status: Draft** (was Frozen at M1, 2026-09-24 to 2026-11-27) · 2026-09-24 · depends on NFX-01/02
 
 The data plane. One content-addressed unit (a **file**) used identically by every
 transport — iroh, HTTPS origin, and (NFX-10) WebRTC mesh — so all transports feed one
@@ -223,9 +223,12 @@ server generalizes to an origin when its admin pins NFX-05 content.
   and wrote the paths from the host's root, while NFX-03 §4 already had a beacon's
   `https` endpoint serve `GET <base>/<sha256>` under a base path, and the M1 player
   already fetched under one.
-- 2026-11-26 (**an exception to the freeze rule**, proposed in ADR 0112; for the
-  maintainer, sovtech, to decide over a `specver` bump, which would change every
-  namespace, room key and manifest): a browser needs no origin to start. §6 no longer says
+- **Returned to Draft, 2026-11-27** (the maintainer's decision, sovtech): no NFX document is
+  frozen before nfx 0.10.0 (`README.md`, status model). This entry changes no rule. Until the
+  document is frozen again, a change to it is an edit in place with a line in this changelog,
+  and a regenerated vector where it touches one; the freeze gate of NFX-01 §4 does not apply
+  to it until then.
+- 2026-12-01 (ADR 0112): a browser needs no origin to start. §6 no longer says
   every network needs an origin for "browser genesis": a browser can take its start-up
   files from peers over NFX-10's file channel (§6.10), so a network SHOULD have an origin,
   for manifest mirroring and as a backstop, and is conformant without one (was: "Every

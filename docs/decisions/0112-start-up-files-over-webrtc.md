@@ -72,7 +72,7 @@ checks.
 2. **A file channel** (NFX-10 §6.10): a WebRTC data channel, ordered and reliable, labelled
    `nfx-files/1`, beside p2p-media-loader's channel. p2p-media-loader's peer protocol is untouched.
    - On a stream-room connection the **offerer opens it once the first channel is open**, never with
-     the offer: an nfxd before this change binds the first channel that opens whatever its label
+     the offer: a nutflixd before this change binds the first channel that opens whatever its label
      (`crates/nfx-node/src/rtc_serve.rs:355`), and so does the web library as an answerer
      (`web/player/src/signal-nostr.ts:800`). Opened later, the file channel is ignored by both. On a
      video-room connection it is the only channel.
@@ -184,7 +184,7 @@ checks.
      waits 10 s on HTTP alone);
    - a provider may decline a role at once: the file channel declines `segment`, so an HTTP rescue of a
      segment is never delayed by it.
-9. **nfxd** joins the video room of each video it serves while it has at least one of its stream
+9. **nutflixd** joins the video room of each video it serves while it has at least one of its stream
    rooms, counted in its room limit (`MAX_ROOMS`), never offers there, answers within the sub-limit,
    closes a video-room connection 20 s after it finished sending its last answer, never while a
    request it admitted is open (NFX-10 §6.9), serves the file channel from its store, which
@@ -265,15 +265,15 @@ checks.
   only with `manifestJson` and Nostr signaling; rejected at once when WebRTC is blocked;
   `peers-only` never calls `fetch`).
 - **Browser end to end** (`web/player/e2e-no-origin.ts`): the test server serves the page and its
-  WASM and has no origin route at all from the first moment; an nfxd seeds over a stock relay.
-  Asserts the first frame, 20 s of play, levels equal to what nfxd holds, and no HTTP request but
-  the page's own. Then a second browser starts with nfxd stopped and takes its start-up files from
-  the first. Then a page with origins under `peers-then-https` against an nfxd without the file
-  channel rescues after the wait; and the previous library against the new nfxd plays as before. A
+  WASM and has no origin route at all from the first moment; a nutflixd seeds over a stock relay.
+  Asserts the first frame, 20 s of play, levels equal to what nutflixd holds, and no HTTP request but
+  the page's own. Then a second browser starts with nutflixd stopped and takes its start-up files from
+  the first. Then a page with origins under `peers-then-https` against a nutflixd without the file
+  channel rescues after the wait; and the previous library against the new nutflixd plays as before. A
   peer whose `have` lies (`whole` and `part` swapped, the `whole` ones' segments gone): the page
   sets them aside and plays the one named in `part`.
-- **NAT matrix** (`web/player/e2e-nat/run.sh`): a cell `nfxd-browser-no-origin` (no origin from the
-  first moment) and a cell in which browser B starts from browser A with no nfxd.
+- **NAT matrix** (`web/player/e2e-nat/run.sh`): a cell `nutflixd-browser-no-origin` (no origin from the
+  first moment) and a cell in which browser B starts from browser A with no nutflixd.
 - **Drill**: the site's playback proof run with the network's public seeder and its domain unreachable,
   from two vantages: the list, the first frame, 8 s of play, bytes over WebRTC, no origin request.
 

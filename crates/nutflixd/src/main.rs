@@ -7,12 +7,12 @@
 //!              [--description <md>] [--alt <text>] [--tag <t>]…
 //! nutflixd delete --key <file> --relay <url>… --a <a>…   withdraw your own videos (NFX-02 §6)
 //! nutflixd run [--key <file>] --store <dir> [--state <dir>] [--relay <url>]… [--iroh-relay <url>]… [--iroh-relay-ca <pem>]… [--relay-only]
-//!          [--iroh-bind <ip:port> [--iroh-external <ip:port>]…]
+//!          [--iroh-bind <ip:port> [--iroh-external <ip:port>]…] [--public-addrs-only]
 //!          [--seed <a>[#<id>,…]]… [--fetch <a>[#<id>,…]]… [--pull <a>[#<id>,…]]… [--origin <addr:port>]
 //!          [--https-url <url>] [--embed-relay <addr:port> [--embed-relay-mesh] [--embed-relay-stun-ads] [--embed-relay-stun-port <port>] [--embed-relay-lookup]]
 //!          [--embed-tracker <addr:port> [--bridge <ip:port> [--bridge-public <ip:port>] [--bridge-max-peers <n>] [--tracker-url <wss url>]]] [--namespace <ns>]…
 //!          [--stun <ip:port> [--stun-public <ip:port>]]
-//!          [--mesh-relay <wss url>… [--mesh-bind <ip:port> [--mesh-public <ip:port>]] [--mesh-stun <ip:port>]… [--mesh-max-peers <n>]
+//!          [--mesh-relay <wss url>… [--mesh-bind <ip:port> [--mesh-public <ip:port>]] [--mesh-stun <ip:port|host:port>]… [--mesh-max-peers <n>]
 //!           [--mesh-stun-from-nostr=false]]
 //!          [--allow-creator <hex>]… [--gossip [--gossip-peer <id>@<ip:port|relay-url>]…]
 //!          [--rating-root <npub|hex> --general-relay <url>… [--rating-trusted <npub|hex>]…]
@@ -38,21 +38,45 @@
 //! that item, naming the ids it has. The choice is per item because rendition ids are per
 //! video: each hash list names its own.
 //!
+//! `run` sends each video's beacon to every `--relay` every 30 s, within a share of each
+//! relay (NFX-03 §7): at most 20 beacons a minute per relay, so past 10 videos the videos take
+//! turns there, and a relay that answers `rate-limited:` or `blocked:` gets nothing for 1
+//! minute, doubling to 30, until it accepts again. nutflixd cannot tell a scoped relay from a
+//! general one yet, so the share applies to every `--relay`.
+//!
 //! `--iroh-relay-ca` names a PEM file of CA certificates (at most 4 in all, 8 KiB each, 64 KiB
 //! a file) that the `--iroh-relay`s' TLS may chain to, beside the compiled-in Mozilla roots:
 //! for a network whose relays use a private CA, such as a test network. It changes which
 //! relay certificates are trusted, never how peers authenticate each other.
+//!
+//! **What a beacon names, and where** (NFX-03 §4 as amended 2026-11-26, decision record 0114).
+//! A relay this node reaches at a public address gets beacons whose iroh endpoint (`addrs` and
+//! every ticket) names only the iroh relay, public direct addresses and any `--iroh-external`:
+//! never a private, shared (CGNAT, tailnet), loopback, link-local, unique-local, documentation
+//! or other special-purpose address. Only a relay it reaches at an address of its own host or
+//! networks (loopback, private, shared, link-local or unique-local: its `--embed-relay`, a
+//! relay on the LAN or the tailnet) gets a beacon that also names those, signed apart and dated
+//! a second later, so a viewer on the same LAN or tailnet keeps it over the public one and still
+//! dials the node directly without an iroh relay. The
+//! class comes from the address each relay connection reached, not from the URL's host name,
+//! and a relay whose class is not known is treated as public, as is an `--embed-relay` on
+//! `0.0.0.0` or `[::]` (every interface). Lookup answers (NFX-17) and gossip envelopes carry the
+//! beacon for the world. A proxy, a tunnel or a DNAT that publishes a loopback or private relay
+//! to the internet (an `--embed-relay 127.0.0.1:…` behind a TLS proxy, say) makes it look
+//! private: `--public-addrs-only` then leaves every address that is not public out of every
+//! beacon, its own networks' included. (Peers that are already connected still
+//! learn every address from iroh's own NAT traversal, and the `gossip peer:` lines on stderr
+//! list them all.)
 //!
 //! `--iroh-bind` binds the iroh endpoint's UDP socket to a fixed `ip:port` (`0.0.0.0:<port>`
 //! for every interface) instead of a random port, so a NAT or a firewall can forward it. It
 //! replaces the default socket of that address family only. `--iroh-external` (repeatable, at
 //! most 4, needs `--iroh-bind`) names an address where internet peers reach that socket, such
 //! as the public address of a DNAT in front of the host. It is advertised as given in tickets
-//! and beacons, and with any set, `run` advertises no other direct address that is not public:
-//! private, shared, loopback, link-local, unique-local, documentation and other special-purpose
-//! addresses are left out, so a host's interface addresses behind the DNAT never reach a relay.
-//! (Peers that are already connected still learn them from iroh's own NAT traversal.) Neither
-//! works with `--relay-only`.
+//! and beacons, and with any set, `run` advertises no other direct address that is not public
+//! to any relay, its own networks' included: private, shared, loopback, link-local,
+//! unique-local, documentation and other special-purpose addresses are left out, so a host's
+//! interface addresses behind the DNAT never reach a relay. Neither works with `--relay-only`.
 //!
 //! An `--iroh-relay` is extra reachability, never a requirement: a node never stops seeding
 //! for want of one. With `--iroh-external` it seeds at once. Without, it waits at most 60 s to
@@ -144,7 +168,9 @@
 //! NFX-04 §1, as `--embed-relay-mesh` makes nutflixd's own), with no tracker
 //! and no TURN. Its ICE agent is a full one, so it works behind a NAT: `--mesh-stun <ip:port>`
 //! (repeatable, at most 4; a public node's `--stun`, say) names STUN servers that tell it its
-//! public mapping, and the gateway is asked for a port when it can map one. `--mesh-bind`
+//! public mapping. A `host:port` is resolved once at start, to an address of `--mesh-bind`'s
+//! family; a name that does not resolve then is skipped with a note, and the node starts anyway,
+//! so list more than one. The gateway is asked for a port when it can map one. `--mesh-bind`
 //! fixes its UDP address (default: an ephemeral port, the host address the one the route out
 //! leaves from); `--mesh-max-peers` caps its connections (default 16, at most 1024). Its
 //! session key is fresh every run, never `--key`. Off by default. **Privacy:** joining a room
@@ -203,7 +229,7 @@ const USAGE: &str = "usage:
   nutflixd key show <file>
   nutflixd publish --key <file> --relay <url>... --package <dir> --title <text> [--description <md>] [--alt <text>] [--tag <t>]...
   nutflixd delete --key <file> --relay <url>... --a <a>...
-  nutflixd run [--key <file>] --store <dir> [--state <dir>] [--relay <url>]... [--iroh-relay <url>]... [--iroh-relay-ca <pem>]... [--relay-only] [--iroh-bind <ip:port> [--iroh-external <ip:port>]...] [--seed <a>[#<id>,...]]... [--fetch <a>[#<id>,...]]... [--pull <a>[#<id>,...]]... [--origin <addr:port>] [--https-url <url>] [--embed-relay <addr:port> [--embed-relay-mesh] [--embed-relay-stun-ads] [--embed-relay-stun-port <port>] [--embed-relay-lookup]] [--embed-tracker <addr:port> [--bridge <ip:port> [--bridge-public <ip:port>] [--bridge-max-peers <n>] [--tracker-url <wss url>]]] [--namespace <ns>]... [--allow-creator <hex>]... [--gossip [--gossip-peer <id>@<ip:port|relay-url>]...] [--rating-root <npub|hex> --general-relay <url>... [--rating-trusted <npub|hex>]...] [--stun <ip:port> [--stun-public <ip:port>]] [--mesh-relay <wss url>... [--mesh-bind <ip:port> [--mesh-public <ip:port>]] [--mesh-stun <ip:port>]... [--mesh-max-peers <n>] [--mesh-stun-from-nostr=false]]
+  nutflixd run [--key <file>] --store <dir> [--state <dir>] [--relay <url>]... [--iroh-relay <url>]... [--iroh-relay-ca <pem>]... [--relay-only] [--iroh-bind <ip:port> [--iroh-external <ip:port>]...] [--public-addrs-only] [--seed <a>[#<id>,...]]... [--fetch <a>[#<id>,...]]... [--pull <a>[#<id>,...]]... [--origin <addr:port>] [--https-url <url>] [--embed-relay <addr:port> [--embed-relay-mesh] [--embed-relay-stun-ads] [--embed-relay-stun-port <port>] [--embed-relay-lookup]] [--embed-tracker <addr:port> [--bridge <ip:port> [--bridge-public <ip:port>] [--bridge-max-peers <n>] [--tracker-url <wss url>]]] [--namespace <ns>]... [--allow-creator <hex>]... [--gossip [--gossip-peer <id>@<ip:port|relay-url>]...] [--rating-root <npub|hex> --general-relay <url>... [--rating-trusted <npub|hex>]...] [--stun <ip:port> [--stun-public <ip:port>]] [--mesh-relay <wss url>... [--mesh-bind <ip:port> [--mesh-public <ip:port>]] [--mesh-stun <ip:port|host:port>]... [--mesh-max-peers <n>] [--mesh-stun-from-nostr=false]]
   nutflixd stun --bind <ip:port> [--public <ip:port>] [--announce --key <file> --relay <url>... --network <ns>...]
 
   --mesh-relay runs the mesh endpoint (NFX-10 §6): browsers meet this node in the rooms of
@@ -228,6 +254,9 @@ const USAGE: &str = "usage:
   answer, verified, rate-limited, never stored. Off by default.
   --no-lookup stops this node answering viewers who ask who seeds a video; they then wait for
   its periodic beacon.
+  Beacons name this node's private addresses (LAN, VPN, tailnet, loopback) only on relays it
+  reaches at such an address, such as its --embed-relay; any other relay hears only its iroh
+  relay, public addresses and --iroh-external. --public-addrs-only leaves them out everywhere.
   --embed-relay-stun-port <port> (1024 to 65535) says in the relay's NIP-11 document
   (nfx.stun_port) that the host of its URL answers STUN on that UDP port, so pages that
   signal through it (with --embed-relay-mesh) ask it: the relay already sees their address.
@@ -267,6 +296,68 @@ async fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// `--mesh-stun` values: `ip:port`, or `host:port` with a DNS name, resolved once here, at
+/// start (decision record 0111). A name that does not resolve within 5 s, or has no address of
+/// `--mesh-bind`'s family, is skipped with a note: a STUN server's DNS never stops the node.
+/// `check_mesh` then checks the addresses as it checks literal ones.
+async fn mesh_stun(values: &[String], mesh: bool, v4: bool) -> Result<Vec<std::net::SocketAddr>> {
+    use nfx_node::mesh::MAX_STUN;
+    if values.len() > MAX_STUN {
+        return Err(Error::Config(format!("--mesh-stun: at most {MAX_STUN}")));
+    }
+    let mut out = Vec::with_capacity(values.len());
+    for v in values {
+        if let Ok(a) = v.parse() {
+            out.push(a);
+            continue;
+        }
+        let Some((host, port)) = stun_name(v) else {
+            return Err(Error::Config(format!(
+                "--mesh-stun {v}: not an ip:port or host:port"
+            )));
+        };
+        if !mesh {
+            // `check_mesh` says why; resolving first would only delay it.
+            return Err(Error::Config("--mesh-stun needs --mesh-relay".into()));
+        }
+        let found = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::net::lookup_host((host, port)),
+        )
+        .await;
+        match found {
+            Ok(Ok(mut addrs)) => match addrs.find(|a| a.is_ipv4() == v4) {
+                Some(a) => out.push(a),
+                None => {
+                    status!(
+                        "nutflixd: --mesh-stun {v}: no address of --mesh-bind's family; skipped"
+                    )
+                }
+            },
+            _ => status!("nutflixd: --mesh-stun {v}: does not resolve now; skipped"),
+        }
+    }
+    Ok(out)
+}
+
+/// `host:port` where host is a DNS name with a dot (labels of lowercase letters, digits and
+/// inner hyphens) and port is 1 to 65535 in plain digits.
+fn stun_name(v: &str) -> Option<(&str, u16)> {
+    let (host, port) = v.rsplit_once(':')?;
+    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let port: u16 = port.parse().ok().filter(|p| *p != 0)?;
+    let label = |l: &str| {
+        (1..=63).contains(&l.len())
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+            && l.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    };
+    (host.len() <= 253 && host.contains('.') && host.split('.').all(label)).then_some((host, port))
 }
 
 fn bad_usage() -> Error {
@@ -400,6 +491,7 @@ async fn run(args: &[String]) -> Result<()> {
     let embed_relay_stun_ads = args.iter().any(|a| a == "--embed-relay-stun-ads");
     let embed_relay_lookup = args.iter().any(|a| a == "--embed-relay-lookup");
     let no_lookup = args.iter().any(|a| a == "--no-lookup");
+    let public_addrs_only = args.iter().any(|a| a == "--public-addrs-only");
     // On by default; `--mesh-stun-from-nostr=true` says so, `=false` turns it off.
     let no_mesh_stun_from_nostr = args.iter().any(|a| a == "--mesh-stun-from-nostr=false");
     let bare = [
@@ -409,6 +501,7 @@ async fn run(args: &[String]) -> Result<()> {
         "--embed-relay-stun-ads",
         "--embed-relay-lookup",
         "--no-lookup",
+        "--public-addrs-only",
         "--mesh-stun-from-nostr=false",
         "--mesh-stun-from-nostr=true",
     ];
@@ -508,13 +601,12 @@ async fn run(args: &[String]) -> Result<()> {
         stun_public: addr("stun-public")?,
         mesh_relays: all(&f, "mesh-relay"),
         mesh_bind: addr("mesh-bind")?,
-        mesh_stun: all(&f, "mesh-stun")
-            .iter()
-            .map(|v| {
-                v.parse()
-                    .map_err(|_| Error::Config(format!("--mesh-stun {v}: not an ip:port")))
-            })
-            .collect::<Result<_>>()?,
+        mesh_stun: mesh_stun(
+            &all(&f, "mesh-stun"),
+            !all(&f, "mesh-relay").is_empty(),
+            addr("mesh-bind")?.is_none_or(|b| b.is_ipv4()),
+        )
+        .await?,
         mesh_max_peers: count(&f, "mesh-max-peers")?,
         mesh_public: ip_port(&f, "mesh-public")?,
         namespaces: all(&f, "namespace")
@@ -543,8 +635,11 @@ async fn run(args: &[String]) -> Result<()> {
         // `run` seeds only what `--seed` names, and a seeder may use the portmapper.
         seed_watched: false,
         no_portmapper: false,
-        // An operator's seeder publishes what it has, as before; `--iroh-external` narrows it.
-        public_addrs_only: false,
+        // An operator's seeder tells relays on its own networks what it has; any other relay
+        // hears only public addresses and `--iroh-external` (nfx_node::relay_class), unless
+        // `--public-addrs-only` keeps private ones from every relay.
+        public_addrs_only,
+        relay_classifier: nfx_node::relay_class::Classifier::default(),
     };
     let daemon = Daemon::start(cfg).await?;
     if let Some(url) = &daemon.relay_url {
@@ -934,7 +1029,7 @@ fn gossip_peers(values: &[String]) -> Result<Vec<iroh::EndpointAddr>> {
 mod tests {
     use super::{
         bridge_max_peers, flags, gossip_peers, ip_port, iroh_addrs, items, link_failure_lines,
-        port, pubkey_hex, relay_cas, write_lines,
+        mesh_stun, port, pubkey_hex, relay_cas, stun_name, write_lines,
     };
     use nfx_node::mesh::{FailStage, LinkFailure};
 
@@ -1352,5 +1447,63 @@ mod tests {
         let err = port(&f, name).unwrap_err().to_string();
         assert!(err.contains("--embed-relay-stun-port given twice"), "{err}");
         assert!(flags(&args(&["--embed-relay-stun-port"]), &known).is_err());
+    }
+
+    #[test]
+    fn stun_name_takes_a_dns_name_and_a_port() {
+        assert_eq!(
+            stun_name("stun.cloudflare.com:3478"),
+            Some(("stun.cloudflare.com", 3478))
+        );
+        assert_eq!(
+            stun_name("stun.l.google.com:19302"),
+            Some(("stun.l.google.com", 19302))
+        );
+        for bad in [
+            "localhost:3478",
+            "stun.example.com",
+            "stun.example.com:",
+            "stun.example.com:0",
+            "stun.example.com:+3478",
+            "stun.example.com:70000",
+            "Stun.example.com:3478",
+            "-stun.example.com:3478",
+            "stun..example.com:3478",
+            "stun_x.example.com:3478",
+            "user@stun.example.com:3478",
+            "[::1]:3478",
+        ] {
+            assert_eq!(stun_name(bad), None, "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn mesh_stun_keeps_literals_and_skips_a_name_that_does_not_resolve() {
+        let v = |xs: &[&str]| xs.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        let got = mesh_stun(&v(&["192.0.2.1:3478", "nfx-test.invalid:3478"]), true, true)
+            .await
+            .unwrap();
+        assert_eq!(got, vec!["192.0.2.1:3478".parse().unwrap()]);
+        let err = mesh_stun(&v(&["stun x:1"]), true, true).await.unwrap_err();
+        assert!(
+            err.to_string().contains("not an ip:port or host:port"),
+            "{err}"
+        );
+        let err = mesh_stun(&v(&["stun.example.com:3478"]), false, true)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("--mesh-stun needs --mesh-relay"),
+            "{err}"
+        );
+        let five = v(&[
+            "192.0.2.1:1",
+            "192.0.2.1:2",
+            "192.0.2.1:3",
+            "192.0.2.1:4",
+            "192.0.2.1:5",
+        ]);
+        let err = mesh_stun(&five, true, true).await.unwrap_err();
+        assert!(err.to_string().contains("at most 4"), "{err}");
     }
 }
