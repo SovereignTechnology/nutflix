@@ -99,7 +99,7 @@ Merged after the 0.1.4 cut (`78eb6a8`), so in no release's notes:
 - **2026-12-01, new names** (#138): the node `nfxd` is `nutflixd`, the packager `nfx-package` is `nutflix-package`
   and the viewer `nfx-desktop` (`crates/desktop`) is `nutflix-viewer`; this repository is
   `nutflix` on GitHub, and on Nostr its identifier stays `nfx`. The protocol is still NFX and
-  the library crates keep their `nfx-` names. From 0.1.5 a release's tarball is
+  the library crates keep their `nfx-` names. From 0.2.0 a release's tarball is
   `nutflixd-<version>-linux-x64.tar.gz` and its signed notice carries `d` = `nutflixd`. The
   living documents were checked against the tree in the same change.
 - **2026-12-01, nothing is frozen before 0.10.0** ([`spec/README.md`](../../spec/README.md)):
