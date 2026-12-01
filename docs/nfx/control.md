@@ -1,16 +1,16 @@
-# The nfxd control socket, protocol 1
+# The nutflixd control socket, protocol 1
 
-How a local program asks a running `nfxd` what it holds and tells it what to change.
+How a local program asks a running `nutflixd` what it holds and tells it what to change.
 Decided in [ADR 0113](../decisions/0113-manager-window-and-control-socket.md). This is
 not an NFX wire document: it never leaves one machine, and it may change with a `proto`
 bump without touching `spec/`.
 
 Status: **design**. Nothing here is built yet; the types will live in
-`crates/nfxd/src/control/proto.rs`.
+`crates/nutflixd/src/control/proto.rs`.
 
 ## 1. Transport
 
-- `nfxd run --control <path>` opens a pathname `AF_UNIX` stream socket at `<path>`.
+- `nutflixd run --control <path>` opens a pathname `AF_UNIX` stream socket at `<path>`.
   Without the flag there is no socket. There is never a TCP listener.
 - The socket's directory is created by the node with mode 0700. The node refuses to start
   the socket when the directory is a symlink, is not owned by the node's user, or grants
@@ -28,7 +28,7 @@ Status: **design**. Nothing here is built yet; the types will live in
 - Root is not let in unless the node runs as root or `--control-allow-uid 0` says so.
 
 A node on another machine is reached by forwarding the socket, for example
-`ssh -N -o StreamLocalBindUnlink=yes -L /run/user/1000/nfx-remote/booth.sock:/run/user/1001/nfxd/control.sock host`.
+`ssh -N -o StreamLocalBindUnlink=yes -L /run/user/1000/nfx-remote/booth.sock:/run/user/1001/nutflixd/control.sock host`.
 The far node sees the uid of the SSH login, so log in as the node's user or allow that
 uid. Make the local directory 0700 yourself: OpenSSH sets the socket's mode, not the
 directory's.
@@ -249,7 +249,7 @@ All take `{"a": "<address>"}`.
 The node stops the video and forgets it. `delete_files` defaults to false. With true it
 also deletes the video's files that no other kept video shares. Reply:
 `{"deleted_bytes": 276134947}`, with 0 when the files stayed. For a video with the reason `published`, `delete_files`
-is refused with `denied`: that copy may be the only one. (`nfxd` on a terminal can still
+is refused with `denied`: that copy may be the only one. (`nutflixd` on a terminal can still
 do it.)
 
 ### 4.9 `keys` (read), `key.create` and `publish` (change)
@@ -266,7 +266,7 @@ do it.)
  "description": "…", "alt": "…", "tags": ["animation"]}
 ```
 
-  `package` is the absolute path of a directory made by `nfx-package`. The node refuses a
+  `package` is the absolute path of a directory made by `nutflix-package`. The node refuses a
   path that is not absolute, is not a directory, is reached through a symlink at its last
   component, or is not owned by the node's user. It copies the package's files into its
   store, signs the manifest with the named key, publishes it to its relays, and seeds the
@@ -276,7 +276,7 @@ do it.)
   `title` 1 to 200 characters; `description` at most 10000; `alt` at most 1000; at most
   16 tags of at most 64 characters.
 
-  Withdrawing a video (NFX-02 §6) is not on the socket: `nfxd delete` on a terminal.
+  Withdrawing a video (NFX-02 §6) is not on the socket: `nutflixd delete` on a terminal.
 
 ### 4.10 `shutdown` (destructive)
 
@@ -292,7 +292,7 @@ starts itself); otherwise `denied`. A node run by a service manager is stopped t
   `proto`. A client finds a method by its capability.
 - A change to the meaning of anything that exists, or a new required parameter, bumps
   `proto`.
-- Golden vectors (`crates/nfxd/src/control/vectors.json`) hold every request and reply
+- Golden vectors (`crates/nutflixd/src/control/vectors.json`) hold every request and reply
   shape. The node and the manager both test against them.
 
 ## 6. Reserved: `wallet`
@@ -314,7 +314,7 @@ The wallet lives in the node, in the locked money crate. A window sends intents:
 | `wallet.token.receive` | change | swap a pasted token into the wallet, at a trusted mint only |
 | `wallet.cashout.quote`, `wallet.cashout.confirm` | change | the fee, then the payment, **to the one target set on the command line** |
 
-**Never on the socket**, only on a terminal (`nfxd wallet …`): setting the cash-out
+**Never on the socket**, only on a terminal (`nutflixd wallet …`): setting the cash-out
 target; adding, removing or trusting a mint; changing a limit; sending a token; paying
 any other invoice; showing or restoring the seed. A compromised window can then add
 money and can send it to the owner's own target, and nothing else.
