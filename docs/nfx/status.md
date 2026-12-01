@@ -16,7 +16,7 @@ rust-forward), `zizmor.yml`, `nightly.yml` (advisories, miri), `release.yml` and
 dormant twin: it runs nothing. What the sections below say of the private
 GitLab project, of GitLab CI and of its shared runner is as it stood before that.
 
-Updated 2026-12-01 · `main` = `78eb6a8` · plan: ADR 0008 + `spec/` · Phase A and M1 complete · NFX-02..06 Frozen (M1)
+Updated 2026-12-01 · `main` = `66e086d` · plan: ADR 0008 + `spec/` · Phase A and M1 complete · no spec document frozen before 0.10.0
 
 ## Since 2026-11-09
 
@@ -99,9 +99,12 @@ Merged after the 0.1.4 cut (`78eb6a8`), so in no release's notes:
 - **2026-12-01, new names** (#138): the node `nfxd` is `nutflixd`, the packager `nfx-package` is `nutflix-package`
   and the viewer `nfx-desktop` (`crates/desktop`) is `nutflix-viewer`; this repository is
   `nutflix` on GitHub, and on Nostr its identifier stays `nfx`. The protocol is still NFX and
-  the library crates keep their `nfx-` names. From 0.1.5 a release's tarball is
+  the library crates keep their `nfx-` names. From 0.2.0 a release's tarball is
   `nutflixd-<version>-linux-x64.tar.gz` and its signed notice carries `d` = `nutflixd`. The
   living documents were checked against the tree in the same change.
+- **2026-12-01, nothing is frozen before 0.10.0** ([`spec/README.md`](../../spec/README.md)):
+  NFX-01 to NFX-06 return from Frozen to Draft by the maintainer's decision of 2026-11-27; no
+  rule changes with it. Until 0.10.0 a spec change is an edit in place with a changelog line.
 
 ## Since 2026-10-25
 
@@ -596,10 +599,11 @@ direct path, played in a real browser ([`phase-a-exit.md`](phase-a-exit.md)).
 2. ~~**`nfx-proto` WASM bindings**~~ done (`crates/nfx-wasm`; the test player uses
    them). ~~Resolving a manifest by `a` tag over Nostr in the browser~~ done
    (2026-09-24): see below.
-3. ~~**M1 spec freeze**~~ **done 2026-09-24:** NFX-02 to 06 are Frozen (M1)
-   ([`freeze-m1-candidate.md`](freeze-m1-candidate.md)). A behaviour change now needs a
-   `specver` bump. Three recorded exceptions since: NFX-04 was amended in place on
-   2026-11-18, 2026-11-19 and 2026-11-24 (additive MAYs; its changelog says why).
+3. ~~**M1 spec freeze**~~ **done 2026-09-24, undone 2026-11-27:** NFX-02 to 06 were Frozen (M1)
+   ([`freeze-m1-candidate.md`](freeze-m1-candidate.md)). While they were, a behaviour change
+   needed a `specver` bump, with three recorded exceptions: NFX-04 was amended in place on
+   2026-11-18, 2026-11-19 and 2026-11-24 (additive MAYs; its changelog says why). Since
+   2026-11-27 no document is frozen before 0.10.0 (`spec/README.md`).
    - Real iroh tickets are pinned byte for byte, schemas are checked in CI, and the gossip
      size limit is enforced.
    - Deletion is decided (targeted NIP-09 deletions admitted) and implemented end to end.

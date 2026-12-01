@@ -1,6 +1,6 @@
 # NFX-03 — Availability beacons (kind 20464)
 
-**Status: Frozen (M1)** · 2026-09-24 · depends on NFX-01, NFX-02
+**Status: Draft** (was Frozen at M1, 2026-09-24 to 2026-11-27) · 2026-09-24 · depends on NFX-01, NFX-02
 
 High-churn "I have these bytes right now" announcements. Nostr is the
 censorship-resistant fallback for swarm discovery; native mechanisms (iroh gossip,
@@ -201,3 +201,8 @@ edit in this spec is ever required to grow the relay set.
   such an address, in a beacon signed apart and dated a second later. Until now nothing said
   which addresses a seeder names, and nutflixd named every interface address unless an external one
   was configured.
+- **Returned to Draft, 2026-11-27** (the maintainer's decision, sovtech): no NFX document is
+  frozen before nfx 0.10.0 (`README.md`, status model). This entry changes no rule. Until the
+  document is frozen again, a change to it is an edit in place with a line in this changelog,
+  and a regenerated vector where it touches one; the freeze gate of NFX-01 §4 does not apply
+  to it until then.

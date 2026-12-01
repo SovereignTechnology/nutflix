@@ -1,6 +1,6 @@
 # NFX-02 — Catalog manifest (kind 38504)
 
-**Status: Frozen (M1)** · 2026-09-24 · supersedes nothing · depends on NFX-01, NFX-05
+**Status: Draft** (was Frozen at M1, 2026-09-24 to 2026-11-27) · 2026-09-24 · supersedes nothing · depends on NFX-01, NFX-05
 
 One signed, addressable Nostr event per video. It is the *only* low-churn nostr object
 in the protocol; everything above ~1 msg/min lives elsewhere (NFX-03, NFX-06).
@@ -180,3 +180,8 @@ see a playable video; NFX consumers ignore the mirror.
 - **Frozen at M1, 2026-09-24** (sovtech). From here on, a behaviour change needs a
   `specver` bump (NFX-01 §4); only clarifications that change no behaviour are edited in
   place. Record: `docs/nfx/freeze-m1-candidate.md`.
+- **Returned to Draft, 2026-11-27** (the maintainer's decision, sovtech): no NFX document is
+  frozen before nfx 0.10.0 (`README.md`, status model). This entry changes no rule. Until the
+  document is frozen again, a change to it is an edit in place with a line in this changelog,
+  and a regenerated vector where it touches one; the freeze gate of NFX-01 §4 does not apply
+  to it until then.
