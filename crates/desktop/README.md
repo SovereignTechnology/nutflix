@@ -46,7 +46,9 @@ Needs WebKitGTK plus these GStreamer plugins (spike S2):
 
 ## Data
 
-The data directory is the app's data dir, or `NUTFLIX_VIEWER_DATA`:
+The data directory is the app's data dir, or `NUTFLIX_VIEWER_DATA`. When that is not set,
+`NFX_DESKTOP_DATA` (the variable's name while nutflix-viewer was nfx-desktop) is read instead,
+so a setup made before the rename keeps its key and settings. In the directory:
 
 | Path | What |
 |---|---|
