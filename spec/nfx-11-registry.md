@@ -201,7 +201,8 @@ that keeps what its user watches or downloads and seeds it claims it beside a le
 ## 9. Canonical JSON (`canon`)
 
 The suite's one canonicalization, used wherever an NFX-defined JSON object is signed
-(NFX-06 §4 gossip envelopes, NFX-08 §5 vouchers). Freezes with its first user (M1).
+(NFX-06 §4 gossip envelopes, NFX-08 §5 vouchers). Freezes with its first user, NFX-06, so
+not before nfx 0.10.0 (it was frozen with it from M1 until 2026-11-27).
 Nostr event ids are **not** `canon`; they use NIP-01's own serialization.
 
 `canon(value)` is the UTF-8 encoding of:
@@ -315,3 +316,6 @@ UTF-16 code units. `test-vectors/canon.json` pins the edge cases.
   claim beside a level. The `hyperdht` endpoint gains an optional `renditions` (NFX-12 §2), with
   the `https` endpoint's rule; `beacon-hyperdht.json` gains 2 valid and 7 invalid cases for it,
   and the beacon schema checks it as it checks `https`'s.
+- 2026-11-27 — NFX-01 to NFX-06 return from Frozen to Draft: no document is frozen before nfx
+  0.10.0 (`README.md`, status model). No kind, constant, pin, schema or vector changes with
+  it. `canon` (§9) freezes with NFX-06, as before.
