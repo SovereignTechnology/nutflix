@@ -43,6 +43,9 @@ use tokio::sync::RwLock;
 
 /// How long a watch waits for a seeder (beacons republish every 60 s, NFX-03 §3).
 const WATCH_TIMEOUT: Duration = Duration::from_secs(150);
+/// The data directory's variable under the viewer's old name. A setup that still sets it keeps
+/// its node key and settings.
+const OLD_DATA_ENV: &str = "NFX_DESKTOP_DATA"; // nfx-desktop's name; nutflix-viewer reads it too
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Settings {
@@ -520,7 +523,10 @@ fn main() {
         .setup(move |app| {
             let dir = match std::env::var_os("NUTFLIX_VIEWER_DATA") {
                 Some(d) => PathBuf::from(d),
-                None => app.path().app_data_dir()?,
+                None => match std::env::var_os(OLD_DATA_ENV) {
+                    Some(d) => PathBuf::from(d),
+                    None => app.path().app_data_dir()?,
+                },
             };
             std::fs::create_dir_all(&dir)?;
             let key_path = dir.join("node.key");
