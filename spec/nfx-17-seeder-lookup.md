@@ -265,8 +265,8 @@ beacon, and NFX-04 §4 says "beacons NEVER to public relays", so that text must 
 conformant seeder answers on one (§8).
 
 A **scoped relay** (NFX-04) refuses kind 20465 unless it lists 20465 in its NIP-11 `nfx.kinds`.
-Frozen NFX-04 §1 does not yet allow one to: that takes an in-place amendment, recorded as an
-exception like #96 and #104, and no scoped relay may list the kind before it lands. One that lists
+NFX-04 §1 does not yet allow one to: that takes an amendment of NFX-04, as #96 and #104 were,
+and no scoped relay may list the kind before it lands. One that lists
 it:
 
 - handles it as an ephemeral: forward to live subscribers, never persist, never return it to a

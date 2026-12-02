@@ -54,9 +54,9 @@ and re-pinned. See [`docs/nfx/m2-plan.md`](docs/nfx/m2-plan.md) before you touch
 
 - The JSON schemas in `spec/schemas/` must keep agreeing with the vectors
   (`python3 spec/schemas/check.py`).
-- Frozen documents change only by a `specver` bump (NFX-01 §4); the maintainer has made
-  three recorded exceptions, additive MAYs amended into NFX-04 in place (its changelog
-  says why). Typos and clarifications that change no behaviour may be fixed in place,
+- No document is frozen before nfx 0.10.0 (since 2026-11-27; NFX-01 to NFX-06 were, from
+  M0 and M1). Until then a spec change is an edit in place with a line in the document's
+  changelog. Once a document is frozen it changes only by a `specver` bump (NFX-01 §4). Typos and clarifications that change no behaviour may be fixed in place,
   with a line in the document's changelog; the status model is in
   [`spec/README.md`](spec/README.md). Documents marked Draft may change in place.
 
