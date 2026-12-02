@@ -143,3 +143,9 @@ the repository license. Rationale and full context: `docs/decisions/0006-*` (f).
   any document is an edit in place with a line in its changelog and a regenerated vector
   where it touches one. At 0.10.0 the documents that are ready are frozen again, and NFX-01
   §4's gate applies from then.
+- 2026-12-01 — **a browser needs no origin to start** (ADR 0112). NFX-05 §6 (Draft) no longer
+  counts "browser genesis" among the reasons a network needs an origin, and having one becomes
+  a SHOULD; §2 lets a hash list come from a peer too, trusted only because it hashes to `root`,
+  and limits `renditions` to 32, the one check a reader gains. NFX-10 §§6.9–6.10 (Draft) add the
+  video room and the file channel that carry start-up files between peers, and NFX-11 registers
+  both.
