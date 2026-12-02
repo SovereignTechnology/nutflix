@@ -235,13 +235,11 @@ edit in this spec is ever required to grow the relay set.
   document is frozen again, a change to it is an edit in place with a line in this changelog,
   and a regenerated vector where it touches one; the freeze gate of NFX-01 §4 does not apply
   to it until then.
-- **Amended in place 2026-11-26, an exception to the freeze rule (the maintainer's
-  decision, sovtech, 2026-11-26: the spec is not locked yet; decision record 0111).** §7: a
-  seeder MAY publish beacons to general public relays as well as scoped ones, within a
-  per-relay bound (30 events a minute per key, beacons at most 20, NFX-17 tells 10 reserved
-  and up to 15, back-off on `rate-limited:` or `blocked:`); the "split by churn" rule, under
-  which beacons lived only on NFX-04 relays, is gone, and a note says what a general relay
-  does not check. §5 step 1: a client SHOULD also read beacons from the general relays it
+- Draft (sovtech's decision of 2026-11-26, decision record 0111). §7: a seeder MAY publish
+  beacons to general public relays as well as scoped ones, within a per-relay bound (30
+  events a minute per key, beacons at most 20, NFX-17 tells 10 reserved and up to 15,
+  back-off on `rate-limited:` or `blocked:`); the "split by churn" rule, under which beacons
+  lived only on NFX-04 relays, is gone, and a note says what a general relay does not check. §5 step 1: a client SHOULD also read beacons from the general relays it
   reads its catalog from, and merges by §2. Why: on 2026-11-26 the network's one scoped
   relay was unreachable for 45 minutes and no client found any seeder. No artifact, schema
   or vector changes; a seeder that publishes to scoped relays only, and a reader that reads

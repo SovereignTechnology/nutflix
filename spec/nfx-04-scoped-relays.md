@@ -201,16 +201,14 @@ redundancy comes from many operators).
   document is frozen again, a change to it is an edit in place with a line in this changelog,
   and a regenerated vector where it touches one; the freeze gate of NFX-01 §4 does not apply
   to it until then.
-- **Amended in place 2026-11-26, a fourth exception to the freeze rule (the maintainer's
-  decision, sovtech, 2026-11-26: the spec is not locked yet; decision record 0111).** §4:
-  beacons MAY go to general public relays within NFX-03 §7's bound (was: never); catalog
-  and beacon reads SHOULD query public and scoped relays together and merge (was: public
-  first, scoped as fallback); manifests SHOULD be mirrored to the relays clients read by
-  default; a client SHOULD tell "no relay answered" apart from "no videos". §7: a seeder
-  whose scoped relays are all one operator's or on one host SHOULD also publish to general
-  relays. Why: on 2026-11-26 the network's one scoped relay was unreachable for 45 minutes,
-  and clients listed no video and found no seeder, because manifests and beacons lived only
-  there. Why in place and not a `specver` bump, as for #96, #104 and 0108: no artifact
-  changes; a relay, seeder or reader that ignores the new allowances is as conformant as
-  before; no reader of NFX-02, -03 or -05 changes behaviour. A bump would have re-derived
-  every room key and republished every manifest, for no reader's benefit.
+- Draft (sovtech's decision of 2026-11-26, decision record 0111). §4: beacons MAY go to
+  general public relays within NFX-03 §7's bound (was: never); catalog and beacon reads
+  SHOULD query public and scoped relays together and merge (was: public first, scoped as
+  fallback); manifests SHOULD be mirrored to the relays clients read by default; a client
+  SHOULD tell "no relay answered" apart from "no videos". §7: a seeder whose scoped relays
+  are all one operator's or on one host SHOULD also publish to general relays. Why: on
+  2026-11-26 the network's one scoped relay was unreachable for 45 minutes, and clients
+  listed no video and found no seeder, because manifests and beacons lived only there. No
+  `specver` bump and no artifact changes: a relay, seeder or reader that ignores the new
+  allowances is as conformant as before, and no reader of NFX-02, -03 or -05 changes
+  behaviour.

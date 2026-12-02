@@ -4,9 +4,9 @@ Date: 2026-11-26
 
 ## Status
 
-Accepted 2026-11-26. Decided by the maintainer (sovtech). It amends NFX-03 §5 and §7 and
-NFX-04 §4 and §7, which are frozen, in place as exceptions to the freeze rule (see their
-changelogs): the maintainer's decision of 2026-11-26 is that the spec is not locked yet.
+Accepted 2026-11-26. Decided by the maintainer (sovtech). It changes NFX-03 §5 and §7 and
+NFX-04 §4 and §7 in place, with a line in each one's changelog: both are Draft until nfx
+0.10.0 (`spec/README.md`, status model).
 
 ## Context
 
