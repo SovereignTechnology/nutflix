@@ -324,7 +324,7 @@ UTF-16 code units. `test-vectors/canon.json` pins the edge cases.
 - 2026-11-27 — NFX-01 to NFX-06 return from Frozen to Draft: no document is frozen before nfx
   0.10.0 (`README.md`, status model). No kind, constant, pin, schema or vector changes with
   it. `canon` (§9) freezes with NFX-06, as before.
-- 2026-11-26 (NFX-17, decision record 0105) — kind 20465, seeder lookup (an ask and a tell,
-  ephemeral), with its vectors `lookup.json` and `lookup-invalid.json` (source
+- NFX-17 (decision record 0105, decided 2026-11-22) — kind 20465, seeder lookup (an ask and a
+  tell, ephemeral), with its vectors `lookup.json` and `lookup-invalid.json` (source
   `test-vectors/lookup.py`); a scoped relay that carries it lists the NIP-11 role `lookup`
-  (NFX-04 §3 as amended in place 2026-11-26).
+  (NFX-04 §3, changed in place with it).

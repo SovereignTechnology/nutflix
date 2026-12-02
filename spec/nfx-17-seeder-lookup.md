@@ -283,8 +283,8 @@ A seeder listens for asks there, and a viewer sends its ask to at most 3 of them
 this document names a relay.
 
 A **scoped relay** (NFX-04) refuses kind 20465 unless it lists 20465 in its NIP-11 `nfx.kinds`
-and `lookup` in its `roles`, which NFX-04 §§1–3 allow since their in-place amendment of 2026-11-26
-(an exception to the freeze rule, like #96 and #104). One that lists it:
+and `lookup` in its `roles`, which NFX-04 §§1–3 allow (decision record 0105; NFX-04's changelog).
+One that lists it:
 
 - handles it as an ephemeral: forward to live subscribers, never persist, never return it to a
   later `REQ`;

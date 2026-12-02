@@ -223,16 +223,14 @@ redundancy comes from many operators).
   `specver` bump and no artifact changes: a relay, seeder or reader that ignores the new
   allowances is as conformant as before, and no reader of NFX-02, -03 or -05 changes
   behaviour.
-- **Amended in place 2026-11-26, a fifth exception to the freeze rule (the maintainer's
-  decision, sovtech, 2026-11-22; decision record 0105).** §1: a scoped relay MAY carry
-  kind-20465 seeder lookup asks and tells (NFX-17) for its namespaces, as ephemerals, after
-  NFX-17 §2's checks (a tell's embedded beacon verified in full) and its creator allow-list;
-  limits keyed on a key or video are charged only after verification. §2: their sizes and
-  rates. §3: such a relay lists 20465 and the role `lookup`. Why in place and not a `specver`
-  bump, as for #96, #104 and 0108: the change is additive and a MAY; no artifact changes; a
-  relay that does not admit 20465 is exactly as conformant as before; no reader of NFX-02,
-  -03 or -05 changes behaviour, and a viewer that does not ask still finds seeders by their
-  beacons. Like a beacon, a lookup event carries `n`, so the relay scopes it to its networks.
-  A bump would have re-derived every room key and republished every manifest, for no
-  reader's benefit. The decision and the alternatives considered (a version bump; lookups on
-  general relays only) are in issue #140.
+- Draft (sovtech's decision of 2026-11-22, decision record 0105). §1: a scoped relay MAY
+  carry kind-20465 seeder lookup asks and tells (NFX-17) for its namespaces, as ephemerals,
+  after NFX-17 §2's checks (a tell's embedded beacon verified in full) and its creator
+  allow-list; limits keyed on a key or video are charged only after verification. §2: their
+  sizes and rates. §3: such a relay lists 20465 and the role `lookup`. No `specver` bump and
+  no artifact changes: the change is additive and a MAY; a relay that does not admit 20465
+  is exactly as conformant as before; no reader of NFX-02, -03 or -05 changes behaviour, and
+  a viewer that does not ask still finds seeders by their beacons. Like a beacon, a lookup
+  event carries `n`, so the relay scopes it to its networks. The decision and the
+  alternatives considered (a version bump; lookups on general relays only) are in issue
+  #140.
