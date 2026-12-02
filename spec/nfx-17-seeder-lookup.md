@@ -101,13 +101,16 @@ A seeder that answers lookups:
   address class (below) and charging the budgets in the table once, so one relay that swallows tells
   cannot silence it on the others.
 - **Keeps within each general relay's share** (NFX-03 §7). On a general relay every tell, a reused
-  one included, comes out of the seeder's share of that relay: 10 tells a minute that its beacons
-  never take, up to 15 when its beacons leave share unused, and 30 events a minute with its beacons.
-  A tell with no room on a relay is not sent there. On a scoped relay that lists the kind (§5), only
-  this document's limits apply.
-- **Backs off** on a `rate-limited:` or `blocked:` answer to a tell (NIP-01 `OK` false): it stops
-  sending tells and beacons to that relay, for 1 minute, doubling each time up to 30 minutes, as
-  NFX-03 §7 says for beacons. An accepted event resets the pause; no answer counts as neither.
+  one included, comes out of the seeder's share of that relay, counted over the last minute: at
+  most 15 tells, and at most 30 events with its beacons. Its beacons stop at 20, so 10 tells always
+  have room; tells past 10 use room its beacons leave, which keeps room for 15 beacons. A tell with
+  no room on a relay is not sent there. On a scoped relay that lists the kind (§5), only this
+  document's limits and the back-off below apply.
+- **Backs off** as NFX-03 §7 says, on any relay, scoped or general: a `rate-limited:` or `blocked:`
+  answer (NIP-01 `OK` false) to a tell pauses its tells and beacons to that relay alike, as such an
+  answer to a beacon does. The pause is 1 minute from the answer, and each such answer after a pause
+  doubles it, up to 30 minutes. An event that relay accepts after a pause ends the doubling. An
+  answer that arrives during a pause changes nothing, and neither do no answer and other refusals.
 - Embeds its **newest periodic beacon for the relay's address class**. A tell sent to a relay the
   seeder reaches at a public address embeds a beacon that names only public and configured
   external addresses; a beacon naming private, shared, loopback, link-local or unique-local
@@ -391,8 +394,9 @@ checks both.
   requirements §8 held open before any viewer implements this, after a review found that ordering
   by arrival time, fixed deadlines and failures in a row could each be gamed.
 - Draft 2026-11-26 — general relays (decision records 0111 and 0114): §3, tells come out of the
-  seeder's NFX-03 §7 share of each general relay and back off on `rate-limited:` or `blocked:`, and
-  a tell embeds only a beacon whose addresses suit the relay's address class; §4.1, the creator's own
+  seeder's NFX-03 §7 share of each general relay, and a `rate-limited:` or `blocked:` answer to one
+  from any relay pauses tells and beacons there as NFX-03 §7 says, and a tell embeds only a beacon
+  whose addresses suit the relay's address class; §4.1, the creator's own
   beacon is never a pool entry; §5, lookups use the relays the client reads its catalog from, which
   closes that §8 item; §8 adds on-demand beacons for kept videos. §5: NFX-04 §§1–3 now let a
   scoped relay carry the kind (listing 20465 and the role `lookup`), which closes the last
