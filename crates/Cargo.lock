@@ -3372,6 +3372,7 @@ dependencies = [
  "nfx-node",
  "nfx-proto",
  "nostr-sdk",
+ "rustix",
  "serde_json",
  "thiserror 2.0.20",
  "tokio",
