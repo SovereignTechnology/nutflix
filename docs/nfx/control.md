@@ -99,7 +99,7 @@ there is one. Never a key, never a peer's address, never a path.
 `client` is at most 64 characters and is only written to the log.
 
 ```json
-{"proto": 1, "version": "0.1.5", "node": "<64 hex>", "caps": ["library", "lookup", "publish", "settings", "shutdown"],
+{"proto": 1, "version": "0.2.0", "node": "<64 hex>", "caps": ["library", "lookup", "publish", "settings", "shutdown"],
  "pinned": ["relays"], "namespaces": ["nfx:testnet:1"]}
 ```
 
