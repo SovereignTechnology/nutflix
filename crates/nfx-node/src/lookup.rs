@@ -313,8 +313,8 @@ impl Answerer {
     ///
     /// Tells come out of `share`, this key's share of each relay (NFX-03 §7, decision record
     /// 0111), which its beacons draw on too (NFX-17 §3): a tell with no room on a relay is not
-    /// sent there, and a relay's `rate-limited:` or `blocked:` answer to one pauses tells and
-    /// beacons to it alike.
+    /// sent there. A relay's `rate-limited:` answer to one pauses tells and beacons to it alike;
+    /// its `blocked:` answer pauses only tells there ([`RelayShare::answered_tell`]).
     pub async fn start(
         relays: &[String],
         secret: [u8; 32],
@@ -391,9 +391,9 @@ async fn run(client: ns::Client, book: Arc<Mutex<Book>>, secret: [u8; 32], share
                         tokio::spawn(async move {
                             let sent = relay.send_event(&tell).ok_timeout(SEND_TIMEOUT).await;
                             // A refusal's pause runs from its answer. A timeout is no answer,
-                            // and changes nothing (`RelayShare::answered`).
+                            // and changes nothing (`RelayShare::answered_tell`).
                             let why = sent.err().map(|e| e.to_string());
-                            share.answered(
+                            share.answered_tell(
                                 relay_url.as_str(),
                                 why.as_deref().map_or(Ok(()), Err),
                                 tokio::time::Instant::now(),

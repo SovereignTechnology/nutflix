@@ -106,11 +106,14 @@ A seeder that answers lookups:
   have room; tells past 10 use room its beacons leave, which keeps room for 15 beacons. A tell with
   no room on a relay is not sent there. On a scoped relay that lists the kind (§5), only this
   document's limits and the back-off below apply.
-- **Backs off** as NFX-03 §7 says, on any relay, scoped or general: a `rate-limited:` or `blocked:`
-  answer (NIP-01 `OK` false) to a tell pauses its tells and beacons to that relay alike, as such an
-  answer to a beacon does. The pause is 1 minute from the answer, and each such answer after a pause
-  doubles it, up to 30 minutes. An event that relay accepts after a pause ends the doubling. An
-  answer that arrives during a pause changes nothing, and neither do no answer and other refusals.
+- **Backs off** as NFX-03 §7 says, on any relay, scoped or general. A `rate-limited:` answer
+  (NIP-01 `OK` false) to a tell pauses its tells and beacons to that relay alike, as one to a beacon
+  does. A `blocked:` answer to a tell says the relay does not carry the kind, as §4 reads it: it
+  pauses only tells there, and beacons go on within their share. Each pause is 1 minute from the
+  answer, and each such answer after a pause doubles it, up to 30 minutes; the tells-only pause
+  counts on its own. A tell that relay accepts after a pause ends both doublings; an accepted beacon
+  ends only the one that pauses both. An answer to a tell that arrives during either pause changes
+  nothing, and neither do no answer and other refusals.
 - Embeds its **newest periodic beacon for the relay's address class**. A tell sent to a relay the
   seeder reaches at a public address embeds a beacon that names only public and configured
   external addresses; a beacon naming private, shared, loopback, link-local or unique-local
@@ -147,7 +150,8 @@ A viewer that asks:
 - Asks **at most twice per wait**: once, then in a new event with the same key after 3 s if no
   beacon has been heard at all. It closes the tell subscription 10 s after the last ask.
 - Reads a relay's refusal by its prefix. `blocked:` means the relay does not carry the kind: skip it
-  for the session. `rate-limited:` concerns that one event and says nothing about the next.
+  for the session. `rate-limited:` concerns that one event and says nothing about the next. (A
+  seeder reads a refusal of its tell the same way, but pauses and tries again, §3.)
 - **Never stops listening for beacons.** Old seeders do not answer, and a seeder may be out of
   budget, so the beacon wait of NFX-03 §5 remains the fallback. A limit on tells MUST NOT end or
   starve the beacon subscription.
@@ -401,3 +405,7 @@ checks both.
   closes that §8 item; §8 adds on-demand beacons for kept videos. §5: NFX-04 §§1–3 now let a
   scoped relay carry the kind (listing 20465 and the role `lookup`), which closes the last
   general-relay and scoped-relay items of §8.
+- Draft 2026-12-02 — §3: a `blocked:` answer to a tell pauses only tells to that relay (1 minute,
+  doubling to 30 on a count of its own, ended by an accepted tell), and beacons there go on;
+  `rate-limited:` still pauses both (NFX-03 §7, the maintainer's decision). §4 says a seeder reads
+  a refusal as a viewer does.
