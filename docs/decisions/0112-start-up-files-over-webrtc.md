@@ -123,8 +123,10 @@ checks.
    rendition aside, each once, picks its levels again among the others and plays on from there. When
    no other verifies it offers all again and from then on sets none aside, but keeps choosing: it
    offers every allowed rendition a `have` names, whole or in part, once its playlist and init
-   verify (peers that come later included), and picks its levels again after each further 15 s
-   with no byte. A rendition the viewer picked is waited for. A
+   verify (peers that come later included). After each further 15 s with no byte it picks its
+   levels again and moves playback to the offered rendition it waited for least recently, so a
+   rendition that stalls is never kept while another verified one is offered. A rendition the
+   viewer picked is waited for. A
    peer whose `have` names a rendition and then answers `missing` for its playlist or init has its
    `have` ignored for the session. A node usually holds its renditions whole; a page holds what it
    has watched, in part, unless it keeps the video whole.

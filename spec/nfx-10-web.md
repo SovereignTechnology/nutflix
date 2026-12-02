@@ -938,9 +938,11 @@ their turn when no other named in `whole` verifies. A page sets each rendition a
 most once in a session. When no other verifies, it offers again all it had set aside, and
 from then on it sets none aside but keeps choosing: it offers every allowed rendition that a
 connected peer's `have` names, in `whole` or in `part`, once that rendition's media playlist
-and init have verified, including those named by peers that join later, and after each
-further 15 s with no byte of any segment from a peer it picks its levels again by that rule.
-It waits for a rendition its viewer picked. A peer whose `have` names
+and init have verified, including those named by peers that join later. After each further
+15 s with no byte of any segment from a peer, it picks its levels again by that rule and
+moves playback to the offered rendition it has waited for least recently (one it has not
+waited for since the restore first), so a rendition that stalls is never kept while another
+verified one is offered. It waits for a rendition its viewer picked. A peer whose `have` names
 a rendition and then answers `missing` for its playlist or init has its `have` ignored for
 the rest of the session. A `have` orders peers and selects levels; it never makes a page
 trust a byte.
