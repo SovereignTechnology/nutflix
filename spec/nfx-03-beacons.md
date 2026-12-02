@@ -169,13 +169,13 @@ edit in this spec is ever required to grow the relay set.
 
   **Back-off, on every relay, scoped or general.** A `rate-limited:` or `blocked:` answer
   (NIP-01 `OK` false) to a beacon or to a tell pauses the seeder's beacons and tells to
-  that relay alike, since the relay limits the key, not the kind: for 1 minute from the
-  answer, and each such answer after a pause doubles it, up to 30 minutes. An event that
-  relay accepts after a pause ends the doubling, so the next pause is 1 minute again. An
-  answer that arrives during a pause is to an event sent before it and changes nothing, so
-  one burst of refusals is one pause and a late acceptance does not cut it short; no
-  answer, and any other refusal, change nothing either. So a pause is the one way tells
-  can hold back beacons: on the relay that refused, for the length of the pause.
+  that relay alike: for 1 minute from the answer, and each such answer after a pause
+  doubles it, up to 30 minutes. An event that relay accepts after a pause ends the
+  doubling, so the next pause is 1 minute again. An answer that arrives during a pause is
+  to an event sent before it and changes nothing, so one burst of refusals is one pause and
+  a late acceptance does not cut it short; no answer, and any other refusal, change
+  nothing either. So a pause is the one way tells can hold back beacons: on the relay that
+  refused, for the length of the pause.
 
   Scoped relays are otherwise bound only by NFX-04 §2 and NFX-17's own limits. Why the
   bound: a busy network at TTL 60 is O(swarm) messages a minute, and a public relay
