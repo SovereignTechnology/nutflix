@@ -5,8 +5,10 @@
 //! difference, which beacons never take, and may use unused beacon share up to
 //! [`MAX_TELLS`]. A seeder with more videos than fit at the beacon period stretches each
 //! video's period on that relay, so the videos take turns and none is left out. A
-//! `rate-limited:` or `blocked:` refusal pauses that relay for [`PAUSE_MIN`], doubling to
-//! [`PAUSE_MAX`], until it accepts again.
+//! `rate-limited:` refusal of either, or a `blocked:` refusal of a beacon, pauses that relay
+//! for [`PAUSE_MIN`], doubling to [`PAUSE_MAX`], until it accepts again. A `blocked:`
+//! refusal of a tell says the relay does not carry tells: it pauses only tells there, for
+//! the same lengths on a count of its own, until the relay accepts a tell; beacons go on.
 //!
 //! Relays named `unbounded` (scoped relays, NFX-04) are bound only by NFX-04 §2: they get
 //! every beacon and every tell, and are paused only by a refusal.
@@ -59,6 +61,19 @@ struct Relay {
     paused_until: Option<Instant>,
     /// The current pause; zero when the relay last accepted.
     pause: Duration,
+    /// Tells only, after a `blocked:` refusal of a tell: beacons still go.
+    tells_paused_until: Option<Instant>,
+    /// The current tells-only pause; zero when the relay last accepted a tell.
+    tells_pause: Duration,
+}
+
+/// The pause after one more refusal in a row: [`PAUSE_MIN`], then doubling to [`PAUSE_MAX`].
+fn next_pause(pause: Duration) -> Duration {
+    if pause.is_zero() {
+        PAUSE_MIN
+    } else {
+        (pause * 2).min(PAUSE_MAX)
+    }
 }
 
 impl Relay {
@@ -72,6 +87,10 @@ impl Relay {
 
     fn paused(&self, now: Instant) -> bool {
         self.paused_until.is_some_and(|t| now < t)
+    }
+
+    fn tells_paused(&self, now: Instant) -> bool {
+        self.tells_paused_until.is_some_and(|t| now < t)
     }
 }
 
@@ -146,7 +165,7 @@ impl RelayShare {
         let unbounded = self.unbounded.contains(&k);
         let mut map = self.relays.lock().unwrap_or_else(PoisonError::into_inner);
         let r = map.entry(k).or_default();
-        if r.paused(now) {
+        if r.paused(now) || r.tells_paused(now) {
             return false;
         }
         if unbounded {
@@ -160,9 +179,10 @@ impl RelayShare {
         true
     }
 
-    /// `url`'s answer to an event sent through this share: a refusal that asks to slow down
-    /// pauses it ([`PAUSE_MIN`], doubling to [`PAUSE_MAX`]); an acceptance ends the doubling.
-    /// Other refusals (a relay down, an event it does not want) change nothing.
+    /// `url`'s answer to a beacon sent through this share (a tell's goes to
+    /// [`RelayShare::answered_tell`]): a refusal that asks to slow down or stop pauses it,
+    /// beacons and tells alike ([`PAUSE_MIN`], doubling to [`PAUSE_MAX`]); an acceptance ends
+    /// the doubling. Other refusals (a relay down, an event it does not want) change nothing.
     ///
     /// Nothing is sent while a relay is paused, so an answer that arrives in a pause is to an
     /// event sent before it and changes nothing: the refusals of one burst are one pause, and
@@ -179,12 +199,46 @@ impl RelayShare {
                 r.paused_until = None;
             }
             Err(why) if refusal_pauses(why) => {
-                r.pause = if r.pause.is_zero() {
-                    PAUSE_MIN
-                } else {
-                    (r.pause * 2).min(PAUSE_MAX)
-                };
+                r.pause = next_pause(r.pause);
                 r.paused_until = Some(now + r.pause);
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// `url`'s answer to an NFX-17 tell sent through this share.
+    ///
+    /// - `rate-limited:` pauses the relay as [`RelayShare::answered`] does, beacons and tells
+    ///   alike, on the same count.
+    /// - `blocked:` says the relay does not carry tells. It pauses only tells there, for
+    ///   [`PAUSE_MIN`], doubling to [`PAUSE_MAX`] with each such refusal in a row, on a count
+    ///   of its own; beacons go on within their share. A beacon accepted meanwhile says nothing
+    ///   about tells, so it does not end this doubling.
+    /// - An accepted tell ends both doublings.
+    /// - Other refusals, and no answer, change nothing.
+    ///
+    /// No tell is sent while tells to a relay are paused, so an answer that arrives in either
+    /// pause is to a tell sent before it and changes nothing.
+    pub fn answered_tell(&self, url: &str, answer: Result<(), &str>, now: Instant) {
+        let mut map = self.relays.lock().unwrap_or_else(PoisonError::into_inner);
+        let r = map.entry(key(url)).or_default();
+        if r.paused(now) || r.tells_paused(now) {
+            return;
+        }
+        match answer {
+            Ok(()) => {
+                r.pause = Duration::ZERO;
+                r.paused_until = None;
+                r.tells_pause = Duration::ZERO;
+                r.tells_paused_until = None;
+            }
+            Err(why) if why.contains("rate-limited:") => {
+                r.pause = next_pause(r.pause);
+                r.paused_until = Some(now + r.pause);
+            }
+            Err(why) if why.contains("blocked:") => {
+                r.tells_pause = next_pause(r.tells_pause);
+                r.tells_paused_until = Some(now + r.tells_pause);
             }
             Err(_) => {}
         }
@@ -352,6 +406,128 @@ mod tests {
         s.answered("wss://g.example", Err("rate-limited:"), t1);
         assert_eq!(s.beacon("v", 1, &r, t1 + PAUSE_MIN * 2 - sec).paused, 1);
         assert_eq!(s.beacon("v", 1, &r, t1 + PAUSE_MIN * 2).paused, 0);
+    }
+
+    #[test]
+    fn a_blocked_tell_holds_tells_and_beacons_still_go() {
+        let s = RelayShare::new(PERIOD, urls(&["wss://scoped.example"]));
+        let t0 = Instant::now();
+        let sec = Duration::from_secs(1);
+        let r = urls(&["wss://g.example", "wss://scoped.example"]);
+        s.answered_tell("wss://g.example", Err("blocked: kind not carried"), t0);
+        // A scoped relay that does not list the kind (NFX-04 §1) answers the same way.
+        s.answered_tell("wss://scoped.example", Err("blocked: out of scope"), t0);
+        // Beacons still go to both, within their share; tells go to neither.
+        assert_eq!(
+            s.beacon("v", 1, &r, t0),
+            Turn {
+                to: r.clone(),
+                paused: 0
+            }
+        );
+        assert!(!s.tell("wss://g.example", t0));
+        assert!(!s.tell("wss://scoped.example", t0));
+        // A rate-limited answer to a tell sent before the pause changes nothing either.
+        s.answered_tell("wss://g.example", Err("rate-limited: slow down"), t0 + sec);
+        assert_eq!(s.beacon("w", 1, &r, t0 + sec).paused, 0);
+        // Tells come back after PAUSE_MIN.
+        assert!(!s.tell("wss://g.example", t0 + PAUSE_MIN - sec));
+        assert!(s.tell("wss://g.example", t0 + PAUSE_MIN));
+        assert!(s.tell("wss://scoped.example", t0 + PAUSE_MIN));
+    }
+
+    #[test]
+    fn a_blocked_tells_pause_doubles_on_its_own_count() {
+        let s = RelayShare::new(PERIOD, []);
+        let t0 = Instant::now();
+        let sec = Duration::from_secs(1);
+        let g = "wss://g.example";
+        s.answered_tell(g, Err("blocked: no lookups here"), t0);
+        // In the pause, a late acceptance of an earlier tell changes nothing, and a beacon
+        // accepted says nothing about tells.
+        s.answered_tell(g, Ok(()), t0 + sec);
+        s.answered(g, Ok(()), t0 + sec);
+        assert!(!s.tell(g, t0 + PAUSE_MIN - sec));
+        // Blocked again after it: 2 minutes, though beacons were accepted in between.
+        let t1 = t0 + PAUSE_MIN;
+        s.answered(g, Ok(()), t1);
+        s.answered_tell(g, Err("blocked:"), t1);
+        assert!(!s.tell(g, t1 + PAUSE_MIN * 2 - sec));
+        // Doubling stops at 30 minutes.
+        let mut now = t1 + PAUSE_MIN * 2;
+        for _ in 0..10 {
+            s.answered_tell(g, Err("blocked:"), now);
+            now += PAUSE_MAX;
+        }
+        s.answered_tell(g, Err("blocked:"), now);
+        assert!(!s.tell(g, now + PAUSE_MAX - sec));
+        assert!(s.tell(g, now + PAUSE_MAX));
+        // The relay's own pause was never set: its beacons went all along.
+        assert_eq!(s.beacon("v", 1, &urls(&[g]), now).paused, 0);
+    }
+
+    #[test]
+    fn a_rate_limited_tell_holds_beacons_and_tells() {
+        let s = RelayShare::new(PERIOD, []);
+        let t0 = Instant::now();
+        let sec = Duration::from_secs(1);
+        let r = urls(&["wss://g.example"]);
+        s.answered_tell("wss://g.example", Err("rate-limited: slow down"), t0);
+        assert_eq!(s.beacon("v", 1, &r, t0 + PAUSE_MIN - sec).paused, 1);
+        assert!(!s.tell("wss://g.example", t0 + PAUSE_MIN - sec));
+        assert_eq!(s.beacon("v", 1, &r, t0 + PAUSE_MIN).paused, 0);
+        assert!(s.tell("wss://g.example", t0 + PAUSE_MIN));
+        // Other refusals of a tell change nothing.
+        s.answered_tell("wss://g.example", Err("invalid: bad tag"), t0 + PAUSE_MIN);
+        assert!(s.tell("wss://g.example", t0 + PAUSE_MIN));
+    }
+
+    #[test]
+    fn a_blocked_beacon_holds_beacons_and_tells() {
+        let s = RelayShare::new(PERIOD, []);
+        let t0 = Instant::now();
+        let sec = Duration::from_secs(1);
+        let r = urls(&["wss://g.example"]);
+        s.answered("wss://g.example", Err("blocked: not here"), t0);
+        assert_eq!(s.beacon("v", 1, &r, t0 + PAUSE_MIN - sec).paused, 1);
+        assert!(!s.tell("wss://g.example", t0 + PAUSE_MIN - sec));
+        assert_eq!(s.beacon("v", 1, &r, t0 + PAUSE_MIN).paused, 0);
+        assert!(s.tell("wss://g.example", t0 + PAUSE_MIN));
+    }
+
+    #[test]
+    fn an_accepted_tell_after_a_pause_ends_both_doublings() {
+        let s = RelayShare::new(PERIOD, []);
+        let t0 = Instant::now();
+        let sec = Duration::from_secs(1);
+        let g = "wss://g.example";
+        let r = urls(&[g]);
+        // Tells-only: blocked twice in a row (1, then 2 minutes), then a tell accepted.
+        s.answered_tell(g, Err("blocked:"), t0);
+        let t1 = t0 + PAUSE_MIN;
+        s.answered_tell(g, Err("blocked:"), t1);
+        let t2 = t1 + PAUSE_MIN * 2;
+        assert!(s.tell(g, t2));
+        s.answered_tell(g, Ok(()), t2);
+        s.answered_tell(g, Err("blocked:"), t2);
+        assert!(!s.tell(g, t2 + PAUSE_MIN - sec));
+        assert!(s.tell(g, t2 + PAUSE_MIN), "1 minute again");
+        // The relay's pause: rate-limited twice in a row (1, then 2 minutes), then a tell
+        // accepted: the next refusal pauses for 1 minute again.
+        let t3 = t2 + PAUSE_MIN;
+        s.answered_tell(g, Err("rate-limited:"), t3);
+        let t4 = t3 + PAUSE_MIN;
+        s.answered_tell(g, Err("rate-limited:"), t4);
+        let t5 = t4 + PAUSE_MIN * 2;
+        assert_eq!(s.beacon("v", 1, &r, t5 - sec).paused, 1);
+        s.answered_tell(g, Ok(()), t5);
+        s.answered(g, Err("rate-limited:"), t5);
+        assert_eq!(s.beacon("v", 1, &r, t5 + PAUSE_MIN - sec).paused, 1);
+        assert_eq!(
+            s.beacon("v", 1, &r, t5 + PAUSE_MIN).paused,
+            0,
+            "1 minute again"
+        );
     }
 
     #[test]
