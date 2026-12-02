@@ -4,9 +4,9 @@ Date: 2026-11-26
 
 ## Status
 
-Accepted 2026-11-26. Decided by the maintainer (sovtech). It amends NFX-03 §5 and §7 and
-NFX-04 §4 and §7, which are frozen, in place as exceptions to the freeze rule (see their
-changelogs): the maintainer's decision of 2026-11-26 is that the spec is not locked yet.
+Accepted 2026-11-26. Decided by the maintainer (sovtech). It changes NFX-03 §5 and §7 and
+NFX-04 §4 and §7 in place, with a line in each one's changelog: both are Draft until nfx
+0.10.0 (`spec/README.md`, status model).
 
 ## Context
 
@@ -32,9 +32,11 @@ changelogs): the maintainer's decision of 2026-11-26 is that the spec is not loc
 
 1. **Seeders announce on general relays too, within a bound** (NFX-03 §7). On each general
    relay, per seeder key: at most 30 events a minute, beacons at most 20 (10 videos at full
-   cadence, rotated above that), NFX-17 tells 10 reserved and up to 15. Beacons and tells
-   cannot push each other out. A `rate-limited:` or `blocked:` answer stops sends to that
-   relay, backing off from 1 minute up to 30.
+   cadence, rotated above that), NFX-17 tells 10 reserved and up to 15. Within that bound
+   beacons and tells cannot push each other out: tells keep 10 whatever the catalog, and
+   beacons at least 15 whatever the asks. On any relay, scoped or general, a `rate-limited:`
+   or `blocked:` answer to either pauses both to that relay, from 1 minute doubling up to
+   30, until the relay accepts again.
 2. **Clients read scoped and general relays together and merge** (NFX-03 §5, NFX-04 §4), for
    the catalog and for beacons, and say "no relay answered" rather than "no videos".
 3. **Manifests go to the relays clients read by default**, not only to the scoped relay.

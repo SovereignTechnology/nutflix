@@ -1,5 +1,5 @@
 [package]
-name = "nfxd"
+name = "nutflixd"
 version = "0.1.4"
 description = "The headless NFX node: seed, fetch, pull-through origin and an embedded scoped relay"
 edition.workspace = true
@@ -24,6 +24,8 @@ bytes.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["client"] }
 hyper-util.workspace = true
+# The daemon tests read the addresses inside beacons' tickets.
+iroh-blobs.workspace = true
 iroh-relay = { workspace = true, features = ["server", "test-utils"] }
 n0-future.workspace = true
 

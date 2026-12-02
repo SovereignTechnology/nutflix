@@ -1,6 +1,6 @@
 # NFX-03 — Availability beacons (kind 20464)
 
-**Status: Frozen (M1)** · 2026-09-24 · depends on NFX-01, NFX-02
+**Status: Draft** (was Frozen at M1, 2026-09-24 to 2026-11-27) · 2026-09-24 · depends on NFX-01, NFX-02
 
 High-churn "I have these bytes right now" announcements. Nostr is the
 censorship-resistant fallback for swarm discovery; native mechanisms (iroh gossip,
@@ -88,6 +88,21 @@ ignore tags they do not know (NFX-01 §4). No payments, no media.
     a reader that does not ignores it (NFX-01 §4) and reads the origin as serving every
     rendition. Such an origin still serves the hash list and every meta file, so a player
     can read the master playlist, and answers `404` for another rendition's files.
+- **Which addresses an `iroh` endpoint names** (amended 2026-11-26, decision record 0114).
+  `addrs`, and the direct addresses inside each ticket (NFX-06 §2), are where the seeder can be
+  dialled. A beacon sent to a relay the seeder reaches at a public address SHOULD name there
+  only public unicast addresses and the addresses the operator configured as external, as
+  given. Private (RFC 1918), shared (100.64.0.0/10), loopback, link-local, unique-local
+  (fc00::/7), documentation and other special-purpose addresses go only in a beacon sent to a
+  relay the seeder reaches at an address of its own host or networks (loopback, private,
+  shared, link-local or unique-local), such as one it embeds or one on its LAN or VPN; when the
+  two differ, it signs one beacon for each, and dates the one for its own networks a second
+  after the other, so that a reader that keeps a seeder's newest beacon (§5) and reads relays
+  of both kinds keeps it, whichever arrives first. The class is that of the address the connection to
+  the relay reached, not of the relay URL's host name, and a relay whose class is not known is
+  treated as public. Readers are unchanged: a beacon that names fewer addresses is as valid,
+  and a reader on the seeder's own network learns the others from the beacon on that network's
+  relay.
 - `chunks`: `"all"` or an integer count of hash-list entries currently held (a seeder of
   some renditions counts the files above). Partial seeders are legal; clients prefer
   `"all"` but MAY fetch from partials.
@@ -142,26 +157,34 @@ edit in this spec is ever required to grow the relay set.
 - **Beacons on general public relays, within a bound.** A seeder SHOULD publish its
   beacons to the network's scoped relays (NFX-04), and MAY also publish them to general
   public relays, so that the network keeps working when its scoped relays are
-  unreachable. On each general relay, per seeder key:
-  - at most **30 events a minute** in total, beacons and NFX-17 tells together;
-  - beacons at most **20 a minute**, 10 videos at the §3 cadence. A seeder with more
-    videos SHOULD rotate which beacons go to general relays, so that each video is
+  unreachable. On each general relay, per seeder key, counted over the last minute:
+  - at most **30 events** in total, beacons and NFX-17 tells together;
+  - beacons at most **20**: 10 videos republished every 30 s (TTL 60, §3). A seeder with
+    more videos SHOULD rotate which beacons go to general relays, so that each video is
     announced in turn, and keeps the full cadence on scoped relays;
-  - NFX-17 tells keep **10 a minute** that beacons never take, and MAY use unused beacon
-    share up to 15 a minute. Beacons never use the tells' share, so neither can push the
-    other out: a flood of asks cannot silence the beacons, and a large catalog cannot
-    silence the tells;
-  - on a `rate-limited:` or `blocked:` answer (NIP-01 `OK` false) the seeder stops
-    sending to that relay and backs off, doubling from 1 minute up to 30 minutes.
+  - NFX-17 tells at most **15**. Beacons stop at 20, so **10** of the 30 are always left
+    for tells; tells MAY use what beacons leave of their 20, up to 15, so beacons always
+    keep room for **15**. Within the bound neither pushes the other out: a flood of asks
+    leaves the beacons at least 15 a minute, and a large catalog leaves the tells their 10.
 
-  Scoped relays are bound only by NFX-04 §2 and NFX-17's own limits. Why the bound: a
-  busy network at TTL 60 is O(swarm) messages a minute, and a public relay rate-limits or
-  bans a key or address that floods it (in testing, one refused the project's home
-  address and another rate-limited it). The bound caps each seeder's share of each relay,
-  so the volume a relay sees grows with the number of seeders that chose it, not with
-  catalog size. This replaces the original "split by churn" rule, under which beacons
-  lived only on NFX-04 relays and a network whose scoped relays were unreachable had no
-  availability at all (decision record 0111).
+  **Back-off, on every relay, scoped or general.** A `rate-limited:` or `blocked:` answer
+  (NIP-01 `OK` false) to a beacon or to a tell pauses the seeder's beacons and tells to
+  that relay alike, since the relay limits the key, not the kind: for 1 minute from the
+  answer, and each such answer after a pause doubles it, up to 30 minutes. An event that
+  relay accepts after a pause ends the doubling, so the next pause is 1 minute again. An
+  answer that arrives during a pause is to an event sent before it and changes nothing, so
+  one burst of refusals is one pause and a late acceptance does not cut it short; no
+  answer, and any other refusal, change nothing either. So a pause is the one way tells
+  can hold back beacons: on the relay that refused, for the length of the pause.
+
+  Scoped relays are otherwise bound only by NFX-04 §2 and NFX-17's own limits. Why the
+  bound: a busy network at TTL 60 is O(swarm) messages a minute, and a public relay
+  rate-limits or bans a key or address that floods it (in testing, one refused the
+  project's home address and another rate-limited it). The bound caps each seeder's share
+  of each relay, so the volume a relay sees grows with the number of seeders that chose it,
+  not with catalog size. This replaces the original "split by churn" rule, under which
+  beacons lived only on NFX-04 relays and a network whose scoped relays were unreachable
+  had no availability at all (decision record 0111).
 - A general relay checks nothing: anyone can publish a kind-20464 event with any `n` and
   `a` there, for any video. Such a beacon is as untrusted as any other (§5 step 2): it can
   name endpoints that withhold or are slow, never bytes that verify (NFX-05). Scoped
@@ -208,14 +231,26 @@ edit in this spec is ever required to grow the relay set.
   beacon per key, bounded. A reader without the field reads such an origin as serving every
   rendition and may then meet `404` for one it does not; the `iroh` and `webrtc` endpoints
   already said which renditions they serve. Vectors: `beacon-renditions.json`.
-- **Amended in place 2026-11-26, an exception to the freeze rule (the maintainer's
-  decision, sovtech, 2026-11-26: the spec is not locked yet; decision record 0111).** §7: a
-  seeder MAY publish beacons to general public relays as well as scoped ones, within a
-  per-relay bound (30 events a minute per key, beacons at most 20, NFX-17 tells 10 reserved
-  and up to 15, back-off on `rate-limited:` or `blocked:`); the "split by churn" rule, under
-  which beacons lived only on NFX-04 relays, is gone, and a note says what a general relay
-  does not check. §5 step 1: a client SHOULD also read beacons from the general relays it
-  reads its catalog from, and merges by §2. Why: on 2026-11-26 the network's one scoped
-  relay was unreachable for 45 minutes and no client found any seeder. No artifact, schema
-  or vector changes; a seeder that publishes to scoped relays only, and a reader that reads
-  them only, behave as before and stay conformant.
+- 2026-11-26 (publisher rule, no `specver` bump: readers are unchanged; decision record 0114,
+  issue #132). §4: an `iroh` endpoint sent to a relay the seeder reaches at a public address
+  names only public addresses and configured external ones, in `addrs` and in its tickets;
+  private, shared, loopback, link-local and unique-local addresses go only to relays reached at
+  such an address, in a beacon signed apart and dated a second later. Until now nothing said
+  which addresses a seeder names, and nutflixd named every interface address unless an external one
+  was configured.
+- **Returned to Draft, 2026-11-27** (the maintainer's decision, sovtech): no NFX document is
+  frozen before nfx 0.10.0 (`README.md`, status model). This entry changes no rule. Until the
+  document is frozen again, a change to it is an edit in place with a line in this changelog,
+  and a regenerated vector where it touches one; the freeze gate of NFX-01 §4 does not apply
+  to it until then.
+- Draft (sovtech's decision of 2026-11-26, decision record 0111). §7: a seeder MAY publish
+  beacons to general public relays as well as scoped ones, within a per-relay bound (30
+  events a minute per key, beacons at most 20, NFX-17 tells 10 reserved and up to 15), and
+  on any relay, scoped or general, pauses beacons and tells alike on a `rate-limited:` or
+  `blocked:` answer, 1 minute doubling to 30, until the relay accepts again; the "split by
+  churn" rule, under which beacons lived only on NFX-04 relays, is gone, and a note says
+  what a general relay does not check. §5 step 1: a client SHOULD also read beacons from
+  the general relays it reads its catalog from, and merges by §2. Why: on 2026-11-26 the
+  network's one scoped relay was unreachable for 45 minutes and no client found any seeder.
+  No artifact, schema or vector changes; a seeder that publishes to scoped relays only, and
+  a reader that reads them only, behave as before and stay conformant.

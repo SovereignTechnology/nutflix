@@ -12,7 +12,7 @@
  * Playlists and inits never travel over the mesh: they go through the player's verifying
  * loader.
  */
-import type { MeshPeer, MeshStats, PeerAddress, Signaling } from './api';
+import type { MeshPeer, MeshStats, PeerAddress, SegmentSource, Signaling } from './api';
 import type { NostrSignaler } from './signal-nostr';
 import type { Anchor } from './verify';
 
@@ -82,6 +82,222 @@ function nowhere(): string {
 export interface MeshTuning {
   /** Seconds ahead of the playhead fetched over HTTP; the rest may come from peers. */
   httpWindow?: number;
+  /** Where segments come from (`SegmentSource`); `https-first` when absent. */
+  segmentSource?: SegmentSource;
+  /** How long peers get before HTTPS steps in (`OpenCommon.peerWaitMs`). */
+  peerWaitMs?: number;
+  /** A segment came over HTTPS although peers come first. */
+  onRescue?: (url: string) => void;
+}
+
+/** `OpenCommon.peerWaitMs`'s default and bound. */
+export const PEER_WAIT_MS = 4000;
+export const MAX_PEER_WAIT_MS = 30_000;
+/**
+ * With peers first, how far ahead of the playhead segments are fetched from them, in
+ * seconds. nutflixd serves a connection 60 requests at once and 20 a second after that
+ * (`rtc_serve.rs`): at NFX-05's 2 s segments this is 15 requests, then one every 2 s.
+ */
+export const PEER_AHEAD_SECONDS = 30;
+/**
+ * With peers first, the most the engine keeps of fetched segments, in MiB (its default is 4096).
+ * Set only when a session opens in a peer mode: the engine reads it once, when its storage starts,
+ * so `setSegmentSource` cannot change it later.
+ */
+export const PEER_STORAGE_MIB = 512;
+
+const SEGMENT_SOURCES: readonly SegmentSource[] = ['peers-then-https', 'peers-only', 'https-first'];
+
+/**
+ * `open()`'s `segmentSource` and `peerWaitMs`, checked (`OpenCommon` has the rules): a
+ * `TypeError` for a value outside them, for `peers-only` with no mesh to take segments
+ * from, and for `httpWindow` beside a source it does not apply to.
+ */
+export function checkSegmentSource(
+  options: { segmentSource?: unknown; peerWaitMs?: unknown; httpWindow?: unknown },
+  mesh: boolean,
+): { segmentSource: SegmentSource; peerWaitMs: number } {
+  const raw = options.segmentSource;
+  if (raw !== undefined && !SEGMENT_SOURCES.includes(raw as SegmentSource)) {
+    throw new TypeError(`nfx: segmentSource must be one of ${SEGMENT_SOURCES.join(', ')}`);
+  }
+  const segmentSource = (raw as SegmentSource | undefined) ?? 'https-first';
+  const wait = options.peerWaitMs;
+  if (wait !== undefined && !(typeof wait === 'number' && Number.isSafeInteger(wait) && wait >= 0 && wait <= MAX_PEER_WAIT_MS)) {
+    throw new TypeError(`nfx: peerWaitMs must be 0 to ${MAX_PEER_WAIT_MS} milliseconds`);
+  }
+  if (segmentSource === 'peers-only' && !mesh) throw new TypeError('nfx: segmentSource peers-only needs signaling');
+  if (segmentSource !== 'https-first' && options.httpWindow !== undefined) {
+    throw new TypeError('nfx: httpWindow is only for segmentSource https-first');
+  }
+  return { segmentSource, peerWaitMs: (wait as number | undefined) ?? PEER_WAIT_MS };
+}
+
+/**
+ * The engine's settings for a segment source, all of them ones it takes while it runs (so
+ * `Session.setSegmentSource` applies the same object).
+ *
+ * Peers first is the engine patch's `segmentPolicy`: nothing over HTTP in the background,
+ * and only a bounded stretch ahead of the playhead from peers; the engine reads its HTTP
+ * window only to know how far its queue reaches, so it equals the peer window. HTTPS first
+ * is the engine's published defaults, or the `httpWindow` test knob's.
+ */
+export function segmentWindows(source: SegmentSource, tuning: Pick<MeshTuning, 'httpWindow' | 'peerWaitMs'> = {}): Record<string, string | number> {
+  if (source !== 'https-first') {
+    return {
+      segmentPolicy: source === 'peers-only' ? 'peer-only' : 'peer-first',
+      peerWaitMs: tuning.peerWaitMs ?? PEER_WAIT_MS,
+      highDemandTimeWindow: 15,
+      httpDownloadTimeWindow: PEER_AHEAD_SECONDS,
+      p2pDownloadTimeWindow: PEER_AHEAD_SECONDS,
+      simultaneousHttpDownloads: 1,
+    };
+  }
+  return tuning.httpWindow === undefined
+    ? { segmentPolicy: 'http-first', highDemandTimeWindow: 15, httpDownloadTimeWindow: 3000, p2pDownloadTimeWindow: 6000, simultaneousHttpDownloads: 2 }
+    : {
+        segmentPolicy: 'http-first',
+        highDemandTimeWindow: tuning.httpWindow,
+        httpDownloadTimeWindow: tuning.httpWindow,
+        p2pDownloadTimeWindow: 120,
+        simultaneousHttpDownloads: 1,
+      };
+}
+
+/**
+ * Whether playing is what was last asked of a media element: `autoplay` until someone says
+ * otherwise, then its last `play` (asked) or `pause` (not asked), and not asked once a
+ * `play()` was refused (the browser wants a gesture first). A session reports that it is
+ * waiting for a peer only while this holds: an element left paused waits for no one.
+ */
+export class PlayIntent {
+  #wanted: boolean;
+
+  constructor(autoplay: boolean) {
+    this.#wanted = autoplay;
+  }
+
+  /** The element's `play` event: someone, or `autoplay`, asked it to play. */
+  played(): void {
+    this.#wanted = true;
+  }
+
+  /** Its `pause` event (a stall for want of data fires `waiting`, never `pause`). */
+  paused(): void {
+    this.#wanted = false;
+  }
+
+  /** A `play()` the browser refused. */
+  refused(): void {
+    this.#wanted = false;
+  }
+
+  get wanted(): boolean {
+    return this.#wanted;
+  }
+}
+
+/** What `probeWebRtc` found. */
+export interface WebRtcProbe {
+  /** At least one UDP candidate was gathered: a peer can be reached. */
+  ok: boolean;
+  /** UDP candidates gathered. */
+  udp: number;
+  /** In words, for a log line or a notice. */
+  why: string;
+}
+
+/** What `probeWebRtc` needs of the browser: `RTCPeerConnection`, or a stand-in in tests. */
+export type ProbeConnection = new (config: { iceServers: RTCIceServer[] }) => {
+  createDataChannel(label: string): unknown;
+  createOffer(): Promise<{ type?: string; sdp?: string }>;
+  setLocalDescription(d: { type?: string; sdp?: string }): Promise<void>;
+  addEventListener(name: 'icecandidate', cb: (e: { candidate: { candidate?: string; protocol?: string | null } | null }) => void): void;
+  close(): void;
+};
+
+/**
+ * Whether this browser's WebRTC can reach a peer: one throwaway connection gathers its ICE
+ * candidates (asking `iceServers`, the STUN servers the mesh would ask anyway), and the
+ * UDP ones are counted. None means no mesh peer can connect: the browser has WebRTC off, or
+ * allows it only through a proxy (its "WebRTC IP handling policy", a hardened build's
+ * default, or an extension). It never throws, opens no connection to a peer, and ends by
+ * `timeoutMs` at the latest, or as soon as `signal` aborts (with what it had found by then).
+ */
+export async function probeWebRtc(
+  iceServers: RTCIceServer[],
+  timeoutMs = 3000,
+  Connection: ProbeConnection | undefined = (globalThis as { RTCPeerConnection?: ProbeConnection }).RTCPeerConnection,
+  signal?: AbortSignal,
+): Promise<WebRtcProbe> {
+  if (typeof Connection !== 'function') return { ok: false, udp: 0, why: 'this browser has no RTCPeerConnection' };
+  let pc: InstanceType<ProbeConnection>;
+  try {
+    pc = new Connection({ iceServers });
+  } catch (e) {
+    return { ok: false, udp: 0, why: `RTCPeerConnection refused: ${e instanceof Error ? e.message : String(e)}` };
+  }
+  let udp = 0;
+  let other = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let stop: (() => void) | undefined;
+  let ended = false;
+  try {
+    const gathered = new Promise<void>((resolve) => {
+      const end = (): void => {
+        ended = true;
+        resolve();
+      };
+      stop = end;
+      if (signal?.aborted) end();
+      else signal?.addEventListener('abort', end, { once: true });
+      pc.addEventListener('icecandidate', (e) => {
+        const c = e.candidate;
+        // The end of gathering: null, or (older engines) an empty candidate.
+        if (c === null || c.candidate === '' || c.candidate === undefined) {
+          end();
+          return;
+        }
+        const protocol = typeof c.protocol === 'string' ? c.protocol : (c.candidate.split(' ')[2] ?? '');
+        if (protocol.toLowerCase() === 'udp') udp += 1;
+        else other += 1;
+      });
+      timer = setTimeout(end, timeoutMs);
+    });
+    // Starting is bounded like gathering: an offer or a local description that never settles
+    // ends at the time limit, or the abort, with the connection closed below.
+    const failure: { why: string | null } = { why: null };
+    const started = (async (): Promise<void> => {
+      pc.createDataChannel('nfx-probe');
+      const offer = await pc.createOffer();
+      // An offer that arrives after the time limit or the abort is dropped: the connection
+      // is closed by then, and nothing more is asked of it.
+      if (ended) return;
+      await pc.setLocalDescription(offer);
+    })().catch((e: unknown) => {
+      if (!ended) failure.why = `WebRTC failed to start: ${e instanceof Error ? e.message : String(e)}`;
+    });
+    await Promise.race([started, gathered]);
+    if (failure.why !== null) return { ok: false, udp, why: failure.why };
+    await gathered;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    if (stop !== undefined) signal?.removeEventListener('abort', stop);
+    try {
+      pc.close();
+    } catch {
+      // nothing to close
+    }
+  }
+  if (udp > 0) return { ok: true, udp, why: `${udp} UDP candidate${udp === 1 ? '' : 's'}` };
+  return {
+    ok: false,
+    udp: 0,
+    why:
+      other > 0
+        ? `WebRTC gathered no UDP candidate (${other} other): it is kept to a proxy or to TCP in this browser`
+        : 'WebRTC gathered no network candidate: it is switched off or kept to a proxy in this browser',
+  };
 }
 
 /** At most this many peers are listed (`MeshStats.peerList`) or asked for addresses. */
@@ -325,15 +541,22 @@ export function meshConfig(
   nostr?: NostrSignaler,
   book: PeerBook = new PeerBook(),
 ) {
+  const source: SegmentSource = tuning.segmentSource ?? 'https-first';
+  // HTTPS first with no test knob leaves the engine exactly as published. With peers first
+  // the engine also keeps less (its limit is fixed when it is made).
   const windows =
-    tuning.httpWindow === undefined
-      ? {}
-      : {
-          highDemandTimeWindow: tuning.httpWindow,
-          httpDownloadTimeWindow: tuning.httpWindow,
-          p2pDownloadTimeWindow: 120,
-          simultaneousHttpDownloads: 1,
-        };
+    source === 'https-first'
+      ? tuning.httpWindow === undefined
+        ? {}
+        : segmentWindows(source, tuning)
+      : { ...segmentWindows(source, tuning), segmentMemoryStorageLimit: PEER_STORAGE_MIB };
+  const startedAt = performance.now();
+  const since = (): number => Math.round(performance.now() - startedAt);
+  // Whether each HTTP download under way began as a rescue: the source can change while it
+  // runs (`Session.setSegmentSource`), and what it was when the download began is what counts.
+  const httpBeganAsRescue = new Map<string, boolean>();
+  const segmentKey = (d: { segment?: { runtimeId?: unknown; url?: unknown } }): string =>
+    typeof d.segment?.runtimeId === 'string' ? d.segment.runtimeId : typeof d.segment?.url === 'string' ? d.segment.url : '';
   const check = (source: 'http' | 'p2p') =>
     async (url: string, byteRange: unknown, data: ArrayBuffer): Promise<boolean> => {
       // NFX files are whole content-addressed files; a byte range is never a valid request.
@@ -351,6 +574,7 @@ export function meshConfig(
       }
     };
   stats.signaling = signaling.kind;
+  stats.source = source;
   stats.trackers = signaling.kind === 'trackers' ? [...signaling.urls] : [];
   stats.relays = signaling.kind === 'nostr' ? [...signaling.relays] : [];
   return {
@@ -377,13 +601,39 @@ export function meshConfig(
           stats.uploaded += n;
           if (peerId !== undefined) book.sent(peerId, n);
         });
-        e.addEventListener('onSegmentLoaded', (d: { downloadSource?: string; peerId?: string }) => {
-          if (d.downloadSource === 'p2p' || d.downloadSource === 'http') stats.segments[d.downloadSource] += 1;
+        e.addEventListener('onSegmentStart', (d: { downloadSource?: string; segment?: { runtimeId?: unknown; url?: unknown } }) => {
+          if (d.downloadSource !== 'http') return;
+          // Bounded: a download that neither loads, fails nor aborts would otherwise stay.
+          if (httpBeganAsRescue.size >= 256) httpBeganAsRescue.clear();
+          httpBeganAsRescue.set(segmentKey(d), stats.source === 'peers-then-https');
+        });
+        const forget = (d: { downloadSource?: string; segment?: { runtimeId?: unknown; url?: unknown } }): void => {
+          if (d.downloadSource === 'http') httpBeganAsRescue.delete(segmentKey(d));
+        };
+        e.addEventListener('onSegmentError', forget);
+        e.addEventListener('onSegmentAbort', forget);
+        e.addEventListener('onSegmentLoaded', (d: { downloadSource?: string; peerId?: string; segment?: { runtimeId?: unknown; url?: unknown } }) => {
+          if (d.downloadSource === 'p2p' || d.downloadSource === 'http') {
+            stats.segments[d.downloadSource] += 1;
+            stats.startup.segmentMs ??= since();
+          }
+          if (d.downloadSource === 'p2p') stats.startup.peerSegmentMs ??= since();
           if (d.downloadSource === 'p2p' && d.peerId !== undefined) book.segment(d.peerId);
+          // This one came over HTTP, and peers came first when its download began: a rescue.
+          if (d.downloadSource === 'http') {
+            const key = segmentKey(d);
+            const rescue = httpBeganAsRescue.get(key) ?? stats.source === 'peers-then-https';
+            httpBeganAsRescue.delete(key);
+            if (rescue) {
+              stats.rescues += 1;
+              tuning.onRescue?.(typeof d.segment?.url === 'string' ? d.segment.url : '');
+            }
+          }
         });
         // The patched engine hands over the peer's RTCPeerConnection (PeerConnectDetails).
         e.addEventListener('onPeerConnect', (d: { peerId?: string; infoHash?: string; trackerUrl?: string; connection?: unknown }) => {
           stats.peers += 1;
+          stats.startup.peerMs ??= since();
           book.connect(d);
         });
         e.addEventListener('onPeerClose', (d: { peerId?: string; infoHash?: string }) => {
