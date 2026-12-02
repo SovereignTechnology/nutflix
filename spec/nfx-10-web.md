@@ -777,7 +777,7 @@ and it serves every newcomer seen meanwhile.
 that asked closes it once it holds what it wanted from that peer, none of its requests is
 open, and 30 s have passed since its last request. The side that serves closes it 20 s after
 it finished sending its last answer (the last message of a `data` … `end` transfer, or a
-`missing`, `busy` or `have`), and never while a request it admitted is open or bytes of an
+`missing`, `busy` or `have`), and never while a request it made or admitted is open or bytes of an
 answer are still queued: a long transfer is never cut by this rule.
 
 **Beside the stream rooms.** The video room replaces nothing of §§6.1–6.6. It is where a
@@ -935,8 +935,12 @@ does) and that has waited 15 s for one, with no byte of any segment from a peer 
 sets aside the rendition it waits for and picks its levels again by the rules above among
 the others, then plays on from where it waited. So the renditions named in `part` get
 their turn when no other named in `whole` verifies. A page sets each rendition aside at
-most once in a session; when no other verifies, it offers again all it had set aside and
-from then on waits. It waits for a rendition its viewer picked. A peer whose `have` names
+most once in a session. When no other verifies, it offers again all it had set aside, and
+from then on it sets none aside but keeps choosing: it offers every allowed rendition that a
+connected peer's `have` names, in `whole` or in `part`, once that rendition's media playlist
+and init have verified, including those named by peers that join later, and after each
+further 15 s with no byte of any segment from a peer it picks its levels again by that rule.
+It waits for a rendition its viewer picked. A peer whose `have` names
 a rendition and then answers `missing` for its playlist or init has its `have` ignored for
 the rest of the session. A `have` orders peers and selects levels; it never makes a page
 trust a byte.

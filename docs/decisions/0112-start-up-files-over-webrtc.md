@@ -120,8 +120,11 @@ checks.
    p2p-media-loader's announcements then say which segments each peer holds, and a missing one is
    waited for or rescued as the page may. A `have` is a claim: a page that takes segments from peers
    only and has waited 15 s (more than the 10 s between presences) with no byte from a peer sets the
-   rendition aside, each once, picks its levels again among the others and plays on from there; when
-   no other verifies it offers all again and waits. A rendition the viewer picked is waited for. A
+   rendition aside, each once, picks its levels again among the others and plays on from there. When
+   no other verifies it offers all again and from then on sets none aside, but keeps choosing: it
+   offers every allowed rendition a `have` names, whole or in part, once its playlist and init
+   verify (peers that come later included), and picks its levels again after each further 15 s
+   with no byte. A rendition the viewer picked is waited for. A
    peer whose `have` names a rendition and then answers `missing` for its playlist or init has its
    `have` ignored for the session. A node usually holds its renditions whole; a page holds what it
    has watched, in part, unless it keeps the video whole.
@@ -177,8 +180,9 @@ checks.
    - every tier's bytes pass the same `verify` as HTTP's, inside the provider (so it can move to
      another peer) and again in `SessionSources`: no provider is trusted;
    - each tier has a deadline before the next is asked, unless it is the last tier with a chance, which
-     then waits, as a page with peers only does; the file channel's is 4 s, the default of the
-     engine's `peerWaitMs`;
+     then waits, as a page with peers only does. The file channel's is 4 s for a first byte from a
+     peer, the default of the engine's `peerWaitMs`; once a peer delivers, the give-ups of point 2
+     apply instead, so a transfer that progresses is never cut to ask the next tier;
    - "every source failed" means every tier. With no HTTP source, `fetchFile`'s empty source set must
      not end the file at once (`web/player/src/fetcher.ts:288-292` throws under `once`, and otherwise
      waits 10 s on HTTP alone);
@@ -187,7 +191,7 @@ checks.
 9. **nutflixd** joins the video room of each video it serves while it has at least one of its stream
    rooms, counted in its room limit (`MAX_ROOMS`), never offers there, answers within the sub-limit,
    closes a video-room connection 20 s after it finished sending its last answer, never while a
-   request it admitted is open (NFX-10 §6.9), serves the file channel from its store, which
+   request it made or admitted is open (NFX-10 §6.9), serves the file channel from its store, which
    re-verifies on read, and answers `beacons` with its own newest beacon. As an offerer in a stream
    room it opens the file channel after the first channel is open (str0m 0.24.1's
    `DirectApi::create_data_channel` opens a channel on the running association without SDP). A flag
