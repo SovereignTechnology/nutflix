@@ -169,7 +169,7 @@ fn a_closed_stdout_or_stderr_is_not_a_panic() {
     assert_eq!(out.status.code(), Some(2), "the usage exit, not a panic");
 }
 
-/// The default state directory is `.nutflixd`. A store written before 0.1.5 has `.nfxd`
+/// The default state directory is `.nutflixd`. A store written before 0.2.0 has `.nfxd`
 /// and keeps it; once a store has both, the new one wins.
 #[test]
 fn the_default_state_directory_keeps_a_store_written_under_the_old_name() {
