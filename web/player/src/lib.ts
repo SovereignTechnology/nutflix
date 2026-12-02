@@ -256,7 +256,7 @@ export async function openKeepStore(options: KeepStoreOptions = {}): Promise<Kee
   const cap = options.capBytes ?? DEFAULT_CAP_BYTES;
   if (!(Number.isSafeInteger(cap) && cap >= MIN_CAP_BYTES)) throw new TypeError(`nfx: capBytes must be a whole number of bytes, at least ${MIN_CAP_BYTES}`);
   // Two tabs that cannot tell each other what they play would delete from under each other.
-  if (!canTellTabs()) throw new Error('nfx: keeping needs Web Locks, which a browser gives to secure pages only');
+  if (!canTellTabs()) throw new Error('nfx: keeping needs Web Locks, which a browser gives to secure contexts only');
   await loadWasm();
   const backend = await openIdbBackend();
   return new Keeper(backend, cap, { sha256: sha256Hex, now: () => Date.now(), claim: claimRoots, hold: holdPlaying });

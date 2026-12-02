@@ -112,8 +112,9 @@ await store.remove(root); // everything of one video
   unchanged), the store behind it. Only segments in RAM, and those of renditions the store
   holds whole, are announced to peers. Seeding kept videos outside a play is not part of
   this version.
-- A page without Web Locks (one that is not served over HTTPS or from loopback) cannot keep:
-  `openKeepStore()` rejects, because its tabs could not tell each other what they play.
+- Keeping needs Web Locks, which a browser gives only to a secure context (served over HTTPS
+  or from loopback, and not framed by a page that is not one): without them `openKeepStore()`
+  rejects, because the origin's tabs could not tell each other what they play.
 - A page that keeps must tell its user, before it seeds, what NFX-18 §6 says; keeping alone
   shares nothing.
 

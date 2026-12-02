@@ -300,7 +300,7 @@ export class KeepSession implements FileProvider {
     this.#played += seconds;
     if (this.#state === 'waiting' && this.#played >= this.#minimum) {
       this.#setState('keeping', `${this.#minimum} s played`);
-      void this.#keeper.touch(this.#root).catch(() => {});
+      void this.#keeper.touch(this.#root, { gen: this.#gen, mark: this.#removalMark }).catch(() => {});
       this.#flush();
     }
   }
@@ -344,12 +344,14 @@ export class KeepSession implements FileProvider {
   }
 
   /** Renditions a file of `rendition` (any, for null) may make whole (NFX-18 §1), with every file each needs. */
-  #completes(rendition: string | null): { id: string; members: string[] }[] {
+  #completes(rendition: string | null, sha: string): { id: string; members: string[] }[] {
     const ids = rendition !== null ? [rendition] : [...this.#layout.keys()];
     const out: { id: string; members: string[] }[] = [];
     for (const id of ids) {
-      if (this.#held.includes(id)) continue;
       const members = this.#members(id);
+      // One held here is asked about too when the file is its own: another tab may have dropped
+      // it, and this one put it back. The store then says whether the rendition is whole again.
+      if (this.#held.includes(id) && !members.includes(sha)) continue;
       // The put decides from the store itself: another tab may have written the rest.
       if (members.length > 0) out.push({ id, members });
     }
@@ -377,7 +379,7 @@ export class KeepSession implements FileProvider {
           bytes: p.bytes,
           reason: 'watched',
           gen: this.#gen,
-          completes: this.#completes(rendition),
+          completes: this.#completes(rendition, p.sha256),
         });
         // Before the next write of this session runs.
         if (r.kind === 'stored' || r.kind === 'already') this.#gen = r.gen;
@@ -721,7 +723,8 @@ export class KeepSegmentStorage implements SegmentStorage {
     const it = this.#items.get(`${streamSwarmId}|${segmentId}`);
     if (it) return it.data;
     const sha = this.#keep.shaAt(streamSwarmId, segmentId);
-    if (sha === null || !this.#keep.onDisk(sha)) return undefined;
+    // While the store is slow, a peer's request starts no read of it either.
+    if (this.#diskOff || sha === null || !this.#keep.onDisk(sha)) return undefined;
     const late = new AbortController();
     const read = this.#keep.readFile(sha, undefined, late.signal);
     let timer: ReturnType<typeof setTimeout> | undefined;

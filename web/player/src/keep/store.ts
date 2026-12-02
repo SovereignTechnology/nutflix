@@ -155,7 +155,7 @@ export type PutResult =
   | { kind: 'refused' };
 
 /** What one write transaction comes to: `full` says how much it found stored. */
-type StoreResult = Exclude<PutResult, { kind: 'full' }> | { kind: 'full'; used: number };
+type StoreResult = Exclude<PutResult, { kind: 'full' }> | { kind: 'full'; used: number; seen: string };
 
 /** A read: the bytes, verified; or null, with `refused` when stored bytes failed and were dropped. */
 export interface ReadResult {
@@ -307,15 +307,26 @@ export class Keeper implements KeepStore {
         claim?.release();
       }
       if (r.kind !== 'full') return r;
-      // Another tab wrote between the look and the write: what was taken was for a store that
-      // had more room. Looked at again, and full when it is the same store that has none.
-      if (claim === null || r.used === claim.used || attempt === CLAIM_ATTEMPTS) return { kind: 'full' };
+      // Another tab wrote or removed between the look and the write: what was taken was for
+      // another store. Looked at again, and full when it is the same store that has no room.
+      const same = r.used === claim?.used && (claim.seen === null || r.seen === claim.seen);
+      if (claim === null || same || attempt === CLAIM_ATTEMPTS) return { kind: 'full' };
     }
   }
 
   /** Whether `v` may go to make room for a file of `root`: kept only as watched, and not playing here. */
   #evictable(v: VideoRecord, root: string): boolean {
     return v.root !== root && !this.#playing.has(v.root) && v.reasons.every((r) => r === 'watched');
+  }
+
+  /** The videos that may go for a file of `root`, as one string: two looks at the store compare by it. */
+  #victimSet(videos: unknown[], root: string): string {
+    return videos
+      .filter(isVideo)
+      .filter((v) => this.#evictable(v, root))
+      .map((v) => `${v.root}:${v.bytes}`)
+      .sort()
+      .join(',');
   }
 
   /** Least recently played first. */
@@ -328,7 +339,7 @@ export class Keeper implements KeepStore {
    * in eviction order until they would free enough, a video another tab plays left out; none
    * when nothing needs to go. Null only when no `claim` is given (every video may then go).
    */
-  async #claimVictims(root: string, size: number): Promise<(Claim & { used: number }) | null> {
+  async #claimVictims(root: string, size: number): Promise<(Claim & { used: number; seen: string | null }) | null> {
     const claim = this.#deps.claim;
     if (claim === undefined) return null;
     const { used, videos } = await this.#backend.run(['videos', 'meta'], 'readonly', async (tx) => {
@@ -337,7 +348,7 @@ export class Keeper implements KeepStore {
       // The videos are read only when something may have to go.
       return { used: u, videos: u + size <= this.capBytes ? null : await tx.values('videos') };
     });
-    if (videos === null) return { held: new Set(), release: () => {}, used };
+    if (videos === null) return { held: new Set(), release: () => {}, used, seen: null };
     const candidates = videos
       .filter(isVideo)
       .filter((v) => this.#evictable(v, root))
@@ -354,7 +365,7 @@ export class Keeper implements KeepStore {
         freed += v.bytes;
       }
     }
-    return { held, release: () => releases.forEach((r) => r()), used };
+    return { held, release: () => releases.forEach((r) => r()), used, seen: this.#victimSet(videos, root) };
   }
 
   async #store(f: PutFile, size: number, claim: Claim | null): Promise<StoreResult> {
@@ -379,7 +390,8 @@ export class Keeper implements KeepStore {
       if (usage + size > this.capBytes) {
         // Chosen before anything is deleted: when even all of them would not free enough,
         // nothing goes.
-        const victims = (await tx.values('videos'))
+        const all = await tx.values('videos');
+        const victims = all
           .filter(isVideo)
           .filter((v) => this.#evictable(v, f.root) && (claim === null || claim.held.has(v.root)))
           .sort(Keeper.#byUse);
@@ -390,7 +402,7 @@ export class Keeper implements KeepStore {
           going.push(v.root);
           freeing += v.bytes;
         }
-        if (usage - freeing + size > this.capBytes) return { kind: 'full', used: usage };
+        if (usage - freeing + size > this.capBytes) return { kind: 'full', used: usage, seen: this.#victimSet(all, f.root) };
         for (const root of going) usage -= await this.#evict(tx, root);
         // A record that said more than its files hold: undo every eviction (the transaction aborts).
         if (usage + size > this.capBytes) throw new StillFull();
@@ -458,9 +470,9 @@ export class Keeper implements KeepStore {
       if (this.#deps.sha256(bytes) === sha256) return { bytes, refused: false };
     }
     // An entry whose bytes are gone (or are not bytes) goes too, so the file is stored again
-    // when it next arrives.
-    const bytes = await this.#dropBroken(root, sha256);
-    return { bytes, refused: bytes === null && got instanceof ArrayBuffer };
+    // when it next arrives. Refused: bytes that failed, whichever of the two reads found them.
+    const r = await this.#dropBroken(root, sha256);
+    return { bytes: r.bytes, refused: r.bytes === null && (got instanceof ArrayBuffer || r.failed) };
   }
 
   /** Whether `value` is the bytes of the file `sha256`. */
@@ -468,14 +480,17 @@ export class Keeper implements KeepStore {
     return value instanceof ArrayBuffer && this.#deps.sha256(new Uint8Array(value)) === sha256;
   }
 
-  /** `drop`, unless the copy has been put right since it was read (a write that came first): then its bytes. */
-  #dropBroken(root: string, sha256: string): Promise<Uint8Array | null> {
+  /**
+   * `drop`, unless the copy has been put right since it was read (a write that came first): then
+   * its bytes. `failed`: what it dropped were bytes that failed their sha256.
+   */
+  #dropBroken(root: string, sha256: string): Promise<{ bytes: Uint8Array | null; failed: boolean }> {
     return this.enqueue(() =>
       this.#backend.run(STORES, 'readwrite', async (tx) => {
         const got = await tx.get('bytes', key(root, sha256));
-        if (this.#intact(got, sha256)) return new Uint8Array(got);
+        if (this.#intact(got, sha256)) return { bytes: new Uint8Array(got), failed: false };
         await this.#dropIn(tx, root, sha256);
-        return null;
+        return { bytes: null, failed: got instanceof ArrayBuffer };
       }),
     );
   }
@@ -527,18 +542,22 @@ export class Keeper implements KeepStore {
     return isVideo(v) ? publicVideo(v) : null;
   }
 
-  /** Note that `root` was played now (for eviction order), if it is kept. */
-  touch(root: string): Promise<void> {
+  /**
+   * Note that `root` was played now (for eviction order), if it is kept. With `seen` (a
+   * session's): only the record that session saw, and not after this page removed the video.
+   */
+  touch(root: string, seen?: { gen: string | null; mark: number }): Promise<void> {
     const now = this.#deps.now();
-    return this.enqueue(() =>
-      this.#backend.run(['videos'], 'readwrite', async (tx) => {
+    return this.enqueue(async () => {
+      if (seen !== undefined && this.removedSince(root, seen.mark)) return;
+      await this.#backend.run(['videos'], 'readwrite', async (tx) => {
         const v = await tx.get('videos', root);
-        if (!isVideo(v)) return;
+        if (!isVideo(v) || (seen?.gen != null && v.gen !== seen.gen)) return;
         // Another tab may have played it since.
         v.usedAt = Math.max(v.usedAt, now);
         await tx.put('videos', root, v);
-      }),
-    );
+      });
+    });
   }
 
   async list(): Promise<KeptVideo[]> {

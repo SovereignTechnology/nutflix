@@ -365,7 +365,8 @@ export class SessionSources {
         return false;
       }
     });
-    const tiers: (FileProvider | null)[] = [...providers, ...(this.set.any(spec.rendition, env.now()) ? [null] : [])];
+    let httpIn = this.set.any(spec.rendition, env.now());
+    const tiers: (FileProvider | null)[] = [...providers, ...(httpIn ? [null] : [])];
     if (tiers.length === 0) return Promise.resolve(null);
     const ctl = new AbortController();
     return new Promise<FetchResult | null>((resolve, reject) => {
@@ -440,7 +441,16 @@ export class SessionSources {
           }
           // The newest tier said no: the next one now.
           if (next === i + 1) startNext();
-          if (running === 0 && next >= tiers.length) finish(null);
+          if (running === 0 && next >= tiers.length) {
+            // A source that rested while the providers were asked may be asked now.
+            if (!httpIn && this.set.any(spec.rendition, env.now())) {
+              httpIn = true;
+              tiers.push(null);
+              startNext();
+              return;
+            }
+            finish(null);
+          }
         });
       };
       startNext();

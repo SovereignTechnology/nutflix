@@ -28,6 +28,7 @@ import { canTellTabs, claimRoots, holdPlaying } from './src/keep/idb';
 import { KeepSession, PENDING_MAX_BYTES, type PlayClockElement, playlistLayout } from './src/keep/session-store';
 import { type KeepBackend, type KeepTx, Keeper, STORES, type StoreName } from './src/keep/store';
 import { type FileProvider, type FileWant, SessionSources, type SourcesEnv } from './src/session-sources';
+import { REST_MS } from './src/sources';
 
 let bad = 0;
 let ran = 0;
@@ -253,6 +254,18 @@ async function storeChecks(): Promise<void> {
   await keeper.remove(v.root);
   eq('store: until it is removed', be.count('videos'), 0);
 
+  // A read that finds no bytes, and the repair after it bytes that fail: refused all the same.
+  await put(v.root, v.segs[1]!);
+  const k1 = `${v.root}/${v.segShas[1]}`;
+  be.data.get('bytes')!.delete(k1);
+  const reading = keeper.read(v.root, v.segShas[1]!);
+  const bent = v.segs[1]!.slice();
+  bent[3] = bent[3]! ^ 1;
+  void be.run(['bytes'], 'readwrite', (tx) => tx.put('bytes', k1, bent.buffer));
+  const repaired = await reading;
+  eq('store: bad bytes the repair finds are refused too', [repaired.bytes, repaired.refused, be.data.get('files')!.has(k1)], [null, true, false]);
+  await keeper.remove(v.root);
+
   // Eviction at the cap: watched-only, least recently played first, never playing or downloaded.
   const fill = async (label: string, at: number, reason: 'watched' | 'downloaded' = 'watched'): Promise<string> => {
     const x = video(label);
@@ -440,6 +453,27 @@ async function storeChecks(): Promise<void> {
   await putG(kq, idle);
   const txBefore = bq.transactions;
   eq('tabs: full when the store it looked at has no room', [(await putG(kq, bytesOf('g-c', 8_000))).kind, bq.transactions - txBefore], ['full', 2]);
+  // A video to go that another tab swapped for another of its size: looked at again, that one goes.
+  const bSwap = new MemBackend();
+  const swapper = new Keeper(bSwap, 16_000, { sha256: sha, now: () => 1_000 });
+  const sx = bytesOf('s-x', 10_000);
+  const sy = bytesOf('s-y', 10_000);
+  const sa = bytesOf('s-a', 8_000);
+  await putG(swapper, sx);
+  let swapped = false;
+  const kSwap = new Keeper(bSwap, 16_000, {
+    sha256: sha,
+    now: () => 5_000,
+    claim: async (rs) => {
+      if (!swapped) {
+        swapped = true;
+        await swapper.remove(sx.root);
+        await putG(swapper, sy);
+      }
+      return { held: new Set(rs), release: () => {} };
+    },
+  });
+  eq('tabs: a victim swapped for one of its size: that one goes', [(await putG(kSwap, sa)).kind, (await kSwap.list()).map((x) => x.root)], ['stored', [sa.root]]);
 
   // When a video was played last never goes back: a touch another tab overtook, and a write.
   const bu = new MemBackend();
@@ -451,6 +485,29 @@ async function storeChecks(): Promise<void> {
   await late.touch(ub.root);
   await putG(late, ub2);
   eq('tabs: an older touch or write leaves the newer time', (await late.list()).map((x) => x.playedAt), [200]);
+  // A session's touch moves only the record it saw, and nothing once its page removed the video.
+  const bTouch = new MemBackend();
+  const tc = { t: 100 };
+  const ta = new Keeper(bTouch, 1 << 20, { sha256: sha, now: () => tc.t });
+  const tb = new Keeper(bTouch, 1 << 20, { sha256: sha, now: () => tc.t });
+  const tw = bytesOf('touched', 500);
+  const firstPut = await putG(ta, tw);
+  const seenA = { gen: firstPut.kind === 'stored' ? firstPut.gen : null, mark: ta.removalMark(tw.root) };
+  await tb.remove(tw.root);
+  tc.t = 150;
+  await putG(tb, tw);
+  tc.t = 500;
+  await ta.touch(tw.root, seenA);
+  eq('tabs: a touch for a record another tab made anew changes nothing', (await ta.list()).map((x) => x.playedAt), [150]);
+  const seenB = { gen: null, mark: tb.removalMark(tw.root) };
+  await tb.remove(tw.root);
+  tc.t = 300;
+  const again = await putG(tb, tw);
+  tc.t = 600;
+  await tb.touch(tw.root, seenB);
+  eq('tabs: nor one from before this page removed it', (await tb.list()).map((x) => x.playedAt), [300]);
+  await tb.touch(tw.root, { gen: again.kind === 'stored' ? again.gen : null, mark: tb.removalMark(tw.root) });
+  eq('tabs: the record a session saw is touched', (await tb.list()).map((x) => x.playedAt), [600]);
 
   // A page without Web Locks takes nothing and is never heard.
   const nav = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
@@ -890,6 +947,41 @@ async function reviewChecks(): Promise<void> {
     s.close();
   }
   {
+    // Another tab drops a file of a rendition held here, and this session puts it back: held again.
+    const be = new MemBackend();
+    const k = new Keeper(be, 1 << 24, { sha256: sha, now: () => 1 });
+    const other = new Keeper(be, 1 << 24, { sha256: sha, now: () => 1 });
+    for (const b of every) await store(k, b);
+    const { s, el } = await sessionOf(k, v, 1, { t: 0 });
+    el.play(2);
+    eq('held again: held at the start', s.stats().held, ['360p']);
+    await other.drop(v.root, v.segShas[2]!);
+    eq('held again: the other tab left it filling', (await k.video(v.root))?.renditions.map((r) => r.state), ['filling']);
+    s.delivered(want(v.root, v.segShas[2]!, 'segment', 'm4s', '360p'), v.segs[2]!, 'https://o.test');
+    await k.idle();
+    await flush();
+    eq('held again: put back here, whole again', [(await k.video(v.root))?.renditions.map((r) => r.state), s.stats().held], [['held'], ['360p']]);
+    s.close();
+  }
+  {
+    // At the minimum a session touches the record it saw, not one another tab made anew.
+    const be = new MemBackend();
+    const tc = { t: 100 };
+    const k = new Keeper(be, 1 << 24, { sha256: sha, now: () => tc.t });
+    const other = new Keeper(be, 1 << 24, { sha256: sha, now: () => tc.t });
+    await store(k, v.segs[0]!);
+    const { s, el } = await sessionOf(k, v, 1, { t: 0 });
+    await other.remove(v.root);
+    tc.t = 150;
+    await store(other, v.segs[1]!);
+    tc.t = 500;
+    el.play(2);
+    await k.idle();
+    await flush();
+    eq('touch: a session touches only the record it saw', [s.stats().state, (await k.list()).map((x) => x.playedAt)], ['keeping', [150]]);
+    s.close();
+  }
+  {
     // A copy in the store that another tier beat stays known: the next request reads it.
     const be = new MemBackend();
     const k = new Keeper(be, 1 << 24, { sha256: sha, now: () => 1 });
@@ -1026,6 +1118,10 @@ async function stallChecks(): Promise<void> {
     eq('slow disk: so the engine may fetch it, and the ones after it', has(), [false, false]);
     st.onSegmentRequested(v.root, v.swarm, 1, 4, 8, 'main', false);
     eq('slow disk: still, while the read is overdue', has(), [false, false]);
+    let reads = 0;
+    const readNow = k.read.bind(k);
+    k.read = (root: string, sha256: string) => (reads++, readNow(root, sha256));
+    eq('slow disk: a peer\'s request meanwhile starts no read', [await st.getSegmentData(v.root, v.swarm, 1), reads], [undefined, 0]);
     be.hold = null;
     open();
     await flush();
@@ -1233,6 +1329,17 @@ async function tierChecks(): Promise<void> {
     const r = settle(src.get(initPath, okInit));
     await c.advance(3_000);
     eq('tiers: a resting origin leaves the provider the last chance', [r.done()?.source, log, asked], ['file-channel:', ['file-channel:@0 last'], []]);
+  }
+  {
+    // An origin that rested while the providers were asked is asked before the round ends.
+    const c = new Clock();
+    const log: string[] = [];
+    const asked: string[] = [];
+    const { src } = setup([provider('file-channel:', c, log, { after: REST_MS + 1_000, answer: null })], ['https://o.test'], c, asked);
+    for (let i = 0; i < 2; i++) src.set.outcome('https://o.test', { kind: 'error' }, c.t);
+    const r = settle(src.get(initPath, okInit, undefined, true));
+    await c.advance(REST_MS + 2_000);
+    eq('tiers: an origin rested meanwhile is asked in the same round', [r.done()?.source, asked], ['https://o.test', [`https://o.test/${initPath}@${REST_MS + 1_000}`]]);
   }
   {
     // An abort stops every tier.
