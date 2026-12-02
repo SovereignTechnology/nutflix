@@ -259,6 +259,12 @@ export class SourceSet {
     return sorted;
   }
 
+  /** Whether a source could be asked for a file now, as `next` would for a new plan; none is marked as asked. */
+  any(rendition: string | null, now: number): boolean {
+    const plan = this.plan(rendition);
+    return [...this.#sources.values()].some((s) => this.#eligible(s, plan, now));
+  }
+
   /** The next source to ask for the plan's file, marked as asked; null when none is left now. */
   next(plan: FilePlan, now: number): SourceInfo | null {
     const s = this.#ordered(plan, now)[0];
