@@ -1,6 +1,6 @@
 # NFX-05 — Segments & content integrity
 
-**Status: Frozen (M1)** · 2026-09-24 · depends on NFX-01/02
+**Status: Draft** (was Frozen at M1, 2026-09-24 to 2026-11-27) · 2026-09-24 · depends on NFX-01/02
 
 The data plane. One content-addressed unit (a **file**) used identically by every
 transport — iroh, HTTPS origin, and (NFX-10) WebRTC mesh — so all transports feed one
@@ -219,3 +219,8 @@ server generalizes to an origin when its admin pins NFX-05 content.
   and wrote the paths from the host's root, while NFX-03 §4 already had a beacon's
   `https` endpoint serve `GET <base>/<sha256>` under a base path, and the M1 player
   already fetched under one.
+- **Returned to Draft, 2026-11-27** (the maintainer's decision, sovtech): no NFX document is
+  frozen before nfx 0.10.0 (`README.md`, status model). This entry changes no rule. Until the
+  document is frozen again, a change to it is an edit in place with a line in this changelog,
+  and a regenerated vector where it touches one; the freeze gate of NFX-01 §4 does not apply
+  to it until then.
