@@ -307,7 +307,7 @@
         "id": 1,
         "result": {
           "proto": 1,
-          "version": "0.1.5",
+          "version": "0.2.0",
           "node": "abababababababababababababababababababababababababababababababab",
           "caps": [
             "library",
@@ -332,7 +332,7 @@
         "id": 1,
         "result": {
           "proto": 1,
-          "version": "0.1.5",
+          "version": "0.2.0",
           "caps": [
             "settings"
           ],
