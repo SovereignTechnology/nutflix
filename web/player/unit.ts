@@ -1801,7 +1801,7 @@ interface VerifiedStunAnnouncement {
   eq('panel: sources', meshed.sources.map((x) => [x.kind, x.id, x.label, x.via, x.down, x.up, x.connected]), [
     ['origin', 'origin.example', 'HTTPS origin', '', 5096, 0, true],
     ['webrtc', 'cdcdcdcd', 'peer', 'nostr', 3000, 0, true],
-    ['webrtc', '-NX0100-abcdefghijkl', 'nfxd bridge?', 'tracker.example', 0, 500, false],
+    ['webrtc', '-NX0100-abcdefghijkl', 'nutflixd bridge?', 'tracker.example', 0, 500, false],
   ]);
   const peersOnly = nerdView({ ...base, origin: null, mesh: { ...meshStats, files: { peers: 2, files: 4, bytes: 2048, videoRoom: true } } }, sample, null);
   eq('panel: no origin, no origin row', peersOnly.sources.map((x) => x.kind), ['webrtc', 'webrtc']);

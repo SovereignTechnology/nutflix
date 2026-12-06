@@ -1,4 +1,4 @@
-//! `nfxd run`: seed, fetch, serve and relay, in one process.
+//! `nutflixd run`: seed, fetch, serve and relay, in one process.
 //!
 //! Every video is named by its manifest's `a` tag. The manifest is found on the
 //! configured relays and verified there (NFX-02), and everything after that is anchored
@@ -301,7 +301,7 @@ struct Shared {
     /// Answers viewers' asks, unless `no_lookup`.
     lookup: Option<Answerer>,
     /// This key's share of each relay (NFX-03 §7): how many beacons go where, and which
-    /// relays asked it to slow down. nfxd cannot tell a scoped relay from a general one
+    /// relays asked it to slow down. nutflixd cannot tell a scoped relay from a general one
     /// yet, so every `--relay` gets the general relays' bound.
     share: RelayShare,
     store: Arc<FsStore>,
@@ -1095,9 +1095,9 @@ impl Daemon {
                             ScopedRelay::admitting_persisted(&namespaces, creators, may, &dir)
                                 .await
                                 .map_err(allow_err)?;
-                        crate::status!("nfxd: embedded relay: {reload}");
+                        crate::status!("nutflixd: embedded relay: {reload}");
                         for note in &reload.notes {
-                            crate::status!("nfxd: embedded relay: {note}");
+                            crate::status!("nutflixd: embedded relay: {note}");
                         }
                         relay
                     }
@@ -1660,12 +1660,12 @@ async fn come_online(node: Arc<Node>, status: watch::Sender<Option<String>>, rel
     status.send_replace(None);
     if !reached {
         crate::status!(
-            "nfxd: warning: iroh relay {relays} not reached in {} s; seeding without it \
+            "nutflixd: warning: iroh relay {relays} not reached in {} s; seeding without it \
              (beacons name it once it connects)",
             RELAY_WAIT.as_secs()
         );
         node.endpoint().online().await;
-        crate::status!("nfxd: iroh relay reached; the next beacons name it");
+        crate::status!("nutflixd: iroh relay reached; the next beacons name it");
     }
 }
 
