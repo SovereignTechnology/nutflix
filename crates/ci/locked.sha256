@@ -41,4 +41,4 @@
 100644 362674c79fecbda2e60470aa5680ec9fbed1f5ceacee533cc0c6edc55f0a8b61 crates/nfx-pay/tests/woken_answers.rs
 100644 140c64decf6ef13919080088655779917987dc2aeaea22962d6e262d6b3020bb spec/test-vectors/pay1.json
 100644 91d4ff95f0c8cc746710730ceaed19c605bbeac1379c6e2ec160aa286ed91433 spec/test-vectors/pay1.py
-derived aee6a1eab0d89e5c94ea86d4711520aed41075beb98a4f027ef4277585e3bc86 crates/Cargo.toml#profile,patch,replace,workspace.lints,resolver,members,package
+derived ba4276508ae788f59a02b75ef89ccaf989ebc8be023cf79ee2fecb774b845a72 crates/Cargo.toml#profile,patch,replace,workspace.lints,resolver,members,package
