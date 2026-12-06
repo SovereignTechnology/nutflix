@@ -14,7 +14,7 @@ are specified as drafts.
 
 **Status (2026-12-02):** NFX 0.1.5 is the latest release: `nfxd` and `nfx-package` for
 linux-x64 on the [Releases page](https://github.com/SovereignTechnology/nutflix/releases), free video
-only ([release notes](docs/nfx/releases/v0.1.5.md): 0.1.4 built reproducibly; it includes
+only ([release notes](docs/nfx/releases/v0.1.5.md): the 0.1.4 changes, built reproducibly; it includes
 [0.1.4](docs/nfx/releases/v0.1.4.md) and [0.1.3](docs/nfx/releases/v0.1.3.md), which were not
 published on their own; earlier:
 [0.1.2](docs/nfx/releases/v0.1.2.md), [0.1.1](docs/nfx/releases/v0.1.1.md),
