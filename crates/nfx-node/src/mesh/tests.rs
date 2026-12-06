@@ -19,7 +19,7 @@ use tokio::net::UdpSocket;
 use super::book::{OfferBackoff, PENDING_OFFERS_PER_ROOM, PresenceBook, SeenIds, SenderLimiter};
 use super::{
     Control, FAILURES_KEPT, FailStage, LinkFailure, MAX_NAMED, MAX_PEERS_PER_ROOM, MeshStatus,
-    NAMED_PER_KEY, NostrStun, RoomKind, RoomState, State, Stun, StunFallback,
+    NAMED_PER_KEY, NostrStun, RoomKind, RoomState, State, Stun, StunFallback, stream_room_files,
 };
 use crate::file_serve::VideoFiles;
 use crate::nostr::to_nostr;
@@ -1265,4 +1265,58 @@ async fn with_no_stun_server_of_its_own_it_falls_back_too() {
     stun_reply(&mut s, creator, [5, 6, 7, 8], 42000);
     assert!(!s.no_mapping());
     assert!(s.fallback.servers.is_empty() && s.fallback.mapped.is_empty());
+}
+
+/// One video's served hash list: a playlist and its init, under the video `video`.
+fn served_list(video: &str, init: &str) -> (String, VideoFiles) {
+    let sha = |b: &[u8]| hex::encode(nfx_proto::sha256(b));
+    let init_sha = sha(init.as_bytes());
+    let playlist = sha(format!("playlist of {init}").as_bytes());
+    let file = |name: &str, role: &str, sha: &str| serde_json::json!({"name": name, "role": role, "sha256": sha, "size": 1});
+    let list: nfx_proto::hashlist::HashList = serde_json::from_value(serde_json::json!({
+        "v": 1,
+        "video": video,
+        "files": [file("a.m3u8", "playlist", &playlist), file("ia.mp4", "init", &init_sha)],
+        "renditions": [
+            {"id": "a", "playlist": "a.m3u8", "bandwidth": 1, "codecs": "x", "resolution": "1x1"},
+        ],
+    }))
+    .unwrap();
+    let root = sha(&serde_json::to_vec(&list).unwrap());
+    let mut files = VideoFiles::default();
+    files.insert(root, Arc::new(list));
+    (init_sha, files)
+}
+
+/// A stream room names no creator (NFX-10 §2): its file channels serve the one creator's
+/// video of its `<namespace>:<video-id>`, and nothing when the node serves that video-id for
+/// two creators (§6.10); a video room still serves each.
+#[test]
+fn a_stream_room_two_creators_share_answers_nothing() {
+    let video = "nfx:mainnet:1:salt-flats-dusk";
+    let (init_a, files_a) = served_list(video, "creator a's init");
+    let (init_b, files_b) = served_list(video, "creator b's init");
+    let (init_c, files_c) = served_list("nfx:mainnet:1:another", "another video's init");
+    let a = format!("38504:{}:{video}", "a".repeat(64));
+    let b = format!("38504:{}:{video}", "b".repeat(64));
+    let c = format!("38504:{}:nfx:mainnet:1:another", "a".repeat(64));
+
+    let mut served = HashMap::from([(a.clone(), files_a), (c, files_c)]);
+    let one = stream_room_files(&served, video);
+    assert!(one.answers());
+    assert!(one.servable(&init_a), "the one creator's video");
+    assert!(
+        !one.servable(&init_c),
+        "another video-id of the same creator"
+    );
+
+    served.insert(b, files_b);
+    let two = stream_room_files(&served, video);
+    assert!(!two.answers(), "two creators share the room");
+    assert!(!two.servable(&init_a) && !two.servable(&init_b));
+    assert!(
+        served[&a].servable(&init_a),
+        "the video room still serves it"
+    );
+    assert!(stream_room_files(&served, "nfx:mainnet:1:another").answers());
 }

@@ -39,7 +39,8 @@
 //!   fewer video-room connections than a quarter of [`MeshConfig::max_peers`] (at least
 //!   [`MIN_VIDEO_ROOM_PEERS`]), sends its presence out of turn (at most every 5 s) when a new
 //!   peer appears and it has room for one, and closes a video-room connection
-//!   [`file_serve::VIDEO_ROOM_IDLE`] after it finished sending its last answer.
+//!   [`file_serve::VIDEO_ROOM_IDLE`] after the file channel opened, or after it finished
+//!   sending its last answer when that is later.
 //! - **Discovery is by room alone** (§6): a page that plays a rendition joins its room and
 //!   meets every node present there. Beacons need no new endpoint for it, but a page and a
 //!   node meet only on a relay both use.
@@ -886,6 +887,30 @@ struct RoomState {
     files: VideoFiles,
 }
 
+/// What the file channels of a stream room of `video` (`<namespace>:<video-id>`) may serve,
+/// from the served hash lists by manifest address (`38504:<creator>:<namespace>:<video-id>`):
+/// those of the one creator's manifest of that video. A stream room's ID names no creator
+/// (NFX-10 §2), so when the node serves that video-id for more than one creator, its channels
+/// there answer nothing ([`VideoFiles::silent`]): each video is served in its own video room.
+fn stream_room_files(files: &HashMap<String, VideoFiles>, video: &str) -> VideoFiles {
+    let mut all = VideoFiles::default();
+    let mut creator: Option<&str> = None;
+    for (a, f) in files {
+        let mut parts = a.splitn(3, ':');
+        let (_, who, rest) = (parts.next(), parts.next(), parts.next());
+        if rest != Some(video) {
+            continue;
+        }
+        match (creator, who) {
+            (None, Some(w)) => creator = Some(w),
+            (Some(c), Some(w)) if c == w => {}
+            _ => return VideoFiles::silent(),
+        }
+        all.extend(f);
+    }
+    all
+}
+
 struct State {
     session: Session,
     client: ns::Client,
@@ -1254,24 +1279,15 @@ impl State {
         changed
     }
 
-    /// What each room's file channels may serve: a stream room, the hash lists of every
-    /// manifest of its video; a video room, those of its manifest.
+    /// What each room's file channels may serve: a stream room, the hash lists of its
+    /// video's manifest ([`stream_room_files`]); a video room, those of its manifest.
     fn refresh_files(&mut self) {
         for r in self.rooms.values_mut() {
             r.files = match &r.kind {
                 RoomKind::Video { manifest_a } => {
                     self.files.get(manifest_a).cloned().unwrap_or_default()
                 }
-                RoomKind::Stream => {
-                    let mut all = VideoFiles::default();
-                    for (a, f) in &self.files {
-                        // `38504:<creator>:<namespace>:<video-id>` ends with the room's video.
-                        if a.splitn(3, ':').nth(2) == Some(r.video.as_str()) {
-                            all.extend(f);
-                        }
-                    }
-                    all
-                }
+                RoomKind::Stream => stream_room_files(&self.files, &r.video),
             };
         }
     }

@@ -84,6 +84,7 @@ import {
   type MeshTuning,
   PeerBook,
   PlayIntent,
+  SegmentBytes,
   checkSegmentSource,
   meshConfig,
   probeWebRtc,
@@ -523,7 +524,7 @@ async function openFrom(
   let anchor: Anchor | null = null;
   let renditions: string[] = [];
   // Levels picked again without the renditions set aside (§6.10), while peers alone deliver.
-  let repick: ((aside: SetAside) => Promise<string[] | null>) | null = null;
+  let repick: ((aside: SetAside, every: boolean) => Promise<string[] | null>) | null = null;
   const failures: string[] = [];
   const skip = (origin: string, why: string): void => {
     failures.push(`${origin}: ${why}`);
@@ -581,11 +582,11 @@ async function openFrom(
 
   if (tier !== null) {
     const stop = signal ?? new AbortController().signal;
-    repick = async (aside) => {
+    repick = async (aside, every) => {
       const here = anchor;
       if (here === null) return null;
       await tier.lookForPeers(REPICK_PEER_WAIT_MS, stop);
-      return peerLevels(here, tier, sources, keep, wanted, false, log, signal, aside);
+      return peerLevels(here, tier, sources, keep, wanted, false, log, signal, aside, every);
     };
   }
   // Peers first (NFX-10 §6.10 "Which levels"): the renditions their `have` names, each once
@@ -670,6 +671,7 @@ async function peerLevels(
   log: (m: string) => void,
   signal: AbortSignal | undefined,
   aside: SetAside | null = null,
+  every = false,
 ): Promise<string[] | null> {
   const ids = loaded.renditions.map((r) => r.id);
   const left = (list: string[]): string[] => (aside === null ? list : aside.left(list));
@@ -712,9 +714,10 @@ async function peerLevels(
       const verified = sessionRenditions(ids, wanted, [...outcomes].filter(([, o]) => o.held).map(([id]) => id));
       const summary = describeProbes(outcomes);
       const whole = verified.filter((id) => named.whole.includes(id));
-      const chosen = whole.length > 0 ? whole : verified.filter((id) => named.part.includes(id));
+      // After the restore every verified one is offered, whole or in part (§6.10 "Which levels").
+      const chosen = every ? verified : whole.length > 0 ? whole : verified.filter((id) => named.part.includes(id));
       if (chosen.length > 0) {
-        log(`peers hold ${chosen.join(', ')} of the allowed renditions${whole.length > 0 ? '' : ', in part'} (${summary})`);
+        log(`peers hold ${chosen.join(', ')} of the allowed renditions${every || whole.length > 0 ? '' : ', in part'} (${summary})`);
         return chosen;
       }
       log(`no peer confirmed an allowed rendition (${summary})`);
@@ -777,8 +780,11 @@ interface StartOptions {
   hasOrigin: boolean;
   /** Start on the first of `renditions` (the caller named them), unless `level` pins one. */
   preferStart: boolean;
-  /** Picks the levels again without those set aside (§6.10), or null: no file channel to ask. */
-  repick: ((aside: SetAside) => Promise<string[] | null>) | null;
+  /**
+   * Picks the levels again without those set aside (§6.10), or null: no file channel to ask.
+   * With `every` (after the restore), every allowed rendition a peer names, whole or in part.
+   */
+  repick: ((aside: SetAside, every: boolean) => Promise<string[] | null>) | null;
   signaling: Signaling | null;
   iceServers: RTCIceServer[];
   autoplay: boolean;
@@ -883,6 +889,8 @@ function start(
   /** Changes where the mesh takes segments from, while it plays; set once there is a mesh. */
   let applySource: ((source: SegmentSource) => void) | null = null;
   const book = new PeerBook();
+  // What peers sent of each segment: the set-aside wait counts the one playback needs (§6.10).
+  const segmentBytes = new SegmentBytes();
   const nostr = o.nostr;
   let engine: string;
   if (o.signaling !== null) {
@@ -911,6 +919,7 @@ function start(
       ...(o.httpWindow === undefined ? {} : { httpWindow: o.httpWindow }),
       segmentSource: o.segmentSource,
       peerWaitMs: o.peerWaitMs,
+      segmentBytes,
       onRescue: (url) => {
         emit({ type: 'rescue', url });
         log(`mesh: rescue over HTTPS: ${url}`);
@@ -988,32 +997,62 @@ function start(
   let plays = 0;
   const aside = new SetAside();
   let repicking = false;
-  /**
-   * Give up on the rendition playback waits for (NFX-10 §6.10 "Which levels"): pick the levels
-   * again without it, and play on from here. A level the viewer pinned is waited for.
-   */
-  const setAside = async (stillStarved: () => boolean): Promise<void> => {
-    const id = levels[hls.loadLevel]?.id;
-    if (o.repick === null || id === undefined || !hls.autoLevelEnabled || !aside.add(id)) return;
-    log(`mesh: no peer gives segments of ${id}: looking for another rendition`);
-    let next = await o.repick(aside);
-    if (next === null) {
-      aside.takeBack();
-      next = await o.repick(aside);
+  // The rendition a reload after a wait starts on (`SetAside.next`), read once by MANIFEST_PARSED.
+  let moveTo: string | null = null;
+  /** The URL of the segment playback needs next: where the buffer the playhead is in ends, in the level loading. */
+  const neededSegment = (): string => {
+    const frags = hls.levels[hls.loadLevel]?.details?.fragments;
+    if (frags === undefined) return '';
+    let t = el.currentTime;
+    for (let i = 0; i < el.buffered.length; i++) {
+      if (el.buffered.start(i) <= t + 0.1 && t <= el.buffered.end(i)) t = el.buffered.end(i);
     }
-    if (dead) return;
-    if (!stillStarved() || !hls.autoLevelEnabled) {
-      aside.undo(id);
-      return;
-    }
-    if (next === null) return;
-    if (next.length === renditions.length && next.every((r) => allowed.has(r))) return;
+    return frags.find((f) => f.start <= t + 0.05 && t + 0.05 < f.start + f.duration)?.url ?? '';
+  };
+  /** Offers `next` and plays on from here, on `start` if one is named (ABR stays on). */
+  const reload = (next: string[], start: string | null): void => {
     offer(next);
     levels = [];
     resuming = true;
+    moveTo = start;
     plays += 1;
     hls.config.startPosition = el.currentTime;
     hls.loadSource(`${anchor.origin}/${anchor.root}/master.m3u8`);
+  };
+  const sameLevels = (next: string[]): boolean => next.length === renditions.length && next.every((r) => allowed.has(r));
+  /**
+   * The wait for the rendition playback needs has lasted (NFX-10 §6.10 "Which levels"). Until
+   * the restore: pick the levels again without it, and play on from here; when no other
+   * verifies, offer them all again. From then on: offer every allowed rendition a peer names,
+   * whole or in part, and move playback to the one waited for least recently. A level the
+   * viewer pinned is waited for.
+   */
+  const setAside = async (stillStarved: () => boolean): Promise<void> => {
+    const id = levels[hls.loadLevel]?.id;
+    if (o.repick === null || id === undefined || !hls.autoLevelEnabled) return;
+    if (!aside.restored) {
+      if (!aside.add(id)) return;
+      log(`mesh: no peer gives segments of ${id}: looking for another rendition`);
+      const next = await o.repick(aside, false);
+      if (dead) return;
+      if (!stillStarved() || !hls.autoLevelEnabled) {
+        aside.undo(id);
+        return;
+      }
+      if (next !== null) {
+        if (!sameLevels(next)) reload(next, null);
+        return;
+      }
+      aside.takeBack();
+      log('mesh: no other rendition verifies: offering every one peers name, and moving on at each wait');
+    }
+    const next = await o.repick(aside, true);
+    if (dead) return;
+    const to = aside.next(id, next ?? [], performance.now());
+    if (next === null || to === undefined || !stillStarved() || !hls.autoLevelEnabled) return;
+    if (to === id && sameLevels(next)) return;
+    log(`mesh: no peer gives segments of ${id}: playing ${to}, waited for least recently`);
+    reload(next, to);
   };
   if (mesh !== null) {
     const meshStats = mesh;
@@ -1023,7 +1062,9 @@ function start(
       // With HTTPS first the origin delivers what peers do not: there is no wait to report.
       const starved = meshStats.source !== 'https-first' && el.readyState < HAVE_FUTURE_DATA && !el.ended && intent.wanted;
       starvedSince = starved ? (starvedSince ?? performance.now()) : null;
-      if (meshStats.source === 'peers-only' && aside.stuck(starved, meshStats.bytes.p2p, performance.now()) && !repicking) {
+      // Only bytes of the segment playback needs count: those of segments fetched ahead do not.
+      const need = starved ? neededSegment() : '';
+      if (meshStats.source === 'peers-only' && aside.stuck(starved, need, segmentBytes.of(need), performance.now()) && !repicking) {
         repicking = true;
         setAside(() => starvedSince !== null && meshStats.source === 'peers-only')
           .catch((e: unknown) => log(`mesh: could not pick the levels again: ${message(e)}`))
@@ -1060,7 +1101,11 @@ function start(
     const resume = resuming;
     resuming = false;
     // Only with the level choice on auto are levels picked again, so it stays on auto.
+    const start = moveTo === null ? -1 : ids.indexOf(moveTo);
+    moveTo = null;
     if (!resume && o.level !== undefined && o.level < d.levels.length) hls.currentLevel = o.level;
+    // Moved on after a wait (§6.10): start on the rendition picked, ABR still on.
+    else if (resume && start >= 0) hls.startLevel = start;
     else if (o.preferStart) {
       // The first of the caller's renditions that hls.js kept; ABR stays on (startLevel, not currentLevel).
       const first = renditions.map((id) => ids.indexOf(id)).find((i) => i >= 0);

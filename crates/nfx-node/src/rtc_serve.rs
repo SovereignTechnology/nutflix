@@ -473,7 +473,8 @@ impl Uploader {
             // any other.
             Event::ChannelOpen(id, label) if p.files_allowed => {
                 if label == fc::LABEL && p.files.is_none() && p.max_message >= MIN_FILES_MESSAGE {
-                    p.files = Some(FileChan::new(id, now, p.max_message));
+                    let answers = files.is_none_or(VideoFiles::answers);
+                    p.files = Some(FileChan::new(id, now, p.max_message, answers));
                     p.active = now;
                 } else if label != fc::LABEL && p.channel.is_none() && !p.files_only {
                     self.open_main(p, id, swarm, now);

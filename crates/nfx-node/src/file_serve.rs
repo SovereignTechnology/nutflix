@@ -28,9 +28,25 @@ pub(crate) const VIDEO_ROOM_IDLE: Duration = Duration::from_secs(20);
 #[derive(Clone, Default)]
 pub(crate) struct VideoFiles {
     lists: BTreeMap<String, Arc<HashList>>,
+    /// Nothing is answered: a stream room whose `<namespace>:<video-id>` the node serves for
+    /// more than one creator (NFX-10 §6.10: the room's ID names no creator).
+    silent: bool,
 }
 
 impl VideoFiles {
+    /// A room's channels answer nothing: `hello` sets no bit, and any request is `missing`.
+    pub(crate) fn silent() -> Self {
+        Self {
+            lists: BTreeMap::new(),
+            silent: true,
+        }
+    }
+
+    /// Whether its channels answer `get` and `list` (the `hello` files bit).
+    pub(crate) fn answers(&self) -> bool {
+        !self.silent
+    }
+
     pub(crate) fn insert(&mut self, root: String, list: Arc<HashList>) {
         self.lists.insert(root, list);
     }
@@ -150,13 +166,18 @@ pub(crate) struct FileChan {
 }
 
 impl FileChan {
-    /// A channel just opened: our `hello` goes first.
+    /// A channel just opened: our `hello` goes first, with the files bit when it `answers`.
     /// A file channel to a peer that takes messages of at most `max_message` bytes (its SDP's
     /// `max-message-size`): `data` messages carry at most that less their 5-byte header.
-    pub(crate) fn new(id: str0m::channel::ChannelId, now: Instant, max_message: usize) -> Self {
+    pub(crate) fn new(
+        id: str0m::channel::ChannelId,
+        now: Instant,
+        max_message: usize,
+        answers: bool,
+    ) -> Self {
         let hello = Message::Hello {
             version: fc::VERSION,
-            flags: fc::FLAG_FILES,
+            flags: if answers { fc::FLAG_FILES } else { 0 },
         };
         let mut out = VecDeque::new();
         if let Ok(b) = hello.encode() {
@@ -454,7 +475,7 @@ mod tests {
     }
 
     fn chan(now: Instant) -> FileChan {
-        let mut f = FileChan::new(id(), now, 65_536);
+        let mut f = FileChan::new(id(), now, 65_536, true);
         f.out.clear(); // our hello
         f
     }
@@ -488,7 +509,7 @@ mod tests {
     fn data_messages_fit_the_peers_max_message_size() {
         let x = fixture();
         let now = Instant::now();
-        let mut f = FileChan::new(id(), now, 4_096);
+        let mut f = FileChan::new(id(), now, 4_096, true);
         f.out.clear(); // our hello
         let (mut yes, mut yes2) = (|| true, || true);
         for m in [
@@ -770,7 +791,7 @@ mod tests {
     #[test]
     fn a_peer_with_no_hello_is_late_after_3_s() {
         let now = Instant::now();
-        let f = FileChan::new(id(), now, 65_536);
+        let f = FileChan::new(id(), now, 65_536, true);
         assert_eq!(f.hello_due(), Some(now + HELLO_TIMEOUT));
         assert_eq!(
             Message::decode(&f.out[0].1).unwrap(),
@@ -779,6 +800,25 @@ mod tests {
                 flags: fc::FLAG_FILES
             }
         );
+    }
+
+    #[test]
+    fn a_silent_room_sets_no_bit_and_serves_nothing() {
+        let now = Instant::now();
+        let f = FileChan::new(id(), now, 65_536, VideoFiles::silent().answers());
+        assert_eq!(
+            Message::decode(&f.out[0].1).unwrap(),
+            Message::Hello {
+                version: 1,
+                flags: 0
+            }
+        );
+        let x = fixture();
+        let silent = VideoFiles::silent();
+        assert!(!silent.answers());
+        assert!(!silent.servable(&x.root), "not even a hash list it holds");
+        assert!(silent.have(&x.root, &x.store).is_none());
+        assert!(x.files.answers());
     }
 
     #[test]

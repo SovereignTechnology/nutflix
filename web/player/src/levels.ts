@@ -202,35 +202,45 @@ export function cutMaster(text: string, base: string, keep: ReadonlySet<string>)
   return { text: out, kept: left.length };
 }
 
-/** How long a page that asks peers only waits for a segment, with no byte from a peer, before it sets the rendition aside. */
+/** How long a page that asks peers only waits for the segment playback needs, with no byte of it from a peer, before it gives up on the rendition. */
 export const SET_ASIDE_AFTER_MS = 15_000;
 
 /**
  * The renditions a session set aside (NFX-10 §6.10 "Which levels"). A peer's `have` is a claim:
  * a page that takes segments from peers only, starved for `SET_ASIDE_AFTER_MS` with no byte from
- * any of them, gives up on the rendition it waits for and picks its levels again without it.
- * Each is set aside once; when no other verifies, all are offered again and the page waits.
+ * a peer of the segment playback needs next (bytes of segments fetched ahead do not count), gives
+ * up on the rendition it waits for and picks its levels again without it. Each is set aside
+ * once; when no other verifies, all are offered again and none is set aside after that: each
+ * further wait moves playback to the offered rendition waited for least recently (`next`).
  */
 export class SetAside {
   readonly #ids = new Set<string>();
+  #segment: string | null = null;
   #bytes = -1;
   #since: number | null = null;
-  #done = false;
+  #restored = false;
+  /** Since the restore: when playback last waited for each rendition. */
+  readonly #waited = new Map<string, number>();
 
-  /** Whether the play has waited long enough: `starved` now, with `bytes` had from peers so far. */
-  stuck(starved: boolean, bytes: number, now: number): boolean {
-    if (!starved || bytes !== this.#bytes || this.#since === null) {
+  /**
+   * Whether the play has waited long enough: `starved` now, for `segment` (what playback needs
+   * next), of which peers have sent `bytes` so far. Another segment, or a byte of this one,
+   * starts the wait again.
+   */
+  stuck(starved: boolean, segment: string, bytes: number, now: number): boolean {
+    if (!starved || segment !== this.#segment || bytes !== this.#bytes || this.#since === null) {
+      this.#segment = segment;
       this.#bytes = bytes;
       this.#since = starved ? now : null;
       return false;
     }
-    return !this.#done && now - this.#since >= SET_ASIDE_AFTER_MS;
+    return now - this.#since >= SET_ASIDE_AFTER_MS;
   }
 
   /** Set `id` aside; false if it was, or once all were taken back. The wait starts again. */
   add(id: string): boolean {
     this.#since = null;
-    if (this.#done || this.#ids.has(id)) return false;
+    if (this.#restored || this.#ids.has(id)) return false;
     this.#ids.add(id);
     return true;
   }
@@ -243,7 +253,32 @@ export class SetAside {
   /** No other rendition verifies: offer them all again, and set none aside from now on. */
   takeBack(): void {
     this.#ids.clear();
-    this.#done = true;
+    this.#restored = true;
+  }
+
+  /** Whether all were taken back: a wait then moves playback (`next`) instead of setting one aside. */
+  get restored(): boolean {
+    return this.#restored;
+  }
+
+  /**
+   * After the restore: playback waited for `id` until `now`, and `offered` are the renditions
+   * offered now. The one to move playback to is the one waited for least recently: first one
+   * not waited for since the restore, in `offered`'s order. The wait starts again.
+   */
+  next(id: string, offered: readonly string[], now: number): string | undefined {
+    this.#since = null;
+    this.#waited.set(id, now);
+    let best: string | undefined;
+    let at = Infinity;
+    for (const o of offered) {
+      const t = this.#waited.get(o) ?? -Infinity;
+      if (t < at) {
+        best = o;
+        at = t;
+      }
+    }
+    return best;
   }
 
   /** `ids` without those set aside. */
