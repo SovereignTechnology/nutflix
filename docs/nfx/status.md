@@ -23,7 +23,9 @@ Updated 2026-12-01 · `main` = `66e086d` · plan: ADR 0008 + `spec/` · Phase A 
 The log below stops on 2026-11-09. This section lists what landed after it, one line each;
 the release notes and decision records have the detail. Releases 0.1.0 to 0.1.2 are tagged
 and published. 0.1.3 was not published on its own: its changes ship in 0.1.4. 0.1.4 was cut
-on 2026-12-01 at `78eb6a8`, the commit its signed tag goes on.
+on 2026-12-01 at `78eb6a8` and tagged, but it was not published and not signed: its release draft and
+a rebuild of the same commit gave two different binaries. 0.1.5 is 0.1.4 built reproducibly, and the
+next release after it is 0.2.0.
 
 - **2026-11-06, [0.1.0](releases/v0.1.0.md)** (published): the first release, the headless
   node and the packager prebuilt for linux-x64, free video only.
@@ -44,6 +46,10 @@ on 2026-12-01 at `78eb6a8`, the commit its signed tag goes on.
   Decision records [0106](../decisions/0106-relay-manifest-persistence.md),
   [0107](../decisions/0107-stun-from-nostr-creator-or-fallback.md) and
   [0108](../decisions/0108-stun-at-your-own-relays.md).
+
+- **2026-12-02, [0.1.5](releases/v0.1.5.md)** (cut from `release/0.1`, which is 0.1.4's commit `78eb6a8`
+  plus the release commit; not on main): 0.1.4 built reproducibly, with `codegen-units = 1` in the
+  workspace's release profile. Main carries the same profile line and the notes.
 
 Merged after the first 0.1.4 release commit (`226fd79`) and before the re-cut, so part of 0.1.4:
 
