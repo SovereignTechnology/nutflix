@@ -169,11 +169,11 @@ checks.
    empty (`crates/nfx-proto/src/signal.rs:472-474`), and NIP-DC defines it so.
 8. **Sources in tiers.** The web library's `SessionSources.get`
    (`web/player/src/session-sources.ts`) asks its tiers in order, the next only when the one before
-   did not give the file. The tiers are the local store another change adds, the file channel and
+   did not give the file. The tiers are the keep store (NFX-10 §7.3, decision 0110), the file channel and
    the HTTP origins; which a start-up file goes through, and in what order, follows
-   `segmentSource` (point 5): under `peers-then-https`, the local store, the file channel,
-   then HTTP; under `peers-only`, the local store, then the file channel; under `https-first`, the
-   local store, then HTTP, and the file channel is a tier only when the session has no origin. What
+   `segmentSource` (point 5): under `peers-then-https`, the keep store, the file channel,
+   then HTTP; under `peers-only`, the keep store, then the file channel; under `https-first`, the
+   keep store, then HTTP, and the file channel is a tier only when the session has no origin. What
    this decision needs from that interface:
    - providers are keyed by the same path the HTTP tier uses (`<root>`, or `<root>/<content name>`)
      and are told the file's expected sha256, role and byte limit;
