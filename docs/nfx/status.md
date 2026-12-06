@@ -24,7 +24,7 @@ The log below stops on 2026-11-09. This section lists what landed after it, one 
 the release notes and decision records have the detail. Releases 0.1.0 to 0.1.2 are tagged
 and published. 0.1.3 was not published on its own: its changes ship in 0.1.4. 0.1.4 was cut
 on 2026-12-01 at `78eb6a8` and tagged, but it was not published and not signed: its release draft and
-a rebuild of the same commit gave two different binaries. 0.1.5 is 0.1.4 built reproducibly, and the
+a rebuild of the same commit gave two different binaries. 0.1.5 is the 0.1.4 changes, built reproducibly, and the
 next release after it is 0.2.0.
 
 - **2026-11-06, [0.1.0](releases/v0.1.0.md)** (published): the first release, the headless

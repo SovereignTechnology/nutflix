@@ -22,7 +22,7 @@ tarball is `nutflixd-<version>-linux-x64.tar.gz` and its signed release notice c
 decision records, release notes, spikes) keep the old names.
 
 **Status (2026-12-06):** NFX 0.1.4 is tagged at `78eb6a8` but was not published: its release draft and a
-rebuild of the same commit gave two different binaries. 0.1.5 is 0.1.4 built reproducibly (one codegen unit per
+rebuild of the same commit gave two different binaries. 0.1.5 is the 0.1.4 changes, built reproducibly (one codegen unit per
 crate, [notes](docs/nfx/releases/v0.1.5.md)); until it is on the
 [Releases page](https://github.com/SovereignTechnology/nutflix/releases), the newest published release is
 [0.1.2](docs/nfx/releases/v0.1.2.md). A release is a prebuilt node and packager for linux-x64, free video only
