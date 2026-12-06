@@ -89,7 +89,7 @@ const DELETION_CHECK_EVERY: Duration = Duration::from_secs(60);
 pub const RELAY_WAIT: Duration = Duration::from_secs(60);
 
 /// Where a node keeps its own state when `--state` names no directory: `<store>/.nutflixd`.
-/// A store written before 0.1.5, when `nutflixd` was `nfxd`, has `<store>/.nfxd` instead:
+/// A store written before 0.2.0, when `nutflixd` was `nfxd`, has `<store>/.nfxd` instead:
 /// with one of those and no `.nutflixd`, the old directory stays in use, so an upgraded node
 /// finds the index it wrote and nothing is moved under a running one.
 pub fn default_state(store: &Path) -> PathBuf {

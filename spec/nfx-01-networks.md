@@ -1,6 +1,6 @@
 # NFX-01 — Networks & versions
 
-**Status: Frozen (M0)** · 2026-09-16 · re-frozen at M0 2026-09-23 (wire token `nfx`, ADR 0008 §2)
+**Status: Draft** (was Frozen at M0, 2026-09-23 to 2026-11-27) · 2026-09-16 · re-frozen at M0 2026-09-23 (wire token `nfx`, ADR 0008 §2)
 
 The constitution every other NFX document defers to. Everything here is a load-bearing
 rule, not a convention.
@@ -113,3 +113,8 @@ of this suite (editorship, upstream submission) is a project matter, not protoco
   `specver` bump; `nutflix:*` namespaces are declared void (§2). Clarification in the
   same re-freeze: exactly one `n` tag per event (§3) — two `n` tags would put one event
   into two networks.
+- **Returned to Draft, 2026-11-27** (the maintainer's decision, sovtech): no NFX document is
+  frozen before nfx 0.10.0 (`README.md`, status model). This entry changes no rule. Until the
+  document is frozen again, a change to it is an edit in place with a line in this changelog,
+  and a regenerated vector where it touches one; the freeze gate of NFX-01 §4 does not apply
+  to it until then.
