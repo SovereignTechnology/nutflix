@@ -55,24 +55,41 @@ function start(cmd: string, args: string[], waitFor: RegExp[]): Promise<{ matche
   child.stdout!.on('data', take);
   child.stderr!.on('data', take);
   return new Promise((ok, fail) => {
+    const stop = (): void => {
+      clearInterval(timer);
+      clearTimeout(late);
+    };
     const timer = setInterval(() => {
       const matches = waitFor.map((re) => re.exec(text));
       if (matches.every(Boolean)) {
-        clearInterval(timer);
+        stop();
         ok({ matches: matches as RegExpExecArray[], text: () => text });
       }
     }, 100);
-    setTimeout(() => {
-      clearInterval(timer);
+    const late = setTimeout(() => {
+      stop();
       fail(new Error(`${cmd} never printed ${waitFor.join(', ')}:\n${text.slice(-4000)}`));
     }, 60_000);
-    child.on('exit', (code) => fail(new Error(`${cmd} exited ${code}:\n${text.slice(-4000)}`)));
+    child.on('error', (e) => {
+      stop();
+      fail(new Error(`${cmd} did not start: ${e.message}`));
+    });
+    child.on('exit', (code) => {
+      stop();
+      fail(new Error(`${cmd} exited ${code}:\n${text.slice(-4000)}`));
+    });
   });
 }
 
 function listen(server: Server): Promise<number> {
   servers.push(server);
-  return new Promise((ok) => server.listen(0, '127.0.0.1', () => ok((server.address() as AddressInfo).port)));
+  return new Promise((ok, fail) => {
+    server.once('error', fail);
+    server.listen(0, '127.0.0.1', () => {
+      server.off('error', fail);
+      ok((server.address() as AddressInfo).port);
+    });
+  });
 }
 
 async function pageServer(): Promise<string> {
@@ -282,6 +299,8 @@ async function main(): Promise<void> {
 
   let ctx = await launch();
   let kept: KeptFile[] = [];
+  /** The played rendition's segments, all kept in b: a replay reads each from the store. */
+  let keptSegmentCount = 0;
   try {
     // ---- 0. the store over real IndexedDB ----
     const fp = await ctx.newPage();
@@ -292,6 +311,8 @@ async function main(): Promise<void> {
     fail('fixture', [
       !String(fx.failed).includes('injected failure') ? `a failed commit: ${fx.failed}` : '',
       JSON.stringify(fx.afterFailure) !== JSON.stringify({ videos: 0, files: 0, bytes: 0, meta: 0 }) ? 'a failed commit left something' : '',
+      fx.syncThrow !== 'thrown at once' ? `a function that throws at once: ${fx.syncThrow}` : '',
+      JSON.stringify(fx.afterSyncThrow) !== JSON.stringify({ videos: 0, files: 0, bytes: 0, meta: 0 }) ? 'a function that throws at once left a write' : '',
       fx.put !== 'stored' ? `put: ${fx.put}` : '',
       JSON.stringify(fx.afterPut) !== JSON.stringify({ videos: 1, files: 1, bytes: 1, meta: 1 }) ? 'a commit is not bytes, entry, video and usage together' : '',
       fx.read !== true ? 'a stored file did not read back' : '',
@@ -328,6 +349,7 @@ async function main(): Promise<void> {
     const playlistText = playlistSha ? await (await fetch(`${origin}/${root}/${playlistSha}.m3u8`)).text() : '';
     const segmentsOfPlayed = playlistText.split('\n').filter((l) => l.trim() !== '' && !l.startsWith('#')).length;
     const keptSegments = kept.filter((f) => f.role === 'segment' && f.rendition === playedRendition).length;
+    keptSegmentCount = keptSegments;
     fail('kept', [
       full.v.errors.length !== 0 ? `errors ${JSON.stringify(full.v.errors)}` : '',
       full.v.keep?.state !== 'keeping' ? `state ${full.v.keep?.state}` : '',
@@ -375,12 +397,15 @@ async function main(): Promise<void> {
         r.v.errors.length !== 0 ? `errors ${JSON.stringify(r.v.errors)}` : '',
         !r.v.playing ? 'never played' : '',
         !(r.v.t >= CLIP_S - 1) ? `stopped at ${r.v.t} s` : '',
-        !(r.v.keep?.fromStore > 0) ? 'nothing from the store' : '',
+        // Every segment from the store (the player's fetches are `no-store`, so none can come
+        // from the HTTP cache past the gate), plus at least the hash list, playlist and init.
+        !(r.v.keep?.fromStore >= keptSegmentCount + 3) ? `${r.v.keep?.fromStore} files from the store, ${keptSegmentCount} segments kept` : '',
         r.v.keep?.refused !== 0 ? `${r.v.keep?.refused} refused` : '',
         res.askedKept.length !== 0 ? `the origin was asked for kept files: ${res.askedKept.join(' ')}` : '',
         g.log().some((x) => !x.refused) ? 'the gate let a request through' : '',
         r.v.rejected.length !== 0 ? `rejected ${JSON.stringify(r.v.rejected)}` : '',
         (r.v.mesh?.rejected ?? []).length !== 0 ? `mesh rejected ${JSON.stringify(r.v.mesh?.rejected)}` : '',
+        name === 'replay, no mesh' && r.v.mesh !== null ? 'a mesh in the run without one' : '',
         name === 'replay, mesh' && r.v.mesh?.segments?.http !== 0 ? `${r.v.mesh?.segments?.http} segments over HTTP` : '',
         ...r.consoles,
       ], res);

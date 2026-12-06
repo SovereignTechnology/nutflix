@@ -25,12 +25,12 @@ desktop shell.
 
 | Doc | Title | Status | Freezes |
 |---|---|---|---|
-| NFX-01 | Networks & versions | **Frozen** (re-frozen 2026-09-23) | M0 |
-| NFX-02 | Catalog manifest (kind 38504) | **Frozen** (2026-09-24) | M1 |
-| NFX-03 | Availability beacons (kind 20464) | **Frozen** (2026-09-24) | M1 |
-| NFX-04 | Scoped relay profile | **Frozen** (2026-09-24; amended in place 2026-11-18, #96, and 2026-11-19, #104) | M1 |
-| NFX-05 | Segments & content integrity | **Frozen** (2026-09-24) | M1 |
-| NFX-06 | iroh transport profile | **Frozen** (2026-09-24) | M1 |
+| NFX-01 | Networks & versions | Draft (was Frozen at M0, 2026-09-23 to 2026-11-27) | 0.10.0 |
+| NFX-02 | Catalog manifest (kind 38504) | Draft (was Frozen at M1, 2026-09-24 to 2026-11-27) | 0.10.0 |
+| NFX-03 | Availability beacons (kind 20464) | Draft (was Frozen at M1, 2026-09-24 to 2026-11-27) | 0.10.0 |
+| NFX-04 | Scoped relay profile | Draft (was Frozen at M1, 2026-09-24 to 2026-11-27; amended in place 2026-11-18, #96, 2026-11-19, #104, and 2026-11-24, ADR 0108) | 0.10.0 |
+| NFX-05 | Segments & content integrity | Draft (was Frozen at M1, 2026-09-24 to 2026-11-27) | 0.10.0 |
+| NFX-06 | iroh transport profile | Draft (was Frozen at M1, 2026-09-24 to 2026-11-27) | 0.10.0 |
 | NFX-07 | Payments — open mode | Draft | M2 |
 | NFX-08 | Payments — licensed mode & vouchers | Draft | M3 |
 | NFX-09 | Split-mint extension (mint API) | Draft | M3 |
@@ -40,6 +40,10 @@ desktop shell.
 | NFX-16 | Seeder ratings (kind 7368; optional) | Draft | — |
 | NFX-17 | Seeder lookup (kind 20465; optional) | Draft | — |
 | NFX-18 | Keeping and seeding what is watched (optional) | Draft | — |
+
+**No document is frozen before nfx 0.10.0.** The last column is when a document is meant to
+freeze: 0.10.0 for NFX-01 to NFX-06, which were frozen at M0 and M1 and returned to Draft on
+2026-11-27; the milestones named for the others give their order, and none comes before 0.10.0.
 
 NFX-13 to NFX-15 are reserved for documents not yet written: creator-managed mode
 (ADR 0100), the creator share (ADR 0102) and channel payments (ADR 0104).
@@ -53,7 +57,10 @@ implementation needs.
 - **Frozen@M\<n\>** — normative for that milestone's implementations. Changes to a
   frozen document require a namespace/spec-version bump per NFX-01 §4, never an edit in
   place. Typos and clarifications that change no behavior may be fixed in place and are
-  listed in the doc's changelog section.
+  listed in the doc's changelog section. **No document is Frozen before nfx 0.10.0** (the
+  maintainer's decision, 2026-11-27): until then every document is Draft or Living. NFX-01
+  to NFX-06 were Frozen from M0 and M1 until that day; the three amendments of NFX-04 in
+  the changelog below were made as exceptions under that freeze.
 - **Stable** — two independent implementations interoperate against it.
 - **Final** — submitted upstream (NIP for the nostr documents, NUT extension for the
   mint API) or explicitly declared self-standing.
@@ -115,9 +122,24 @@ the repository license. Rationale and full context: `docs/decisions/0006-*` (f).
   who seeds a video and seeders answer at once with their signed beacon (kind 20465). No frozen
   document changes in this entry; a scoped relay can carry the kind only after a separate in-place
   amendment to NFX-04. New vectors `lookup*.json`. Issue #113.
+- 2026-11-24 — **a third exception to the freeze rule**: frozen NFX-04 §3 is amended in place
+  so a scoped relay's NIP-11 `nfx` object MAY carry `stun_port`, the UDP port on which the
+  relay's own host answers STUN Binding requests. Additive and optional, like the first two: a
+  relay without the field is as conformant as before, and so is a reader that ignores it.
+  Decided by the maintainer (sovtech) over a `specver` bump. Record: decision record 0108 and
+  NFX-04's changelog. NFX-10 §1 (Draft) gains STUN at the relays a client signals through;
+  NFX-11 registers the field.
 - 2026-11-26 — NFX-18 (keeping and seeding what is watched) added as Draft, optional, after
   decision record 0110: a watcher keeps what its user watches for a minute or downloads, and
   seeds the renditions it holds, with no private address announced, keys of its own, and a
   notice and a switch for its user. NFX-12 (Draft) gains an optional `renditions` on the
   `hyperdht` endpoint. No frozen document changes: NFX-03 §4 already defines a seeder of some
   renditions.
+- 2026-11-27 — **nothing is frozen before nfx 0.10.0.** NFX-01 to NFX-06 return from Frozen
+  (M0, M1) to Draft; no text in them changes with this entry. The maintainer's decision
+  (sovtech). Where things stood that day: the network is the testnet, NFX-04 had been amended
+  in place three times between 2026-11-18 and 2026-11-24 as exceptions to the freeze, and
+  findings were open against NFX-05, -06, -10 and -11. From here until 0.10.0 a change to
+  any document is an edit in place with a line in its changelog and a regenerated vector
+  where it touches one. At 0.10.0 the documents that are ready are frozen again, and NFX-01
+  §4's gate applies from then.

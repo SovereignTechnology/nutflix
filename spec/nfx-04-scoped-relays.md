@@ -1,6 +1,6 @@
 # NFX-04 — Scoped relay profile
 
-**Status: Frozen (M1)** · 2026-09-24, amended in place 2026-11-18, 2026-11-19 and 2026-11-24
+**Status: Draft** (was Frozen at M1, 2026-09-24 to 2026-11-27) · 2026-09-24, amended in place 2026-11-18, 2026-11-19 and 2026-11-24
 (§§1–3, exceptions to the freeze rule: see the changelog) · depends on NFX-01/02/03, and
 NFX-10 §§1, 6 for the amendments
 
@@ -186,3 +186,12 @@ redundancy comes from many operators).
   conformant as before, and so is a reader that ignores it; no reader of NFX-02, -03 or -05
   changes behaviour. A bump would have re-derived every room key and republished every
   manifest, for no reader's benefit. The reasons are in decision record 0108.
+- **Clarified in place 2026-11-26, with no change of behaviour.** §7 names the reference
+  headless node `nutflixd`; it was `nfxd` until the repository and its binaries were renamed
+  that day. No rule, wire format or artifact changes: a name in an example of who embeds a
+  relay, fixed in place as the status model allows for clarifications.
+- **Returned to Draft, 2026-11-27** (the maintainer's decision, sovtech): no NFX document is
+  frozen before nfx 0.10.0 (`README.md`, status model). This entry changes no rule. Until the
+  document is frozen again, a change to it is an edit in place with a line in this changelog,
+  and a regenerated vector where it touches one; the freeze gate of NFX-01 §4 does not apply
+  to it until then.

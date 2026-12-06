@@ -99,7 +99,7 @@ import { FileChannelProvider, NEW_PEER_WAIT_MS } from './file-provider';
 import { NostrSignaler, type RoomClient } from './signal-nostr';
 import { StunFallbackBook } from './stun-fallback';
 import { resolveManifest as resolveOverRelays, watchEndpoints as watchBeacons } from './resolve';
-import { holdPlaying, lockedRoots, openIdbBackend } from './keep/idb';
+import { canTellTabs, claimRoots, holdPlaying, openIdbBackend } from './keep/idb';
 import { DEFAULT_MINIMUM_S, KeepSession, MAX_MINIMUM_S, MIN_MINIMUM_S } from './keep/session-store';
 import { DEFAULT_CAP_BYTES, Keeper, MIN_CAP_BYTES } from './keep/store';
 import { contentHash } from './levels';
@@ -256,9 +256,11 @@ export async function init(options: InitOptions = {}): Promise<void> {
 export async function openKeepStore(options: KeepStoreOptions = {}): Promise<KeepStore> {
   const cap = options.capBytes ?? DEFAULT_CAP_BYTES;
   if (!(Number.isSafeInteger(cap) && cap >= MIN_CAP_BYTES)) throw new TypeError(`nfx: capBytes must be a whole number of bytes, at least ${MIN_CAP_BYTES}`);
+  // Two tabs that cannot tell each other what they play would delete from under each other.
+  if (!canTellTabs()) throw new Error('nfx: keeping needs Web Locks, which a browser gives to secure contexts only');
   await loadWasm();
   const backend = await openIdbBackend();
-  return new Keeper(backend, cap, { sha256: sha256Hex, now: () => Date.now(), lockedRoots, hold: holdPlaying });
+  return new Keeper(backend, cap, { sha256: sha256Hex, now: () => Date.now(), claim: claimRoots, hold: holdPlaying });
 }
 
 /** Whether the page is served from a loopback host (tests), where a keep minimum below 30 s is allowed. */
@@ -288,7 +290,7 @@ export function resolveManifest(a: string, relays: string[], options: ResolveOpt
  * Report the origins, trackers and STUN servers seeders' live beacons for `a` name, and
  * which renditions they hold, each time that changes (the newest unexpired beacon per
  * seeder counts, at most 64 seeders, the creator's own beacon always; `https://` origins
- * only, at most 8, with the renditions beacons claim each serves, a hint for `open()`;
+ * only, at most 32, with the renditions beacons claim each serves, a hint for `open()`;
  * `wss://` trackers only, at most 4; `availability`). STUN servers come from beacons' `stun`
  * endpoints, global unicast addresses only: the creator's own beacon's (`stunCreator`, and
  * `stunServers`, what `selectStun` picks for a page with none of its own), and every seeder's
@@ -567,6 +569,8 @@ async function openFrom(
     files,
     renditions: list.renditions.map((r) => ({ id: r.id, playlist: r.playlist, swarm: list.streamSwarmId(`/${root}/${r.playlist}.m3u8`) ?? null })),
   });
+  const here = keep === null ? new Map<string, { text: string; init: string | null }>() : await keep.startFiles(list.renditions, signal);
+  if (signal?.aborted) throw abortError(signal);
   // A hash list from the keep store names no origin that delivered it.
   const fromHttp = sources.isProvider(delivered) ? null : delivered;
   if (delivered === tier?.name) log('hash list verified, from a peer over the file channel');
@@ -612,17 +616,7 @@ async function openFrom(
     let picked: Selection;
     // A rendition whose playlist and init the keep store holds is held here, whatever the origin answers.
     const local = new Set<string>();
-    const httpProbe = initProbe(loaded);
-    const probe: Probe =
-      keep === null
-        ? httpProbe
-        : async (id, probeSignal) => {
-            if (await keptHere(keep, loaded, id)) {
-              local.add(id);
-              return 200;
-            }
-            return httpProbe(id, probeSignal);
-          };
+    const probe = initProbe(loaded, keep, here, local);
     try {
       // A RangeError (an id the hash list lacks) ends open(), before any probe: every
       // origin serves the same list.
@@ -733,57 +727,45 @@ async function peerLevels(
 }
 
 /**
- * Whether the keep store holds rendition `id` as an origin would answer for it (./probe.ts):
- * its media playlist, read and verified, names an init that is read and verified too.
- */
-async function keptHere(keep: KeepSession, anchor: Anchor, id: string): Promise<boolean> {
-  const r = anchor.renditions.find((x) => x.id === id);
-  if (r === undefined) return false;
-  const base = `${anchor.origin}/${anchor.root}/`;
-  const playlistUrl = `${base}${r.playlist}.m3u8`;
-  const bytes = await keep.readFile(r.playlist, verifies(anchor, playlistUrl));
-  if (bytes === null) return false;
-  let text: string;
-  try {
-    text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-  } catch {
-    return false;
-  }
-  keep.learnPlaylist(text, id);
-  const init = initUrl(text, playlistUrl);
-  if (init === null || !init.startsWith(base) || !CONTENT_NAME.test(init.slice(base.length))) return false;
-  const sha = contentHash(init);
-  return sha !== null && (await keep.readFile(sha, verifies(anchor, init))) !== null;
-}
-
-/**
  * How to ask the origin `anchor` came from whether it holds a rendition (./probe.ts): its
  * media playlist, fetched and verified against the hash list, names its init (NFX-05 §3),
  * and a GET of that init must answer 200 or 206. Every URL is one the hash list names,
  * under `<origin>/<root>/`: the playlist's content name, and the init's, read from bytes
  * that verified.
+ *
+ * `here` is what the keep store holds of the two (`KeepSession.startFiles`), the rest comes
+ * from the origin: a rendition both come from the store for is held here (added to `local`,
+ * NFX-10 §7.3); one the origin served either for is the origin's answer.
  */
 /** `<sha256>.<ext>`: a content name (NFX-05 §3), with no path, query or fragment. */
 const CONTENT_NAME = /^[0-9a-f]{64}\.[0-9A-Za-z]{1,8}$/;
 
-function initProbe(anchor: Anchor): Probe {
+function initProbe(anchor: Anchor, keep: KeepSession | null, here: ReadonlyMap<string, { text: string; init: string | null }>, local: Set<string>): Probe {
   const base = `${anchor.origin}/${anchor.root}/`;
   return async (id, signal) => {
     const r = anchor.renditions.find((x) => x.id === id);
     if (r === undefined) throw new Error('not a rendition of the hash list');
     const playlistUrl = `${base}${r.playlist}.m3u8`;
-    let text: string;
-    try {
-      const bytes = await anchor.fetchChecked(playlistUrl, Math.min(r.playlistSize ?? MAX_HASH_LIST_BYTES, MAX_HASH_LIST_BYTES), signal);
-      text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-    } catch (e) {
-      throw new Error(`playlist: ${message(e)}`);
+    const kept = here.get(id);
+    let text = kept?.text;
+    if (text === undefined) {
+      try {
+        const bytes = await anchor.fetchChecked(playlistUrl, Math.min(r.playlistSize ?? MAX_HASH_LIST_BYTES, MAX_HASH_LIST_BYTES), signal);
+        text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+      } catch (e) {
+        throw new Error(`playlist: ${message(e)}`);
+      }
     }
+    keep?.learnPlaylist(text, id);
     // A content name right under `<origin>/<root>/` (NFX-05 §3), and one the hash list names:
     // nothing else is ever requested, whatever the playlist holds.
     const init = initUrl(text, playlistUrl);
     if (init === null || !init.startsWith(base) || !CONTENT_NAME.test(init.slice(base.length))) throw new Error('its playlist names no init');
     anchor.expected(init); // throws for a file the hash list does not name
+    if (kept !== undefined && kept.init !== null && kept.init === contentHash(init)) {
+      local.add(id);
+      return 200;
+    }
     return probeStatus((url, req) => fetch(url, req), init, signal);
   };
 }

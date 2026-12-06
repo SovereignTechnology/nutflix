@@ -101,7 +101,8 @@ export interface RenditionAvailability {
  */
 export interface Endpoints {
   /**
-   * `https://host[:port][/prefix]` origin bases (NFX-05 §6), at most 8, most-named first.
+   * `https://host[:port][/prefix]` origin bases (NFX-05 §6), at most 32, in NFX-17 §4.2's
+   * tiers: those the creator's own beacon names first; how many keys name one never ranks it.
    * `originSources` is the same list with what beacons claim each origin serves; give
    * `open()` either (it asks each origin what it holds).
    */
@@ -497,10 +498,11 @@ export interface FileChannelStats {
  * What `open()` plays, from where, and how.
  *
  * **Which levels a session offers** (NFX-10 §1, NFX-03 §5; nfx #85). The session takes
- * every file from one origin. `open()` tries `origins` in order, except that an origin
- * whose `OriginSource.renditions` hint names none of the allowed renditions is tried after
- * the others. On each, once its hash list has verified, it **asks the origin** which of
- * the allowed renditions (`renditions`, or every rendition of the hash list; at most 32,
+ * each file from any source it knows, one source's bytes per file (NFX-17 §4.3), and asks
+ * one origin at a time what it holds. `open()` tries `origins` in order, except that an
+ * origin whose `OriginSource.renditions` hint names none of the allowed renditions is tried
+ * after the others. On each, once its hash list has verified, it **asks the origin** which
+ * of the allowed renditions (`renditions`, or every rendition of the hash list; at most 32,
  * those the hint names first) it holds: for each, it fetches the rendition's media
  * playlist, verifies it, and sends a `GET` for the init it names (NFX-05 §3), reading at
  * most 64 KiB of the answer. These run in parallel, 6 at a time, and all of one origin's
@@ -515,8 +517,8 @@ export interface FileChannelStats {
  * Beacon claims never remove an origin or a level: a beacon from any key can only change
  * the order above. And a level is never offered whose segments no source can deliver: the
  * mesh never adds a level, since a segment peers do not deliver in time comes over HTTP
- * from that origin (or, under `segmentSource` `peers-only`, is waited for), so a rendition
- * the origin does not hold would only fail. hls.js is told of no
+ * from the session's sources (or, under `segmentSource` `peers-only`, is waited for), so a
+ * rendition the answering origin does not hold could have no source. hls.js is told of no
  * other level: the master playlist it reads is cut to those renditions' variants, matched
  * by playlist content name (NFX-10 §2), and a level outside them stops the session with an
  * `error` event before any segment is fetched.
@@ -610,7 +612,9 @@ export interface OpenCommon {
  * actually played: a seek counts nothing); a session that ends sooner writes nothing, and what
  * it fetched is gone with it. From then on every file the session fetched for the video, and
  * every one it fetches later, is verified and written to `store`, under the hash list's root
- * and the file's sha256; playback never waits for a write. A later session of the same video
+ * and the file's sha256; playback never waits for a write. Not written: what did not fit in
+ * the 256 MiB held in memory before that point and is not fetched again (`KeepStats.leftOut`
+ * counts it). A later session of the same video
  * takes every file the store holds from there first, checked against its sha256 again on each
  * read: a copy that fails is dropped and fetched again. Nothing is fetched over HTTPS for
  * keeping: what is kept is what was played.
@@ -672,7 +676,11 @@ export interface KeepStore {
   list(): Promise<KeptVideo[]>;
   /** Bytes stored, every video together. */
   usage(): Promise<number>;
-  /** Remove a kept video, everything of it. A session playing it keeps nothing more of it. */
+  /**
+   * Remove a kept video, everything of it. Every session of this page that keeps it writes
+   * nothing more of it; so does a session in another tab that has written anything of it or
+   * found it kept when it started. One that has not keeps it as a new video.
+   */
   remove(root: string): Promise<void>;
   /** Resolves once every write queued so far has finished. */
   idle(): Promise<void>;
@@ -685,7 +693,9 @@ export interface KeepStats {
   /**
    * `waiting`: not yet past the minimum, nothing written; `keeping`: past it, writing what is
    * fetched; `full`: the store is at its cap and nothing in it may be removed; `failed`: the
-   * store could not be read or written; `removed`: the page removed this video while it played.
+   * store could not be read or written; `removed`: this video was removed while it played, by
+   * this page, or by another tab of its origin once this session had written anything of it or
+   * found it kept when it started (seen at the session's next write).
    */
   state: KeepState;
   /** Seconds of media played, and the minimum. */
@@ -700,6 +710,12 @@ export interface KeepStats {
   refused: number;
   /** The video's renditions the store holds whole. */
   held: string[];
+  /**
+   * Files fetched before the minimum that did not fit in the 256 MiB held in memory until it,
+   * and were not fetched again since: this play does not keep them. 0 but for a play that
+   * fetches that much in under the minimum.
+   */
+  leftOut: number;
 }
 
 export type KeepState = 'waiting' | 'keeping' | 'full' | 'failed' | 'removed';

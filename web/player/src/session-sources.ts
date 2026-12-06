@@ -47,7 +47,9 @@ export interface FileProvider {
   declines?(want: FileWant): boolean;
   /**
    * The file's bytes, which `verify` has accepted, or null when it does not hold them or cannot
-   * get them: never a throw for that. Stops, with null, when `signal` aborts.
+   * get them: never a throw for that. Stops, with null, when `signal` aborts, and settles in a
+   * time it bounds itself: a round that failed in every tier ends, and is tried again, when the
+   * last of them has said so.
    */
   get(want: FileWant, verify: (bytes: Uint8Array) => boolean, signal: AbortSignal): Promise<Uint8Array | null>;
   /** Told of the file's bytes, verified, when another tier (`source`) delivered them. */
@@ -311,11 +313,6 @@ export class SessionSources {
     return got;
   }
 
-  /** Whether HTTP has a source left to ask: one not out for the session. */
-  #httpChance(): boolean {
-    return this.set.list(this.#env.now()).some((s) => !s.bad);
-  }
-
   /** Every tier, again and again (after `ALL_FAILED_WAIT_MS`), until one delivers; with `once`, a single round. */
   async #tiered(
     want: FileWant,
@@ -325,9 +322,12 @@ export class SessionSources {
     once: boolean,
     signal: AbortSignal | undefined,
   ): Promise<FetchResult> {
+    // One start for every round, as `fetchFile` has one for its retries: what a request waited
+    // for is part of when its first byte came, never of how fast the bytes came after it.
+    const began = this.#env.now();
     for (;;) {
       if (signal?.aborted) throw abortReason(signal);
-      const got = await this.#round(want, spec, verify, http, signal);
+      const got = await this.#round(want, spec, verify, http, began, signal);
       if (got !== null) return got;
       if (signal?.aborted) throw abortReason(signal);
       if (once) throw new Error(`every source failed ${want.path}`);
@@ -345,8 +345,8 @@ export class SessionSources {
   }
 
   /**
-   * One round over the tiers: each provider that does not decline, then HTTP if a source is
-   * left. A tier starts when the one before it answers null or reaches its deadline; the first
+   * One round over the tiers: each provider that does not decline, then HTTP if a source can be
+   * asked now. A tier starts when the one before it answers null or reaches its deadline; the first
    * bytes that verify win and stop the rest. Null when every tier has failed.
    */
   #round(
@@ -354,10 +354,10 @@ export class SessionSources {
     spec: FileSpec,
     verify: (bytes: Uint8Array) => boolean,
     http: FetchDeps,
+    began: number,
     signal: AbortSignal | undefined,
   ): Promise<FetchResult | null> {
     const env = this.#env;
-    const began = env.now();
     const providers = this.#providers.filter((p) => {
       try {
         return !p.declines?.(want);
@@ -365,7 +365,8 @@ export class SessionSources {
         return false;
       }
     });
-    const tiers: (FileProvider | null)[] = [...providers, ...(this.#httpChance() ? [null] : [])];
+    let httpIn = this.set.any(spec.rendition, env.now());
+    const tiers: (FileProvider | null)[] = [...providers, ...(httpIn ? [null] : [])];
     if (tiers.length === 0) return Promise.resolve(null);
     const ctl = new AbortController();
     return new Promise<FetchResult | null>((resolve, reject) => {
@@ -392,8 +393,12 @@ export class SessionSources {
       signal?.addEventListener('abort', onAbort, { once: true });
       const run = async (tier: FileProvider | null, last: boolean): Promise<FetchResult | null> => {
         if (tier === null) {
+          // Timed from the request's start (`began`), as the providers' answers are: a keep tier
+          // waited for first is time the file took, not time its transfer took less.
+          const waited = Math.max(0, env.now() - began);
           try {
-            return await fetchFile(spec, http, ctl.signal);
+            const r = await fetchFile(spec, http, ctl.signal);
+            return waited === 0 ? r : { ...r, firstByteMs: r.firstByteMs + waited, totalMs: r.totalMs + waited };
           } catch {
             return null;
           }
@@ -436,7 +441,16 @@ export class SessionSources {
           }
           // The newest tier said no: the next one now.
           if (next === i + 1) startNext();
-          if (running === 0 && next >= tiers.length) finish(null);
+          if (running === 0 && next >= tiers.length) {
+            // A source that rested while the providers were asked may be asked now.
+            if (!httpIn && this.set.any(spec.rendition, env.now())) {
+              httpIn = true;
+              tiers.push(null);
+              startNext();
+              return;
+            }
+            finish(null);
+          }
         });
       };
       startNext();
