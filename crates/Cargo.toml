@@ -26,7 +26,7 @@ n0-future = "0.3.2"
 nostr-database = "0.45.2"
 nostr-memory = "0.45.2"
 nostr-sdk = "0.45.7"
-nfx-node = { path = "nfx-node", version = "0.1.4" }
+nfx-node = { path = "nfx-node", version = "0.1.5" }
 nfx-pay = { path = "nfx-pay", version = "0.1.0" }
 nfx-pay-wire = { path = "nfx-pay-wire", version = "0.1.0" }
 nfx-proto = { path = "nfx-proto", version = "0.1.0" }
@@ -53,3 +53,7 @@ all = { level = "warn", priority = -1 }
 # panic, never silently free or jam the global cap (M2.0 third audit).
 [profile.release]
 overflow-checks = true
+# One codegen unit per crate, so two builds of one commit make the same bytes. With the default
+# (16 units with thin local LTO), rustc 1.98.0 built nfx-proto two ways in 8 builds of the
+# same source (NFX 0.1.4's release draft and its rebuild differed); with 1 unit, 8 of 8 matched.
+codegen-units = 1
