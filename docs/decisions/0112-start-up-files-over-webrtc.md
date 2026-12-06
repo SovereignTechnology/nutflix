@@ -119,17 +119,17 @@ checks.
    from its viewers; or the peers that hold it whole answered `busy` or failed throughout).
    p2p-media-loader's announcements then say which segments each peer holds, and a missing one is
    waited for or rescued as the page may. A `have` is a claim: a page that takes segments from peers
-   only and has waited 15 s (more than the 10 s between presences) with no byte from a peer sets the
+   only and has waited 15 s (more than the 10 s between presences) with no byte from a peer of the
+   segment playback needs next (bytes of later segments, fetched ahead, do not count) sets the
    rendition aside, each once, picks its levels again among the others and plays on from there. When
    no other verifies it offers all again and from then on sets none aside, but keeps choosing: it
    offers every allowed rendition a `have` names, whole or in part, once its playlist and init
-   verify (peers that come later included). After each further 15 s with no byte it picks its
-   levels again and moves playback to the offered rendition it waited for least recently, so a
-   rendition that stalls is never kept while another verified one is offered. A rendition the
-   viewer picked is waited for. A
-   peer whose `have` names a rendition and then answers `missing` for its playlist or init has its
-   `have` ignored for the session. A node usually holds its renditions whole; a page holds what it
-   has watched, in part, unless it keeps the video whole.
+   verify (peers that come later included). After each further 15 s with no byte of that segment it
+   picks its levels again and moves playback to the offered rendition it waited for least recently,
+   so a rendition that stalls is never kept while another verified one is offered. A rendition the
+   viewer picked is waited for. A peer whose `have` names a rendition and then answers `missing` for
+   its playlist or init has its `have` ignored for the session. A node usually holds its renditions
+   whole; a page holds what it has watched, in part, unless it keeps the video whole.
 4. **Bootstrap with only the manifest**: join the video room and offer to the peers met; `get` the
    hash list from one, hedge to another after 2 s; verify it; `list` the peers; `get` the master
    playlist and, for each allowed rendition (at most 32, six at a time shared as point 3 says, 8 s
@@ -192,12 +192,14 @@ checks.
      segment is never delayed by it.
 9. **nutflixd** joins the video room of each video it serves while it has at least one of its stream
    rooms, counted in its room limit (`MAX_ROOMS`), never offers there, answers within the sub-limit,
-   closes a video-room connection 20 s after it finished sending its last answer, never while a
-   request it made or admitted is open (NFX-10 §6.9), serves the file channel from its store, which
-   re-verifies on read, and answers `beacons` with its own newest beacon. As an offerer in a stream
-   room it opens the file channel after the first channel is open (str0m 0.24.1's
-   `DirectApi::create_data_channel` opens a channel on the running association without SDP). A flag
-   turns the file channel off.
+   closes a video-room connection 20 s after its file channel opened or it finished sending its
+   last answer, whichever is later, never while a request it made or admitted is open (NFX-10 §6.9),
+   serves the file channel from its store, which re-verifies on read, and answers `beacons` with its
+   own newest beacon. As an offerer in a stream room it opens the file channel after the first
+   channel is open (str0m 0.24.1's `DirectApi::create_data_channel` opens a channel on the running
+   association without SDP); in a stream room whose `<namespace>:<video-id>` it would serve for more
+   than one creator it answers nothing on the file channel (its ID names no creator; NFX-10 §6.10).
+   A flag turns the file channel off.
 10. **The reference web client** stops waiting for a beacon that names an origin before it plays,
     passes the origins it knows at Play only as the rescue (none in the strict mode the plan ends in),
     and drops its own HTTPS read of the hash list: the library decides levels from `have`.
@@ -255,21 +257,23 @@ checks.
   key's: pool); `file-channel-invalid.json` holds every message that closes the channel (each wrong
   length, type 10, `data` of 0 or 16,380 bytes, `hello` version 0 or 2, a second `hello`, a ninth
   open request, a `have` that is not an object of two arrays of distinct integers, names an index in
-  both, or names one over 31) and every beacon a reader refuses (expired, dated 31 s ahead, another
-  video's, not kind 20464, a `beacons` answer of 5 events or over 64 KiB).
+  both, or names one over 31, index 32 of a list of 32 renditions among them) and every beacon a
+  reader refuses (expired, dated 31 s ahead, another video's, not kind 20464, a `beacons` answer of
+  5 events or over 64 KiB).
 - **Rust**: nfx-proto codec and derivation over the vectors; nfx-node's file server (shared budget,
-  256 KiB window, twice per file, scope to the video, `segment` refused, `busy` over the global
-  budget) and mesh (joins the video room per served video, never offers there, answers within its
-  sub-limit, out-of-turn presence at most every 10 s and deferred, never dropped, inside it, idle
-  close at 20 s); a daemon test in which a native requester takes the hash list and an init over a
-  real connection.
+  256 KiB window, twice per file, scope to the video, nothing answered in a stream room two
+  creators' videos share, `segment` refused, `busy` over the global budget) and mesh (joins the
+  video room per served video, never offers there, answers within its sub-limit, out-of-turn
+  presence at most every 10 s and deferred, never dropped, inside it, idle close at 20 s, for a peer
+  that never asks too); a daemon test in which a native requester takes the hash list and an init
+  over a real connection.
 - **Web library, unit**: the codec over the vectors; the requester (hello within 3 s, hedge at 2 s,
   give-up at 4 s, `missing` and `busy` move on, a mismatch drops the peer, late data after `cancel`
-  ignored); the levels (a rendition no peer gives a byte of is set aside after 15 s, once, and taken
-  back when no other verifies); the tiers (`null` and deadlines fall through, a provider's bytes are
-  verified again, no "every source failed" before every tier has); `open()` with no origin (accepted
-  only with `manifestJson` and Nostr signaling; rejected at once when WebRTC is blocked;
-  `peers-only` never calls `fetch`).
+  ignored); the levels (a rendition is set aside after 15 s with no byte of the segment playback
+  needs, however many bytes of later segments come, once, and taken back when no other verifies);
+  the tiers (`null` and deadlines fall through, a provider's bytes are verified again, no "every
+  source failed" before every tier has); `open()` with no origin (accepted only with `manifestJson`
+  and Nostr signaling; rejected at once when WebRTC is blocked; `peers-only` never calls `fetch`).
 - **Browser end to end** (`web/player/e2e-no-origin.ts`): the test server serves the page and its
   WASM and has no origin route at all from the first moment; a nutflixd seeds over a stock relay.
   Asserts the first frame, 20 s of play, levels equal to what nutflixd holds, and no HTTP request but

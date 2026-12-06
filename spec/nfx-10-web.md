@@ -791,9 +791,10 @@ and it serves every newcomer seen meanwhile.
 **Ending a connection.** A video-room connection exists to carry the file channel. The side
 that asked closes it once it holds what it wanted from that peer, none of its requests is
 open, and 30 s have passed since its last request. The side that serves closes it 20 s after
-it finished sending its last answer (the last message of a `data` … `end` transfer, or a
-`missing`, `busy` or `have`), and never while a request it made or admitted is open or bytes of an
-answer are still queued: a long transfer is never cut by this rule.
+the file channel opened, or 20 s after it finished sending its last answer (the last message
+of a `data` … `end` transfer, or a `missing`, `busy` or `have`) when that is later, and never
+while a request it made or admitted is open or bytes of an answer are still queued: a peer that
+asks nothing holds a connection for at most 20 s, and a long transfer is never cut by this rule.
 
 **Beside the stream rooms.** The video room replaces nothing of §§6.1–6.6. It is where a
 page that holds only the manifest meets peers that hold the rest. Once the hash list has
@@ -818,8 +819,12 @@ start.
 - On a video-room connection (§6.9) it is the only channel, opened with the offer.
 - A peer takes a channel as the file channel by its label alone, and closes any other channel
   opened after the first.
-- The channel's **video** is that of the room its connection was made in: the video room's,
-  or the stream swarm's `<namespace>:<video-id>`.
+- The channel's **video** is that of the room its connection was made in: the video room's;
+  on a stream-room connection, whose ID names no creator (§2), the one video a side plays or
+  seeds under the stream swarm's `<namespace>:<video-id>` with the session key it uses there
+  (a page seeds one video per key, §7.4). A side that would serve that `<namespace>:<video-id>`
+  for more than one creator answers nothing on the channel: its `hello` has bits 0 and 1 clear
+  (below), and it serves those videos only in their video rooms, which name the creator.
 
 **Messages.** Each is one data-channel message, sent as binary: a type byte, then the body.
 Integers are little-endian. Types 0 to 3 carry NFX-12 §4's messages byte for byte after the
@@ -847,9 +852,10 @@ name the roles in one exchange.
   it when it opens, on a connection whose peer's limit is below 2,053 bytes (the longest
   `have` with its header). A file spans as many messages as it needs.
 - A message of another length or of a type not in the table, a `hello` of another version or
-  a second `hello`, or a ninth open request (below) is a protocol error: the receiver
-  closes the channel, and a video-room connection with it. A new type is never added under
-  this label: it takes a new one (`nfx-files/2`), as NFX-12 §3 rules for Protomux.
+  a second `hello`, a malformed `have` (below), or a ninth open request (below) is a protocol
+  error: the receiver closes the channel, and a video-room connection with it. A new type is
+  never added under this label: it takes a new one (`nfx-files/2`), as NFX-12 §3 rules for
+  Protomux.
 - **`hello`.** Each side sends it first on the channel. Flag bit 0: it answers `get` and
   `list`; bit 1: it answers `beacons`; other bits are sent as 0 and ignored. A side sends a
   request only to a peer whose `hello` has arrived with that request's bit set. A peer that
@@ -878,8 +884,10 @@ name the roles in one exchange.
   segment); `part` names those whose media playlist and init it holds with at least one
   segment but not all. Both arrays are empty when it holds neither. A server answers
   `missing` for a hash list it does not hold, and for one of another video even when it
-  holds it, as for `get` (below). A requester ignores a `have` that names an index at or
-  past the list's length.
+  holds it, as for `get` (below). A `have` is malformed when it is not such an object, or
+  names an index in both arrays or one over 31, whatever the list's length: for a list of 32
+  renditions, index 32 is malformed, though it is also past the list's end. A requester
+  ignores a well-formed `have` that names an index at or past the list's length.
 - `beacons` asks for the server's beacons of the channel's video (below). The answer is
   `data` messages then `end`, whose bytes are a JSON array of 1 to 4 signed kind-20464
   events, each in the compact form of NFX-17 §1.2 and at most 16,384 bytes, the whole at
@@ -946,21 +954,22 @@ answered `busy` or failed throughout. Which segments each peer holds then comes 
 p2p-media-loader's announcements in the stream room, and a segment no peer holds is waited
 for, or rescued where the page may (below). A `have` is a claim, and the segments may
 still not come. A page that takes segments from peers only (a page with no origin always
-does) and that has waited 15 s for one, with no byte of any segment from a peer meanwhile,
-sets aside the rendition it waits for and picks its levels again by the rules above among
+does) and that has waited 15 s for the segment playback needs next, with no byte of that
+segment from a peer meanwhile (bytes of segments after it, fetched ahead, do not count), sets
+aside the rendition it waits for and picks its levels again by the rules above among
 the others, then plays on from where it waited. So the renditions named in `part` get
 their turn when no other named in `whole` verifies. A page sets each rendition aside at
 most once in a session. When no other verifies, it offers again all it had set aside, and
 from then on it sets none aside but keeps choosing: it offers every allowed rendition that a
 connected peer's `have` names, in `whole` or in `part`, once that rendition's media playlist
 and init have verified, including those named by peers that join later. After each further
-15 s with no byte of any segment from a peer, it picks its levels again by that rule and
-moves playback to the offered rendition it has waited for least recently (one it has not
-waited for since the restore first), so a rendition that stalls is never kept while another
-verified one is offered. It waits for a rendition its viewer picked. A peer whose `have` names
-a rendition and then answers `missing` for its playlist or init has its `have` ignored for
-the rest of the session. A `have` orders peers and selects levels; it never makes a page
-trust a byte.
+15 s with no byte from a peer of the segment playback needs next, it picks its levels again by
+that rule and moves playback to the offered rendition it has waited for least recently (one it
+has not waited for since the restore first), so a rendition that stalls is never kept while
+another verified one is offered. It waits for a rendition its viewer picked. A peer whose
+`have` names a rendition and then answers `missing` for its playlist or init has its `have`
+ignored for the rest of the session. A `have` orders peers and selects levels; it never makes
+a page trust a byte.
 
 **Starting from a manifest.** A page that holds a video's signed manifest, verified (NFX-02
 §4), and signals over Nostr:
