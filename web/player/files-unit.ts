@@ -391,6 +391,35 @@ const all = new Map([
   prov.destroy();
   eq('provider: destroy closes every channel', spage.readyState, 'closed');
 }
+{
+  // A `have` counts while its peer is connected. Once its idle video-room channel has closed, a
+  // re-pick looks for peers first (`repick` in ./src/lib.ts): it wants files, so the video room
+  // offers to more of its members, and the same peer, reached again, names its renditions again
+  // (§6.10 "Which levels").
+  let more = 0;
+  const prov = new FileChannelProvider({ root, ...fast, morePeers: () => (more += 1) });
+  serverFor(prov, 'b', all, { have: { whole: [], part: [1] } }, 'video');
+  await sleep(5);
+  await prov.haveFromAll(1000, new AbortController().signal);
+  prov.learnHashList(['720p', '480p'], new Map());
+  eq('provider: a video-room peer names 480p in part', prov.levels(['720p', '480p']), { whole: [], part: ['480p'] });
+  const realNow = Date.now;
+  Date.now = () => realNow() + 31_000;
+  try {
+    prov.sweep();
+  } finally {
+    Date.now = realNow;
+  }
+  eq('provider: its idle channel closed, its have no longer counts', [prov.has('b'), prov.levels(['720p', '480p'])], [false, { whole: [], part: [] }]);
+  const looking = prov.lookForPeers(10_000, new AbortController().signal);
+  await sleep(1);
+  eq('provider: a re-pick wants files and offers to more of the video room', [prov.wanting, more], [true, 1]);
+  serverFor(prov, 'b', all, { have: { whole: [], part: [1] } }, 'video');
+  await looking;
+  await prov.haveFromAll(1000, new AbortController().signal);
+  eq('provider: reached again, the peer names 480p again', prov.levels(['720p', '480p']), { whole: [], part: ['480p'] });
+  prov.destroy();
+}
 
 {
   // A stream-room channel whose peer serves nothing there (§6.9: a node serving that
