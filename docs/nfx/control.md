@@ -55,7 +55,7 @@ OpenSSH sets the socket's mode, not the directory's.
 - The node finishes a request it has started even if the connection ends first. A
   `publish` copies and hashes the whole package and can take minutes: a client gives it
   as long as it needs, and one that stopped waiting or lost the connection reads the
-  outcome with `publish.status` (§4.9).
+  outcome with `publish.status`, naming the `attempt` it sent (§4.9).
 - More than 20 requests in one second on a connection: `rate_limited`.
 
 ## 3. Requests and replies
@@ -311,45 +311,45 @@ terminal can still delete them.)
 - `publish`:
 
 ```json
-{"package": "/home/me/videos/bunny.pkg", "key": "npub1…", "title": "Big Buck Bunny",
- "description": "…", "alt": "…", "tags": ["animation"]}
+{"attempt": "<32 hex>", "package": "/home/me/videos/bunny.pkg", "key": "npub1…",
+ "title": "Big Buck Bunny", "description": "…", "alt": "…", "tags": ["animation"]}
 ```
 
-  `package` is the absolute path of a directory made by `nutflix-package`. The node refuses a
-  path that is not absolute, is not a directory, is reached through a symlink at its last
-  component, is not owned by the node's user, or is writable by group or other. Inside it
-  the node follows no symbolic link: it opens every entry without following one, and
-  refuses the package when any entry is a symbolic link, is not a regular file or a
-  directory, or is not owned by the node's user. It checks each file's sha256 against the
-  package's hash list as it copies it into its store, so a file that is not what the
-  package says (a key file planted there among them) is never kept or served. Any of
-  these: `invalid`, and nothing is kept. It then signs the manifest with the named key,
-  publishes it to its relays, and seeds the video with the reason `published`. Reply:
-  `{"a": "38504:…", "relays": 3}`. No relay took it: `unavailable`, and nothing is kept.
-  The node runs one `publish` at a time; a second while one runs: `conflict`.
+  `attempt` is 16 bytes the client draws at random for this publish, in hex; one the node
+  already holds an outcome for: `conflict`. `package` is the absolute path of a directory
+  made by `nutflix-package`. The node refuses a path that is not absolute, is not a
+  directory, is reached through a symlink at its last component, is not owned by the
+  node's user, or is writable by group or other. Inside it the node follows no symbolic
+  link: it opens every entry without following one, and refuses the package when any entry
+  is a symbolic link, is not a regular file or a directory, or is not owned by the node's
+  user. It checks each file's sha256 against the package's hash list as it copies it into
+  its store, so a file that is not what the package says (a key file planted there among
+  them) is never kept or served. Any of these: `invalid`, and nothing is kept. It then
+  signs the manifest with the named key, publishes it to its relays, and seeds the video
+  with the reason `published`. Reply: `{"a": "38504:…", "relays": 3}`. No relay took it:
+  `unavailable`, and nothing is kept. The node runs one `publish` at a time; a second
+  while one runs: `conflict`.
 
   `title` 1 to 200 characters; `description` at most 10000; `alt` at most 1000; at most
   16 tags of at most 64 characters.
 
   Withdrawing a video (NFX-02 §6) is not on the socket: `nutflixd delete` on a terminal.
 
-- `publish.status`: no parameters. It reports the `publish` that is running, or else the
-  last one that finished since the node started, by the `package` it was given:
+- `publish.status`: `{"attempt": "<32 hex>"}`. It reports that `publish`:
 
 ```json
-{"running": true, "package": "/home/me/videos/bunny.pkg"}
-{"running": false, "package": "/home/me/videos/bunny.pkg", "a": "38504:…", "relays": 3}
-{"running": false, "package": "/home/me/videos/bunny.pkg", "error": "invalid", "field": "package"}
-{"running": false}
+{"running": true}
+{"running": false, "a": "38504:…", "relays": 3}
+{"running": false, "error": "invalid", "field": "package"}
 ```
 
   `a` and `relays` are what the `publish` replied; `error` and `field` are the error it
-  answered. A client that lost a `publish` reply asks at most once a second until
-  `running` is false. Its own `package` then gives the outcome. `{"running": false}`, or
-  another package, means the node restarted or another client published since: the
-  client looks in `list` for a video with the reason `published` under that key that its
-  last pass before the `publish` did not show, and when there is none it tells its user
-  the outcome is not known and the cause, if any, is on the node's stderr.
+  answered. The node keeps the outcomes of its last 16 attempts until it stops. An attempt
+  it does not hold (one it never started, one older than those 16, or one from before the
+  node restarted): `not_found`. A client that lost a `publish` reply asks at most once a
+  second until `running` is false. On `not_found` it tells its user the outcome is not
+  known and that the node's stderr has the cause, if any: it never takes another video in
+  `list` for the outcome.
 
 ### 4.10 `shutdown` (destructive)
 
@@ -397,6 +397,7 @@ target; adding, removing or trusting a mint; changing a limit; sending a token; 
 any other invoice; showing or restoring the seed. A compromised window can then add
 money and can send it to the owner's own target, and nothing else.
 
-A window attached to a node on another machine ignores the `wallet` capability unless its
-user turned it on for that node: a compromised node could show its own invoice as a
-deposit.
+A window cannot tell a socket forwarded from another machine from a local one, so it
+counts as local only the node it started itself. On any other socket it ignores the
+`wallet` capability until its user turns it on for that socket: a compromised node could
+show its own invoice as a deposit.
