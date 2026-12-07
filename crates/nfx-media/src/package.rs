@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use nfx_proto::hashlist::{FileEntry, HashList, Rendition, Role, verify_file};
+use nfx_proto::hashlist::{FileEntry, HashList, MAX_BYTES, Rendition, Role, verify_file};
 use nfx_proto::namespace::VideoAddr;
 use nfx_proto::sha256;
 
@@ -122,6 +122,18 @@ fn put(store: &Path, bytes: &[u8]) -> Result<String> {
     fs::write(&tmp, bytes)?;
     fs::rename(&tmp, &dest)?;
     Ok(name)
+}
+
+/// NFX-05 §2: a hash list is at most [`MAX_BYTES`] long, so every reader, a peer with no
+/// origin behind it included, can take it. Fewer renditions or a shorter video fit.
+fn hash_list_fits(len: usize) -> Result<()> {
+    if len > MAX_BYTES {
+        return Err(MediaError::Package(format!(
+            "the hash list would be {len} bytes, over NFX-05's {MAX_BYTES}: \
+             package fewer renditions or a shorter video"
+        )));
+    }
+    Ok(())
 }
 
 /// A plain file name that ffmpeg wrote into its own output directory.
@@ -361,6 +373,7 @@ pub fn package(
         renditions: encoded.into_iter().map(|e| e.entry).collect(),
     };
     let hash_list_bytes = hash_list.render();
+    hash_list_fits(hash_list_bytes.len())?;
     let root_hex = put(&store, &hash_list_bytes)?;
     let root = sha256(&hash_list_bytes);
     debug_assert_eq!(hex::encode(root), root_hex);
@@ -385,4 +398,17 @@ pub fn package(
         hash_list_bytes,
         plan,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_hash_list_over_16_mib_is_refused() {
+        assert_eq!(MAX_BYTES, 16 * 1024 * 1024);
+        assert!(hash_list_fits(MAX_BYTES).is_ok());
+        let e = hash_list_fits(MAX_BYTES + 1).unwrap_err();
+        assert!(e.to_string().contains("over NFX-05's"), "{e}");
+    }
 }

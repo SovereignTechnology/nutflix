@@ -14,6 +14,9 @@ pub const RESERVED_RENDITION_ID: &str = "meta";
 /// The most renditions a hash list has (NFX-05 §2): what a file channel's `have` can name
 /// (NFX-10 §6.10) and a page probes.
 pub const MAX_RENDITIONS: usize = 32;
+/// The largest hash list, in bytes (NFX-05 §2): a packager writes none longer, and every
+/// reader, origin or peer alike, reads at most this much of one.
+pub const MAX_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

@@ -107,6 +107,7 @@ import { contentHash } from './levels';
 import { SessionSources, bufferedAhead } from './session-sources';
 import { capOpenHosts } from './sources';
 import { Anchor, MAX_HASH_LIST_BYTES, type ManifestBinding, loadWasm } from './verify';
+import { untilStartable } from './peer-start';
 
 // Everything public is declared here or in ./api.ts, so the declaration file built from
 // this one needs nothing but api.d.ts beside it.
@@ -658,8 +659,9 @@ async function openFrom(
  * those their `have` names in `whole` and then those it names only in `part` are probed, each
  * by its media playlist and init fetched through the session's tiers and verified, 6 at a time
  * and 8 s in all; the verified `whole` ones are offered, or the verified `part` ones when none
- * of those verified. Null when none is confirmed, unless `forever` (no
- * origin), when it waits for more peers and asks again until one is, or `signal` aborts.
+ * of those verified. Null when none is confirmed, unless `forever` (no origin), when it waits
+ * for more peers and asks again until one is and the master playlist has verified too
+ * (./peer-start.ts), or `signal` aborts.
  */
 async function peerLevels(
   loaded: Anchor,
@@ -677,9 +679,12 @@ async function peerLevels(
   const left = (list: string[]): string[] => (aside === null ? list : aside.left(list));
   const base = `${loaded.origin}/${loaded.root}/`;
   const stop = signal ?? new AbortController().signal;
-  for (;;) {
-    await files.haveFromAll(1_000, stop);
+  const check = (): void => {
     if (signal?.aborted) throw abortError(signal);
+  };
+  const pick = async (): Promise<string[] | null> => {
+    await files.haveFromAll(1_000, stop);
+    check();
     const named = files.levels(left(sessionRenditions(ids, wanted, null)));
     const either = [...named.whole, ...named.part];
     if (either.length > 0) {
@@ -722,13 +727,27 @@ async function peerLevels(
       }
       log(`no peer confirmed an allowed rendition (${summary})`);
     }
-    if (!forever) return null;
-    log(`files: waiting for a peer that holds an allowed rendition (${files.ready} with a file channel)`);
-    // Still wanting files (§6.10 "Starting from a manifest"): offer to more of the video room,
-    // and probe again when a new peer is ready or 10 s have passed.
+    return null;
+  };
+  // With no origin, step 3 ends only once the master playlist has verified too (§6.10
+  // "Starting from a manifest"): hls.js loads it first, and no origin could rescue it.
+  const masterUrl = `${base}master.m3u8`;
+  const master = async (): Promise<boolean> => {
+    try {
+      await sources.get(pathUnder(loaded, masterUrl), verifies(loaded, masterUrl), signal, true);
+      return true;
+    } catch {
+      check();
+      return false;
+    }
+  };
+  // Still wanting files: offer to more of the video room, and ask and probe again when a new
+  // peer is ready or 10 s have passed.
+  const more = async (): Promise<void> => {
+    log(`files: waiting for a peer that holds an allowed rendition and the master playlist (${files.ready} with a file channel)`);
     await files.lookForPeers(NEW_PEER_WAIT_MS, stop);
-    if (signal?.aborted) throw abortError(signal);
-  }
+  };
+  return untilStartable({ pick, master, more, forever, check, log });
 }
 
 /**

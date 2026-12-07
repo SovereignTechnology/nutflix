@@ -11,6 +11,7 @@ import { createHash } from 'node:crypto';
 import * as fc from './src/file-channel';
 import { type DataChannelLike, FilePeer } from './src/file-peer';
 import { FileChannelProvider, type WantLike } from './src/file-provider';
+import { untilStartable } from './src/peer-start';
 
 let bad = 0;
 let ran = 0;
@@ -161,6 +162,9 @@ class Server {
   const nine = await Promise.all(Array.from({ length: 9 }, (_, i) => p.get(String(i).repeat(64), 10)));
   eq('peer: nine asked, all answered', nine.map((a) => a.t), Array(9).fill('missing'));
   eq('peer: at most eight open', server.maxOpen, fc.MAX_OPEN_REQUESTS);
+  // Every request, `get` or `list`, takes a `req` never used on the channel (§6.10).
+  const reqs = page.sent.map((m) => fc.decode(m)).flatMap((m) => (m.t === 'get' || m.t === 'list' ? [m.req] : []));
+  eq('peer: every request takes a req never used before', [reqs.length >= 11, new Set(reqs).size === reqs.length], [true, true]);
   // One file asked twice at once: the second waits for the first (never two open for one file).
   const twice = await Promise.all([p.get(sha(small), 50), p.get(sha(small), 50)]);
   eq('peer: one file asked twice, answered twice', twice.map((a) => (a.t === 'file' ? sha(a.bytes) : a.t)), [sha(small), sha(small)]);
@@ -420,6 +424,81 @@ const all = new Map([
   await looking;
   eq('provider: a new peer ends the wait', [prov.wanting, prov.ready], [false, 1]);
   prov.destroy();
+}
+
+// ---- step 3 with no origin (./src/peer-start.ts) --------------------------------------------
+{
+  // No origin: a verified level is not enough, the master playlist must verify too (§6.10
+  // "Starting from a manifest"); until then the page waits for more peers and tries again.
+  const calls: string[] = [];
+  let masters = 0;
+  const got = await untilStartable({
+    pick: async () => (calls.push('pick'), ['720p']),
+    master: async () => (calls.push('master'), (masters += 1) >= 3),
+    more: async () => void calls.push('more'),
+    forever: true,
+    check: () => {},
+    log: () => {},
+  });
+  eq('start: no origin waits for the master playlist', [got, calls], [['720p'], ['pick', 'master', 'more', 'pick', 'master', 'more', 'pick', 'master']]);
+}
+{
+  // No origin and no level yet: more peers, then a level and the master.
+  const calls: string[] = [];
+  let picks = 0;
+  const got = await untilStartable({
+    pick: async () => (calls.push('pick'), (picks += 1) >= 2 ? ['480p'] : null),
+    master: async () => (calls.push('master'), true),
+    more: async () => void calls.push('more'),
+    forever: true,
+    check: () => {},
+    log: () => {},
+  });
+  eq('start: no origin, no level, then both', [got, calls], [['480p'], ['pick', 'more', 'pick', 'master']]);
+}
+{
+  // With an origin the master is not asked here (hls.js loads it, and HTTPS can rescue it), and
+  // no level means null at once: the origins' renditions are probed instead.
+  const calls: string[] = [];
+  const level = await untilStartable({
+    pick: async () => (calls.push('pick'), ['720p']),
+    master: async () => (calls.push('master'), false),
+    more: async () => void calls.push('more'),
+    forever: false,
+    check: () => {},
+    log: () => {},
+  });
+  const none = await untilStartable({
+    pick: async () => (calls.push('pick'), null),
+    master: async () => (calls.push('master'), false),
+    more: async () => void calls.push('more'),
+    forever: false,
+    check: () => {},
+    log: () => {},
+  });
+  eq('start: with an origin, no master wait and no waiting for peers', [level, none, calls], [['720p'], null, ['pick', 'pick']]);
+}
+{
+  // An abort ends the wait.
+  let aborted = false;
+  let threw = false;
+  try {
+    await untilStartable({
+      pick: async () => ['720p'],
+      master: async () => false,
+      more: async () => {
+        aborted = true;
+      },
+      forever: true,
+      check: () => {
+        if (aborted) throw new Error('aborted');
+      },
+      log: () => {},
+    });
+  } catch {
+    threw = true;
+  }
+  eq('start: an abort ends the wait', threw, true);
 }
 
 console.log(`files: ${ran - bad}/${ran} ok`);

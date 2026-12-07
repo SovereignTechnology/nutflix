@@ -51,8 +51,8 @@ pub const MAX_BEACONS: usize = 4;
 pub const MAX_BEACON_BYTES: usize = 16_384;
 /// The largest `beacons` answer, in bytes.
 pub const MAX_BEACONS_ANSWER: usize = 65_536;
-/// The largest hash list a requester reads.
-pub const MAX_HASH_LIST: usize = 16 * 1024 * 1024;
+/// The largest hash list a requester reads: NFX-05 §2's bound on every hash list.
+pub const MAX_HASH_LIST: usize = crate::hashlist::MAX_BYTES;
 /// The most `data` bytes a server queues per channel ahead of the transport.
 pub const MAX_QUEUED: usize = 256 * 1024;
 /// A peer that sends no `hello` this long after the channel opens does not speak it.
