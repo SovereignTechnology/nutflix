@@ -202,21 +202,21 @@ export function cutMaster(text: string, base: string, keep: ReadonlySet<string>)
   return { text: out, kept: left.length };
 }
 
-/** How long a page that asks peers only waits for the segment playback needs, with no byte of it from a peer, before it gives up on the rendition. */
+/** How long playback of a page that asks peers only stands still on one segment, whatever bytes of it come, before it gives up on the rendition. */
 export const SET_ASIDE_AFTER_MS = 15_000;
 
 /**
  * The renditions a session set aside (NFX-10 §6.10 "Which levels"). A peer's `have` is a claim:
- * a page that takes segments from peers only, starved for `SET_ASIDE_AFTER_MS` with no byte from
- * a peer of the segment playback needs next (bytes of segments fetched ahead do not count), gives
- * up on the rendition it waits for and picks its levels again without it. Each is set aside
+ * a page that takes segments from peers only, its playback standing still for `SET_ASIDE_AFTER_MS`
+ * on one segment, whatever bytes of it or of later segments come (a peer too slow to keep playback
+ * going is no better than none), gives up on the rendition it waits for and picks its levels again
+ * without it. Each is set aside
  * once; when no other verifies, all are offered again and none is set aside after that: each
  * further wait moves playback to the offered rendition waited for least recently (`next`).
  */
 export class SetAside {
   readonly #ids = new Set<string>();
   #segment: string | null = null;
-  #bytes = -1;
   #since: number | null = null;
   #restored = false;
   /** Since the restore: when playback last waited for each rendition. */
@@ -224,13 +224,12 @@ export class SetAside {
 
   /**
    * Whether the play has waited long enough: `starved` now, for `segment` (what playback needs
-   * next), of which peers have sent `bytes` so far. Another segment, or a byte of this one,
-   * starts the wait again.
+   * next). Only another segment, or playback going on, starts the wait again: bytes of this one
+   * do not, so a peer that sends it too slowly cannot keep the rendition offered.
    */
-  stuck(starved: boolean, segment: string, bytes: number, now: number): boolean {
-    if (!starved || segment !== this.#segment || bytes !== this.#bytes || this.#since === null) {
+  stuck(starved: boolean, segment: string, now: number): boolean {
+    if (!starved || segment !== this.#segment || this.#since === null) {
       this.#segment = segment;
-      this.#bytes = bytes;
       this.#since = starved ? now : null;
       return false;
     }

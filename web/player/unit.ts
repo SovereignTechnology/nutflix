@@ -85,7 +85,6 @@ import {
   PeerBook,
   PlayIntent,
   type ProbeConnection,
-  SegmentBytes,
   checkSegmentSource,
   meshConfig,
   printable,
@@ -601,55 +600,29 @@ eq('probeOrder: ids the list lacks are ignored', probeOrder(['720p'], ['4320p', 
 {
   const s = new SetAside();
   const W = SET_ASIDE_AFTER_MS;
-  eq('set aside: starved from now', s.stuck(true, 'a', 0, 1_000), false);
-  eq('set aside: not yet', s.stuck(true, 'a', 0, 1_000 + W - 1), false);
-  eq('set aside: after the wait', s.stuck(true, 'a', 0, 1_000 + W), true);
-  eq('set aside: a byte of that segment starts the wait again', [s.stuck(true, 'a', 1, 1_000 + W), s.stuck(true, 'a', 1, 1_000 + 2 * W - 1), s.stuck(true, 'a', 1, 1_000 + 2 * W)], [false, false, true]);
-  eq('set aside: another segment needed starts it again', [s.stuck(true, 'b', 1, 1_000 + 2 * W), s.stuck(true, 'b', 1, 1_000 + 3 * W)], [false, true]);
-  eq('set aside: playing again ends the wait', [s.stuck(false, '', 0, 60_000), s.stuck(true, 'c', 0, 61_000), s.stuck(true, 'c', 0, 61_000 + W)], [false, false, true]);
+  eq('set aside: starved from now', s.stuck(true, 'a', 1_000), false);
+  eq('set aside: not yet', s.stuck(true, 'a', 1_000 + W - 1), false);
+  eq('set aside: after the wait', s.stuck(true, 'a', 1_000 + W), true);
+  eq('set aside: still waiting, whatever bytes of it came', s.stuck(true, 'a', 1_000 + W + 500), true);
+  eq('set aside: another segment needed starts it again', [s.stuck(true, 'b', 1_000 + 2 * W), s.stuck(true, 'b', 1_000 + 3 * W)], [false, true]);
+  eq('set aside: playing again ends the wait', [s.stuck(false, '', 60_000), s.stuck(true, 'c', 61_000), s.stuck(true, 'c', 61_000 + W)], [false, false, true]);
   eq('set aside: each once', [s.add('720p'), s.add('720p'), s.left(['720p', '480p'])], [true, false, ['480p']]);
-  eq('set aside: the wait starts again', [s.stuck(true, 'c', 0, 80_000), s.stuck(true, 'c', 0, 80_000 + W)], [false, true]);
+  eq('set aside: the wait starts again', [s.stuck(true, 'c', 80_000), s.stuck(true, 'c', 80_000 + W)], [false, true]);
   s.undo('720p');
   eq('set aside: undone', [s.left(['720p', '480p']), s.add('720p')], [['720p', '480p'], true]);
   eq('set aside: not restored yet', s.restored, false);
   s.takeBack();
   eq('set aside: taken back, none set aside again', [s.restored, s.left(['720p', '480p']), s.add('480p')], [true, ['720p', '480p'], false]);
   // After the restore the wait still ends, and moves playback instead (§6.10 "Which levels").
-  eq('restored: the wait still ends', [s.stuck(true, 'd', 0, 100_000), s.stuck(true, 'd', 0, 100_000 + W)], [false, true]);
+  eq('restored: the wait still ends', [s.stuck(true, 'd', 100_000), s.stuck(true, 'd', 100_000 + W)], [false, true]);
   eq('restored: first one not waited for since the restore, in the offered order', s.next('720p', ['720p', '480p', '360p'], 100_000 + W), '480p');
-  eq('restored: the wait starts again', [s.stuck(true, 'd', 0, 116_000), s.stuck(true, 'd', 0, 116_000 + W - 1)], [false, false]);
+  eq('restored: the wait starts again', [s.stuck(true, 'd', 116_000), s.stuck(true, 'd', 116_000 + W - 1)], [false, false]);
   eq('restored: then the one not yet waited for', s.next('480p', ['720p', '480p', '360p'], 131_000), '360p');
   eq('restored: then the one waited for least recently', s.next('360p', ['720p', '480p', '360p'], 146_000), '720p');
   eq('restored: a rendition a later peer names comes first', s.next('720p', ['720p', '480p', '360p', '240p'], 161_000), '240p');
   eq('restored: one offered alone is the one', s.next('240p', ['240p'], 176_000), '240p');
   eq('restored: none offered, none to move to', s.next('240p', [], 191_000), undefined);
   eq('set aside: longer than the 10 s between presences', W > 10_000, true);
-}
-// What peers sent of each segment, by URL: the set-aside wait counts only the one playback needs.
-{
-  const b = new SegmentBytes();
-  b.started('p1', 'u/a.m4s');
-  b.received('p1', 100);
-  b.started('p2', 'u/b.m4s');
-  b.received('p2', 50);
-  b.received('p1', 20);
-  eq('segment bytes: each peer\'s chunks are its segment\'s', [b.of('u/a.m4s'), b.of('u/b.m4s'), b.of('u/c.m4s')], [120, 50, 0]);
-  b.ended('p1');
-  b.received('p1', 999);
-  eq('segment bytes: none after the download ended', b.of('u/a.m4s'), 120);
-  b.received('p3', 7);
-  eq('segment bytes: a peer with no download counts for none', [b.of('u/a.m4s'), b.of('u/b.m4s')], [120, 50]);
-  b.started('p1', 'u/a.m4s');
-  b.received('p1', 5);
-  eq('segment bytes: a second download of one segment adds to it', b.of('u/a.m4s'), 125);
-  const many = new SegmentBytes();
-  many.started('p', 'first');
-  many.received('p', 1);
-  for (let i = 0; i < 256; i++) {
-    many.started('p', `s${i}`);
-    many.received('p', 1);
-  }
-  eq('segment bytes: the newest 256 are kept', [many.of('first'), many.of('s0'), many.of('s255')], [0, 1, 1]);
 }
 eq('every rendition, every one held', sessionRenditions(ladder, null, null), ladder);
 eq('the caller order', sessionRenditions(ladder, ['360p', '1080p'], null), ['360p', '1080p']);
@@ -1953,27 +1926,6 @@ refuses('httpWindow beside peers only', () => checkSegmentSource({ segmentSource
   fire('onSegmentStart', { downloadSource: 'p2p', segment: seg('g') });
   fire('onSegmentLoaded', { downloadSource: 'p2p', peerId: 'p1', segment: seg('g') });
   eq('rescues: a segment from a peer is never one', counted.rescues, 3);
-  // A peer's chunks count for the segment it is sending (one at a time), until its download ends.
-  const sb = new SegmentBytes();
-  const cfg3 = meshConfig({} as never, trackers, [], blank(), () => undefined, { segmentSource: 'peers-only', segmentBytes: sb });
-  const h3 = new Map<string, (...a: never[]) => void>();
-  cfg3.p2p.onHlsJsCreated({ p2pEngine: { addEventListener: (name, h) => void h3.set(name, h) } });
-  const fire3 = (name: string, ...a: unknown[]): void => (h3.get(name) as ((...x: unknown[]) => void) | undefined)?.(...a);
-  fire3('onSegmentStart', { downloadSource: 'p2p', peerId: 'p1', segment: seg('h') });
-  fire3('onSegmentStart', { downloadSource: 'p2p', peerId: 'p2', segment: seg('i') });
-  fire3('onChunkDownloaded', 10, 'p2p', 'p1');
-  fire3('onChunkDownloaded', 30, 'p2p', 'p2');
-  fire3('onChunkDownloaded', 99, 'http', undefined);
-  eq('segment bytes: from the engine\'s events', [sb.of(seg('h').url), sb.of(seg('i').url)], [10, 30]);
-  fire3('onSegmentLoaded', { downloadSource: 'p2p', peerId: 'p1', segment: seg('h') });
-  fire3('onSegmentAbort', { downloadSource: 'p2p', peerId: 'p2', segment: seg('i') });
-  fire3('onChunkDownloaded', 5, 'p2p', 'p1');
-  fire3('onChunkDownloaded', 5, 'p2p', 'p2');
-  eq('segment bytes: loaded or aborted, a peer\'s later chunks count for none', [sb.of(seg('h').url), sb.of(seg('i').url)], [10, 30]);
-  fire3('onSegmentStart', { downloadSource: 'p2p', peerId: 'p1', segment: seg('j') });
-  fire3('onPeerClose', { peerId: 'p1', infoHash: 'i' });
-  fire3('onChunkDownloaded', 5, 'p2p', 'p1');
-  eq('segment bytes: a closed peer\'s download ends', sb.of(seg('j').url), 0);
   eq('startup: the first peer and the first segments are timed', [counted.startup.peerMs, counted.startup.peerSegmentMs, counted.startup.segmentMs].map((x) => typeof x === 'number' && x >= 0), [true, true, true]);
   const plain = blank();
   const cfg2 = meshConfig({} as never, trackers, [], plain, () => undefined, {});
@@ -2223,14 +2175,17 @@ refuses('httpWindow beside peers only', () => checkSegmentSource({ segmentSource
     throws(`file channel: ${s.name} closes the channel`, () => ch.read(sent[sent.length - 1]!));
   }
   for (const b of bad.beacons_refused) throws(`file channel refuses the beacons answer ${b.name}`, () => fc.readBeaconsAnswer(new TextEncoder().encode(b.text)));
-  // The book: a third get of one file is answered missing at once, and is never open.
+  // The book: once a file's first `data` has been written twice, a third get of it is answered
+  // missing at once, and is never open (NFX-10 §6.10).
   const ch = new fc.Channel();
   ch.read(Uint8Array.of(4, 1, 0));
   const get = (req: number) => fc.encode({ t: 'get', req, sha: v.root });
   for (const [req, want] of [[1, 'serve'], [2, 'serve'], [3, 'missing']] as const) {
     const r = ch.read(get(req));
     eq(`file channel: get ${req} of one file`, r.t === 'request' ? r.admit : r.t, want);
-    if (want === 'serve') eq('file channel: its answer closes it', ch.answered(req), true);
+    if (want !== 'serve') continue;
+    ch.begin(v.root);
+    eq('file channel: its answer closes it', ch.answered(req), true);
   }
   eq('file channel: nothing open after', ch.openCount, 0);
   throws('file channel: a req that is not a u32', () => fc.encode({ t: 'end', req: 2 ** 32 }));
