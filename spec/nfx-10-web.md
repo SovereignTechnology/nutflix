@@ -1066,12 +1066,13 @@ it signed it, and with others it holds (below): at most 4 in all, its own first,
 creator's. Only public beacons travel here, since a peer of the video room may be anyone, as
 a gossip envelope's reader may (decision record 0114, point 4): a server's own is the beacon
 it sends to relays it reaches at a public address, never the one for relays on its own
-networks (NFX-03 §4), and it serves another signer's only when none of its endpoints names an
-address that NFX-03 §4 keeps off a beacon for public relays: anything but a public unicast
-address (private, shared, loopback, link-local, unique-local, documentation or another
-special-purpose address, a 6to4 or other address that embeds one included), in an `iroh`
-endpoint's `addrs` or tickets, a `stun` endpoint's `addrs` or the host of an `https` endpoint
-written as an address. It leaves out such a beacon whole, never changing one. A reader:
+networks (NFX-03 §4), and it serves any beacon, its own included, only when none of its
+endpoints names an address that NFX-03 §4 keeps off a beacon for public relays: anything but
+a public unicast address (private, shared, loopback, link-local, unique-local, documentation
+or another special-purpose address, a 6to4 or other address that embeds one included), in an
+`iroh` endpoint's `addrs` or tickets, a `stun` endpoint's `addrs` or the host of an `https`
+endpoint written as an address. It leaves out such a beacon whole, never changing one. A
+reader:
 
 - takes an event only if it passes every NFX-03 check at the reader's clock, its `a` is the
   address of the video the reader plays (so its creator is the manifest's author), and its

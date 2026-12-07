@@ -95,14 +95,14 @@ checks.
      5 `cancel`, 6 `busy`, 7 `list` (which renditions of a `root`), 8 `have` (which of the hash
      list's renditions are held whole and which in part, by their index in it: an index over 31 is
      malformed whatever the list's length, and a well-formed `have` naming one past the list's end
-     is ignored), 9 `beacons`. A
-     `data` message carries at most 16,379 bytes of the file, so a whole message is at most 16 KiB,
-     and less to a peer whose `max-message-size` (RFC 8841 §6.1) is lower: no message is larger than
-     the peer takes. A file spans as many as it needs. Request ids are never reused on a channel,
-     whatever the request (`get`, `list`, `beacons`), so each answer names one request and a
-     `cancel` needs no answer: anything that still arrives for it is ignored. A malformed message
-     closes the channel. A new message type takes a new label (`nfx-files/2`), as NFX-12 §3 rules
-     for Protomux.
+     is ignored), 9 `beacons`. A `data` message carries at most 16,379 bytes of the file, so a whole
+     message is at most 16 KiB, and less to a peer whose `max-message-size` (RFC 8841 §6.1) is
+     lower: no message is larger than the peer takes. A file spans as many as it needs. Request ids
+     are never reused on a channel, whatever the request (`get`, `list`, `beacons`), so each answer
+     names one request and a `cancel` needs no answer: anything that still arrives for it is
+     ignored, except that the first `data` of a cancelled `get` still counts toward that file's two
+     sends (Limits, below). A malformed message closes the channel. A new message type takes a new
+     label (`nfx-files/2`), as NFX-12 §3 rules for Protomux.
    - **What is served**: the hash list (`get` of `root`) and the files of a hash list of the
      connection's video with any role but `segment`; never a segment, which stays on p2p-media-loader;
      never a file of another video, so a channel is no oracle for what else a peer holds.
@@ -192,20 +192,20 @@ checks.
 7. **Beacons over the file channel.** A server MAY answer `beacons` with its own newest public
    beacon of the video, if it has one, exactly as it signed it, and with others it holds: at most 4
    in all, its own first, then the creator's. Only public beacons travel there (decision record
-   0114): never the one a seeder sends to relays on its own networks, nor another signer's naming
-   anything but public unicast addresses, as NFX-03 §4 keeps them off a beacon for public relays (a
-   6to4 or other address embedding a private one included), in `iroh` and `stun` endpoints and as
-   the host of an `https` endpoint; such a beacon is left out whole, never changed. A reader accepts
-   one that passes NFX-03 at its clock, names the video it plays in `a`, and is dated at most 30 s
-   ahead; it keeps the newest per signer and drops it at `expiration`. It trusts it as NFX-17
-   §§4.1-4.2 trust a beacon that arrived in a tell: **the creator's own beacon (signer = the creator
-   in `a` = the manifest's author) is tier 1 wherever it came from**, so its `stun` endpoint counts
-   (NFX-10 §1 rule 3); a key with a positive trusted score (NFX-16 §4) is tier 2; any other key is a
-   pool entry: `https` endpoints only, no weight, no STUN server. The manifest names no seeders, and
-   this does not add a tag that would make it. A peer re-serves only the exact event it received,
-   verified and live, never re-signed. A page re-serves those of keys in tiers 1 and 2, and of keys
-   whose beacon it got from a peer that then delivered it a file that verified. Presence cannot
-   carry beacons: readers drop a presence whose content is not empty
+   0114): never the one a seeder sends to relays on its own networks, nor any beacon, the server's
+   own included, naming anything but public unicast addresses, as NFX-03 §4 keeps them off a beacon
+   for public relays (a 6to4 or other address embedding a private one included), in `iroh` and
+   `stun` endpoints and as the host of an `https` endpoint; such a beacon is left out whole, never
+   changed. A reader accepts one that passes NFX-03 at its clock, names the video it plays in `a`,
+   and is dated at most 30 s ahead; it keeps the newest per signer and drops it at `expiration`. It
+   trusts it as NFX-17 §§4.1-4.2 trust a beacon that arrived in a tell: **the creator's own beacon
+   (signer = the creator in `a` = the manifest's author) is tier 1 wherever it came from**, so its
+   `stun` endpoint counts (NFX-10 §1 rule 3); a key with a positive trusted score (NFX-16 §4) is
+   tier 2; any other key is a pool entry: `https` endpoints only, no weight, no STUN server. The
+   manifest names no seeders, and this does not add a tag that would make it. A peer re-serves only
+   the exact event it received, verified and live, never re-signed. A page re-serves those of keys
+   in tiers 1 and 2, and of keys whose beacon it got from a peer that then delivered it a file that
+   verified. Presence cannot carry beacons: readers drop a presence whose content is not empty
    (`crates/nfx-proto/src/signal.rs:472-474`), and NIP-DC defines it so.
 8. **Sources in tiers.** The web library's `SessionSources.get`
    (`web/player/src/session-sources.ts`) asks its tiers in order, the next only when the one before
