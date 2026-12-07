@@ -60,9 +60,17 @@ checks.
      same session key. A page joins it when it opens a video, before it has the hash list, and stays
      while it plays and serves start-up files.
    - **Only a session that wants files offers there**, to at most 3 peers at a time, whatever the key
-     order; one that serves answers, within a sub-limit (page 4, node a quarter of its connections,
-     at least 2). Started viewers do not connect to each other through it. Glare between two
-     sessions that both want files follows §6.6.
+     order, and only to peers that no file channel it holds may serve: a peer it reaches in a
+     stream room whose `hello` there serves nothing (a nutflixd serving that
+     `<namespace>:<video-id>` for two creators) is offered to in the video room. One that serves
+     answers, within a sub-limit (page 4, node a quarter of its connections, at least 2), whether or
+     not it reaches the offerer in a stream room. Started viewers do not connect to each other
+     through it.
+   - **Glare** there goes by what each side serves, since only a side that serves can answer: one
+     that serves none keeps its own offer and ignores the other's; one that serves answers the
+     other's, and drops its own when its key is the higher but keeps it when the lower. So one offer
+     is answered whenever either serves (the lower key's when both do), and a session drops the rest
+     of its negotiations with a peer once a video-room connection to it opens.
    - Relays keep no ephemeral event, so a member that serves sends its presence out of turn when it
      first sees a newcomer: a node at most every 10 s per room, a page at most every 30 s, and never
      within 10 s of its last presence there (NFX-04 §2's limit); one due sooner waits for the 10 s.
@@ -79,7 +87,9 @@ checks.
    - **Messages** are binary: a type byte, then the body. Types 0-3 are NFX-12 §4's `get`, `data`,
      `end` and `missing`, byte for byte; 4 `hello` (version 1, flags: serves files, serves beacons),
      5 `cancel`, 6 `busy`, 7 `list` (which renditions of a `root`), 8 `have` (which of the hash
-     list's renditions are held whole and which in part, by their index in it), 9 `beacons`. A
+     list's renditions are held whole and which in part, by their index in it: an index over 31 is
+     malformed whatever the list's length, and a well-formed `have` naming one past the list's end
+     is ignored), 9 `beacons`. A
      `data` message carries at most 16,379 bytes of the file, so a whole message is at most 16 KiB,
      and less to a peer whose `max-message-size` (RFC 8841 §6.1) is lower: no message is larger than
      the peer takes. A file spans as many as it needs. Request ids are never reused on a channel, so
@@ -135,7 +145,9 @@ checks.
    playlist and, for each allowed rendition (at most 32, six at a time shared as point 3 says, 8 s
    in all as the origin probe has today), its media playlist and init; offer the confirmed levels;
    start the player and join their stream rooms. The verified start-up files are kept for the
-   session, answer the page's own loads, and are served to others.
+   session, answer the page's own loads, and are served to others. With no origin, a page that has
+   no verified level when the 8 s end does not fail: it keeps wanting files, offers to more of the
+   video room, and probes again whenever a new peer is ready or 10 s pass, until a level verifies.
 5. **Origins become an optional rescue, by `segmentSource`.** Under `https-first` (still the
    library's default), start-up files come over HTTPS as before; the page still serves the file
    channel. Under `peers-then-https`, peers first: a start-up file goes over HTTPS only when peers
@@ -263,7 +275,8 @@ checks.
 - **Rust**: nfx-proto codec and derivation over the vectors; nfx-node's file server (shared budget,
   256 KiB window, twice per file, scope to the video, nothing answered in a stream room two
   creators' videos share, `segment` refused, `busy` over the global budget) and mesh (joins the
-  video room per served video, never offers there, answers within its sub-limit, out-of-turn
+  video room per served video, never offers there, answers within its sub-limit, a peer it reaches
+  in a stream room included, out-of-turn
   presence at most every 10 s and deferred, never dropped, inside it, idle close at 20 s, for a peer
   that never asks too); a daemon test in which a native requester takes the hash list and an init
   over a real connection.
@@ -271,6 +284,10 @@ checks.
   give-up at 4 s, `missing` and `busy` move on, a mismatch drops the peer, late data after `cancel`
   ignored); the levels (a rendition is set aside after 15 s with no byte of the segment playback
   needs, however many bytes of later segments come, once, and taken back when no other verifies);
+  a well-formed `have` naming an index past the list's end, ignored; the video room (no offer to a
+  peer whose file channel serves, an offer to one whose stream-room `hello` serves nothing, and in
+  glare a page that serves none keeps its own offer); with no origin and no level verified at 8 s,
+  more offers to the video room and a new probe when a peer comes;
   the tiers (`null` and deadlines fall through, a provider's bytes are verified again, no "every
   source failed" before every tier has); `open()` with no origin (accepted only with `manifestJson`
   and Nostr signaling; rejected at once when WebRTC is blocked; `peers-only` never calls `fetch`).

@@ -676,7 +676,8 @@ over 70 KiB (UTF-8) dropped unparsed.
   it. If an offer arrives from a peer while the session's own offer to that peer is
   pending, the same rule decides: the lower key's offer stands. The higher side drops its
   own offer and answers; the lower side ignores the incoming one. In a video room only a
-  session that wants files offers (§6.9), and glare there is decided the same way.
+  session that wants files offers (§6.9), and §6.9's glare rule, which lets the side that
+  serves start-up files answer, decides there.
 - In a stream swarm's room an offer opens one data channel, ordered and reliable, which
   carries p2p-media-loader's peer protocol (§2). Its label is not significant: a peer takes
   the first channel that opens as this one. Once it is open, an offerer that implements
@@ -768,14 +769,27 @@ under which every pair present connects, does not apply in it:
 - A session offers in a video room only while it **wants** start-up files: from joining
   until it holds the hash list, the master playlist, and the media playlist and init of each
   rendition it offers (§1), and later only when it needs one that no peer it is connected to
-  delivers. It offers whatever the order of keys, only to present peers it holds no
-  connection to in any room of its session (a peer it already reaches in a stream room it
-  asks over that connection's file channel), with at most 3 of its offers pending at once.
+  delivers. It offers whatever the order of keys, with at most 3 of its offers pending at
+  once, only to present peers that no file channel it holds may serve: it has none open with
+  them, or the one it has carries a `hello` with bit 0 clear (§6.10). A peer it already
+  reaches in a stream room it asks over that connection's file channel while the peer's
+  `hello` there has bit 0 set or has not come yet; when that `hello` has bit 0 clear, it
+  offers to the peer in the video room: a node that would serve the stream room's
+  `<namespace>:<video-id>` for more than one creator answers nothing there, and serves each of
+  those videos in its video room, whose ID names the creator.
   It picks among present peers at random: a session key says nothing of who holds what.
 - A session answers a video-room offer only if it serves start-up files and holds fewer
   video-room connections than its limit (the reference library: 4; a node: a quarter of its
-  connection limit, at least 2), within the bounds of §6.5. When two sessions that both want
-  files offer to each other, §6.6's glare rule decides.
+  connection limit, at least 2), within the bounds of §6.5, whether or not it reaches the
+  offerer in a stream room.
+- **Glare.** When two sessions that both want files offer to each other, only one that serves
+  start-up files can answer, so glare there goes by what each serves, not by keys alone. A
+  session that serves none keeps its own offer and ignores the other's. One that serves
+  answers the other's offer, and drops its own when its key is the higher (§6.6) but keeps it
+  when its key is the lower. So one offer is answered whenever either serves: the lower key's
+  when both do. A session keeps one video-room connection per peer: once one opens, it drops
+  its pending offer to that peer and any other negotiation with it, and neither counts as a
+  failed offer (§6.6).
 - A session that wants nothing never offers there, so viewers that have started do not
   connect to each other through it.
 
@@ -875,8 +889,9 @@ name the roles in one exchange.
   any answer for a `req` that is not open; it may have crossed a `cancel`.
 - `list` asks which renditions of the hash list `root` the server holds, for a hash list of
   the channel's video only. `have` answers it: a JSON object `{"whole":[…],"part":[…]}`, two
-  arrays of distinct integers, each the index of a rendition in that hash list's
-  `renditions` (0 for the first), below 32 and below the list's length, no index in both. A
+  arrays of distinct integers from 0 to 31, none in both arrays (other members are ignored).
+  Each is the index of a rendition in that hash list's `renditions` (0 for the first), and a
+  server names only indexes below the list's length. A
   rendition is named by its place, not its id, so every `have` fits the bound whatever the
   ids are (the largest, written compactly, is 107 bytes). A hash list has at most 32
   renditions (NFX-05 §2), so a `have` can name every one. `whole` names the renditions whose
@@ -884,10 +899,12 @@ name the roles in one exchange.
   segment); `part` names those whose media playlist and init it holds with at least one
   segment but not all. Both arrays are empty when it holds neither. A server answers
   `missing` for a hash list it does not hold, and for one of another video even when it
-  holds it, as for `get` (below). A `have` is malformed when it is not such an object, or
-  names an index in both arrays or one over 31, whatever the list's length: for a list of 32
-  renditions, index 32 is malformed, though it is also past the list's end. A requester
-  ignores a well-formed `have` that names an index at or past the list's length.
+  holds it, as for `get` (below). Whether a `have` is malformed never depends on the list's
+  length: it is malformed when it is not such an object, one naming an index over 31 or an
+  index in both arrays included, so for a list of 32 renditions index 32 is malformed, though
+  it is also past the list's end. A well-formed `have` that names an index at or past the
+  list's length, such as `{"whole":[5],"part":[]}` for a list of 3, is no error: the
+  requester ignores it.
 - `beacons` asks for the server's beacons of the channel's video (below). The answer is
   `data` messages then `end`, whose bytes are a JSON array of 1 to 4 signed kind-20464
   events, each in the compact form of NFX-17 §1.2 and at most 16,384 bytes, the whole at
@@ -991,6 +1008,10 @@ waiting for, and only once peers have had their wait (the reference library: `pe
 origins' renditions only when no peer confirms any within the 8 s of step 3. A page with no
 origin takes every file from peers, start-up files and segments, whatever source policy it was
 given (it has nothing to rescue with): it waits for peers, and SHOULD say that it is waiting.
+When no allowed rendition has verified at the end of step 3's 8 s, it stays in step 3 and does
+not fail: it still wants files, so it offers to more peers of the video room (§6.9); it asks
+each new peer `list`, probes again whenever a new peer is ready or 10 s have passed, and goes on
+to step 4 once a rendition verifies.
 
 **Beacons over the file channel.** Beacons (NFX-03) travel through relays, which a page may
 not reach, and presence cannot carry one (§6.5: its content is empty). A server MAY answer
