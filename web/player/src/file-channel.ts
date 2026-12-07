@@ -303,8 +303,10 @@ export type Read =
 
 /**
  * One side's reading of a channel: the peer's `hello` first and once; its requests, at most
- * eight open, no `req` open twice, no file asked twice at once, and a file answered at most
- * twice (a third `get` is admitted as `missing`). Every throw is a protocol error.
+ * eight open (whatever we have open with it: 8 in each direction, NFX-10 §6.10), no `req` open
+ * twice, no file asked twice at once, and a file sent at most twice, counted from its first
+ * `data` (`begin`), so a `get` cancelled or refused before its turn costs nothing (a `get` of a
+ * file sent twice is admitted as `missing`). Every throw is a protocol error.
  */
 export class Channel {
   #peerFlags: number | null = null;
@@ -340,9 +342,7 @@ export class Channel {
     if (asked.t === 'file') {
       const sha = asked.sha;
       for (const a of this.#open.values()) if (a.t === 'file' && a.sha === sha) fail('two open requests for one file');
-      const n = this.#answered.get(sha) ?? 0;
-      if (n >= MAX_ANSWERS_PER_FILE) return { t: 'request', req: m.req, asked, admit: 'missing' };
-      this.#answered.set(sha, n + 1);
+      if ((this.#answered.get(sha) ?? 0) >= MAX_ANSWERS_PER_FILE) return { t: 'request', req: m.req, asked, admit: 'missing' };
     }
     this.#open.set(m.req, asked);
     return { t: 'request', req: m.req, asked, admit: 'serve' };
@@ -356,6 +356,12 @@ export class Channel {
   /** We sent our last answer to `req`. Whether it was open. */
   answered(req: number): boolean {
     return this.#open.delete(req);
+  }
+
+  /** We send the first `data` of the file `req` asked for: it counts toward the file's two sends. */
+  begin(req: number): void {
+    const a = this.#open.get(req);
+    if (a?.t === 'file') this.#answered.set(a.sha, (this.#answered.get(a.sha) ?? 0) + 1);
   }
 
   get openCount(): number {

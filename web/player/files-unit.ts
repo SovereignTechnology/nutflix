@@ -327,6 +327,86 @@ const all = new Map([
   prov.destroy();
 }
 {
+  // A `get` queued behind a long transfer on the same channel is waiting, not stalled (NFX-10
+  // §6.10): the peer's bytes of the file asked before it keep it, though none of its own come
+  // for about 6 s. An in-order server, one file at a time, a `data` message every 1.5 s.
+  const SLOWER = 10;
+  const prov = new FileChannelProvider({ root, ...clockAt(SLOWER), random: () => 0 });
+  const [page, srv] = pair();
+  srv.binaryType = 'arraybuffer';
+  const book = new fc.Channel();
+  const long = bytes(3 * fc.MAX_DATA, 11);
+  const files = new Map([
+    [sha(long), long],
+    [sha(init), init],
+  ]);
+  const queue: number[] = [];
+  const asked = new Map<number, string>();
+  let cancels = 0;
+  let sending = false;
+  const pump = async (): Promise<void> => {
+    if (sending) return;
+    sending = true;
+    for (let req = queue.shift(); req !== undefined; req = queue.shift()) {
+      const f = files.get(asked.get(req) ?? '');
+      if (f === undefined) continue;
+      book.begin(req);
+      for (const m of fc.dataMessages(req, f)) {
+        if (!asked.has(req)) break;
+        srv.send(m);
+        await sleep(1500 / SLOWER);
+      }
+      book.answered(req);
+    }
+    sending = false;
+  };
+  srv.addEventListener('message', (e) => {
+    const r = book.read(new Uint8Array(e.data as ArrayBuffer));
+    if (r.t === 'cancelled') {
+      cancels += 1;
+      asked.delete(r.req);
+    } else if (r.t === 'request' && r.asked.t === 'file') {
+      asked.set(r.req, r.asked.sha);
+      queue.push(r.req);
+      void pump();
+    }
+  });
+  srv.send(fc.encode({ t: 'hello', version: 1, flags: fc.FLAG_FILES }));
+  prov.add('one', page, 'stream');
+  await sleep(5);
+  const t0 = performance.now();
+  const first = prov.get(want(sha(long)), checks(sha(long)), new AbortController().signal);
+  const second = prov.get(want(sha(init)), checks(sha(init)), new AbortController().signal);
+  const [a, b] = await Promise.all([first, second]);
+  const fakeMs = (performance.now() - t0) * SLOWER;
+  eq('provider: the file asked first', a === null ? null : sha(a), sha(long));
+  eq('provider: the one queued behind it, never given up on', [b === null ? null : sha(b), cancels], [sha(init), 0]);
+  eq('provider: it waited past 4 s for its first byte', fakeMs >= 4500, true);
+  prov.destroy();
+}
+{
+  // The server's count of a file's sends starts at its first `data`: a `get` cancelled before
+  // its turn costs nothing, and only a file sent twice is then `missing`.
+  const ch = new fc.Channel();
+  ch.read(fc.encode({ t: 'hello', version: 1, flags: 0 }));
+  const ask = (req: number): string => {
+    const r = ch.read(fc.encode({ t: 'get', req, sha: 'ab'.repeat(32) }));
+    return r.t === 'request' ? r.admit : r.t;
+  };
+  const admits: string[] = [];
+  for (const req of [1, 2, 3]) {
+    admits.push(ask(req));
+    ch.read(fc.encode({ t: 'cancel', req }));
+  }
+  for (const req of [4, 5]) {
+    admits.push(ask(req));
+    ch.begin(req);
+    ch.answered(req);
+  }
+  admits.push(ask(6));
+  eq('channel: cancelled before its turn, three times, then sent twice, then missing', admits, ['serve', 'serve', 'serve', 'serve', 'serve', 'missing']);
+}
+{
   // No peer: a tier that is not the last hands on after the first-peer wait; the last one waits.
   const prov = new FileChannelProvider({ root, ...fast, firstPeerWaitMs: 2000 });
   const t0 = performance.now();

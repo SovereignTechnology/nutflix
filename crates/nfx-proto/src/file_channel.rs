@@ -10,8 +10,9 @@
 //! - [`beacons_answer`] / [`read_beacons_answer`]: a `beacons` answer, 1 to 4 signed kind-20464
 //!   events in their compact form (NFX-17 §1.2) as one JSON array.
 //! - [`data_messages`]: a file's bytes as `data` messages of at most [`MAX_MESSAGE`] bytes.
-//! - [`Requests`]: the server's book of a channel's open requests (at most
-//!   [`MAX_OPEN_REQUESTS`]) and of how often it has answered each file (at most twice).
+//! - [`Requests`]: the server's book of a channel's open requests (the peer's, at most
+//!   [`MAX_OPEN_REQUESTS`], whatever we have open with it) and of how often it has begun
+//!   sending each file (at most twice).
 //! - [`Channel`]: one side's reading of a channel: the peer's `hello` first and once, then its
 //!   requests through [`Requests`], and every other message passed on.
 //!
@@ -404,13 +405,16 @@ pub enum Asked {
 pub enum Admit {
     /// Serve it (if it holds and may serve it).
     Serve,
-    /// Answer `missing` now: the file was answered twice on this channel already.
+    /// Answer `missing` now: the file was sent twice on this channel already.
     Missing,
 }
 
-/// The server's book of one channel: the requests open now and how often each file has been
-/// answered. A request is open from its arrival until the server's `end`, `missing`, `busy` or
-/// `have` for it, or the requester's `cancel`.
+/// The server's book of one channel: the peer's requests open now and how often each file has
+/// been sent. A request is open from its arrival until the server's `end`, `missing`, `busy` or
+/// `have` for it, or the requester's `cancel`. Our own requests are the requester's to count
+/// (NFX-10 §6.10: 8 in each direction), so requests that cross never add up here. A file counts
+/// once its first `data` goes ([`Requests::begin`]): a `get` cancelled, or answered `missing`
+/// or `busy`, before its turn costs nothing.
 #[derive(Debug, Default)]
 pub struct Requests {
     open: BTreeMap<u32, Asked>,
@@ -431,15 +435,22 @@ impl Requests {
             if self.open.values().any(|a| *a == Asked::File(sha)) {
                 return Err(bad("two open requests for one file"));
             }
-            let n = self.answered.entry(sha).or_insert(0);
-            if *n >= MAX_ANSWERS_PER_FILE {
+            if self.answered.get(&sha).copied().unwrap_or(0) >= MAX_ANSWERS_PER_FILE {
                 // Answered at once, so it is never open.
                 return Ok(Admit::Missing);
             }
-            *n += 1;
         }
         self.open.insert(req, asked);
         Ok(Admit::Serve)
+    }
+
+    /// The server sends the first `data` of the file `req` asked for: from now it counts toward
+    /// the file's two sends. Nothing for a `req` that is not an open `get`. One `get` of a file is
+    /// open at a time, so the count it was admitted under still holds.
+    pub fn begin(&mut self, req: u32) {
+        if let Some(Asked::File(sha)) = self.open.get(&req) {
+            *self.answered.entry(*sha).or_insert(0) += 1;
+        }
     }
 
     /// The server answered `req` for the last time (`end`, `missing`, `busy` or `have`), or the
@@ -529,6 +540,11 @@ impl Channel {
     /// We sent our last answer to `req` (`end`, `missing`, `busy` or `have`). Whether it was open.
     pub fn answered(&mut self, req: u32) -> bool {
         self.requests.close(req)
+    }
+
+    /// We send the first `data` of the file `req` asked for ([`Requests::begin`]).
+    pub fn begin(&mut self, req: u32) {
+        self.requests.begin(req);
     }
 
     /// The requests the peer has open with us.
@@ -702,6 +718,8 @@ mod tests {
             );
         }
         assert!(book.arrive(8, Asked::Beacons).is_err());
+        // Req 0's first `data` goes, then it ends: file 0 has been sent once.
+        book.begin(0);
         assert!(book.close(0));
         assert!(!book.close(0));
         assert!(book.arrive(1, Asked::Beacons).is_err(), "1 is open");
@@ -709,13 +727,65 @@ mod tests {
             book.arrive(9, Asked::File([1; 32])).is_err(),
             "one file twice open"
         );
-        // File 0: answered once, asked again, then a third time.
+        // File 0: sent once (req 0, closed above after its first `data`), sent again, then a
+        // third `get` is `missing`.
         assert_eq!(book.arrive(10, Asked::File([0; 32])).unwrap(), Admit::Serve);
+        book.begin(10);
         book.close(10);
         assert_eq!(
             book.arrive(11, Asked::File([0; 32])).unwrap(),
             Admit::Missing
         );
         assert!(!book.is_open(11));
+        // File 2: asked and cancelled before its turn, three times; none of them counts.
+        assert!(book.close(2));
+        for req in [12, 13, 14] {
+            assert_eq!(
+                book.arrive(req, Asked::File([2; 32])).unwrap(),
+                Admit::Serve
+            );
+            assert!(book.close(req));
+        }
+        // `begin` of a `list`, or of a `req` that is not open, counts nothing.
+        assert_eq!(book.arrive(15, Asked::List([2; 32])).unwrap(), Admit::Serve);
+        book.begin(15);
+        book.begin(99);
+        assert_eq!(book.arrive(16, Asked::File([2; 32])).unwrap(), Admit::Serve);
+    }
+
+    #[test]
+    fn requests_that_cross_never_add_up() {
+        // We have 8 of our own open with the peer; its 8 to us are still fine (NFX-10 §6.10:
+        // 8 in each direction), and only its ninth is an error.
+        let mut ch = Channel::default();
+        ch.read(
+            &Message::Hello {
+                version: 1,
+                flags: FLAG_FILES,
+            }
+            .encode()
+            .unwrap(),
+        )
+        .unwrap();
+        for req in 0..8 {
+            let m = Message::Get {
+                req,
+                sha: [req as u8; 32],
+            }
+            .encode()
+            .unwrap();
+            assert!(matches!(ch.read(&m).unwrap(), Read::Request { .. }));
+        }
+        // Our answers to its requests and its answers to ours never touch the other's count.
+        let end = Message::End { req: 3 }.encode().unwrap();
+        assert!(matches!(ch.read(&end).unwrap(), Read::Answer(_)));
+        assert_eq!(ch.requests().open_count(), 8);
+        let ninth = Message::Get {
+            req: 8,
+            sha: [9; 32],
+        }
+        .encode()
+        .unwrap();
+        assert!(ch.read(&ninth).is_err());
     }
 }

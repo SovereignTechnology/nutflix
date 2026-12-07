@@ -288,7 +288,11 @@ impl FileChan {
                     return;
                 };
                 match fetch(&sha) {
-                    Some(bytes) if !bytes.is_empty() => self.sending = Some((req, bytes, 0)),
+                    Some(bytes) if !bytes.is_empty() => {
+                        // From its first `data` it counts toward the file's two sends.
+                        self.book.begin(req);
+                        self.sending = Some((req, bytes, 0));
+                    }
                     _ => {
                         self.answer(req, &Message::Missing { req });
                         continue;
@@ -704,7 +708,48 @@ mod tests {
             drain(&mut f, &x.store),
             vec![Message::Busy { req: 1 }.encode().unwrap()]
         );
-        // A file is answered at most twice on a channel.
+        // A file is sent at most twice on a channel, counted from its first `data`: a `get`
+        // cancelled before its turn (behind a file still being sent) costs nothing.
+        f.read(
+            &get(20, &x.big_sha),
+            &x.files,
+            &x.store,
+            now,
+            &mut yes,
+            &mut || true,
+        );
+        // One message of it goes, and the rest waits for the transport.
+        f.refill(fc::MAX_QUEUED - 1, &mut |s| {
+            x.store.get(s).ok().map(Bytes::from)
+        });
+        assert!(f.busy());
+        for req in [21, 22, 23] {
+            f.read(
+                &get(req, &x.init_a),
+                &x.files,
+                &x.store,
+                now,
+                &mut yes,
+                &mut || true,
+            );
+            f.read(
+                &Message::Cancel { req }.encode().unwrap(),
+                &x.files,
+                &x.store,
+                now,
+                &mut yes,
+                &mut || true,
+            );
+        }
+        f.read(
+            &Message::Cancel { req: 20 }.encode().unwrap(),
+            &x.files,
+            &x.store,
+            now,
+            &mut yes,
+            &mut || true,
+        );
+        drain(&mut f, &x.store);
         for req in [3, 4] {
             f.read(
                 &get(req, &x.init_a),

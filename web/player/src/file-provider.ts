@@ -120,6 +120,8 @@ export class FileChannelProvider {
   /** Peers whose `have` is ignored for the session: it named a rendition, then `missing`. */
   readonly #haveIgnored = new Set<string>();
   readonly #busyUntil = new Map<string, number>();
+  /** When each peer last sent a byte of any file we asked it for (`now()`). */
+  readonly #lastByte = new Map<string, number>();
   /** The rendition of each media playlist, by sha256 (from the verified hash list). */
   #playlistRendition = new Map<string, string>();
   readonly #newPeer = new Set<() => void>();
@@ -212,6 +214,7 @@ export class FileChannelProvider {
     this.#rooms.delete(k);
     this.#haves.delete(k);
     this.#listed.delete(k);
+    this.#lastByte.delete(k);
   }
 
   /** Resolves once every ready peer has answered `list`, or after `ms`, or when `signal` aborts. */
@@ -462,11 +465,13 @@ export class FileChannelProvider {
     const stop = (): void => ctl.abort();
     signal.addEventListener('abort', stop, { once: true });
     let last = this.#o.now();
-    // Given up on after 4 s without a byte.
+    // Given up on after 4 s without a byte from this peer on the channel, of this file or of any
+    // other: it sends one file at a time, in the order asked, so a `get` queued behind another
+    // is waiting, not stalled (NFX-10 §6.10).
     const watch = (async (): Promise<void> => {
       while (!ctl.signal.aborted) {
         await this.#o.sleep(1_000, ctl.signal);
-        if (!ctl.signal.aborted && this.#o.now() - last >= STALL_MS) {
+        if (!ctl.signal.aborted && this.#o.now() - Math.max(last, this.#lastByte.get(k) ?? 0) >= STALL_MS) {
           this.#o.log(`${this.name} ${want.path}: nothing from ${k.slice(0, 12)}… for 4 s`);
           ctl.abort();
         }
@@ -476,6 +481,7 @@ export class FileChannelProvider {
     try {
       a = await p.get(want.sha256, want.maxBytes, ctl.signal, () => {
         last = this.#o.now();
+        this.#lastByte.set(k, last);
         onByte();
       });
     } finally {
