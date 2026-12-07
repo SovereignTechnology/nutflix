@@ -391,7 +391,7 @@ mod tests {
             }))
             .unwrap();
         s.reduce(Msg::Up(serde_json::from_value(hello).unwrap()));
-        s.reduce(answer(fake, Call::List(List { rev: None })));
+        s.reduce(answer(fake, Call::List(List::default())));
         s
     }
 
@@ -416,7 +416,13 @@ mod tests {
     fn an_unchanged_list_keeps_the_rows_and_a_change_replaces_them() {
         let mut fake = Fake::new();
         let mut s = listed(&mut fake);
-        s.reduce(answer(&mut fake, Call::List(List { rev: Some(1) })));
+        s.reduce(answer(
+            &mut fake,
+            Call::List(List {
+                rev: Some(1),
+                cursor: None,
+            }),
+        ));
         assert_eq!(s.rows.len(), 4);
         let a = s.rows[1].a.clone();
         let pause = Call::Pause(VideoRef { a: a.clone() });
@@ -425,7 +431,13 @@ mod tests {
         s.reduce(answer(&mut fake, pause));
         assert!(!s.busy(&a));
         assert_eq!(s.notices.back().unwrap().text, "Paused “salt-flats”");
-        s.reduce(answer(&mut fake, Call::List(List { rev: Some(1) })));
+        s.reduce(answer(
+            &mut fake,
+            Call::List(List {
+                rev: Some(1),
+                cursor: None,
+            }),
+        ));
         assert!(s.rows[1].paused && !s.rows[1].downloading());
     }
 
