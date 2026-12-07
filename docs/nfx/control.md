@@ -165,6 +165,9 @@ reports changes. When a request without `cursor` carries the current `rev`, the 
   pages shows in its next pass, and one removed is skipped. Every page carries the `rev`
   it was read at. A client keeps the first page's, so a list that changed while it paged
   is read again on its next pass.
+- A `rev` holds only on the connection that got it. A node that restarts counts again from
+  the start, so a client forgets its `rev` when the connection ends and reads the whole
+  list on its first pass over a new one.
 
 - `state` is one of `resolving`, `fetching`, `seeding`, `unannounced`, `awaiting_relay`,
   `serving`, `deleted`, `failed`. `detail` (at most 200 characters) says why for
@@ -220,17 +223,18 @@ restarts its node with them, and falls back to the old settings if the new ones 
 start. Reply: `{"restarted": true}`. Until the restart is done other methods answer
 `unavailable`.
 
-- `relays`: 1 to 16 URLs. `wss://` only; a host name or a public IP address; no user
-  info, query or fragment; at most 255 characters. `ws://`, `localhost`, and loopback,
-  private, link-local and unique-local addresses are refused: over the socket, a relay
-  URL would otherwise make the node send a request to any address on the local network.
-  A name is checked before the node connects: for a relay set over the socket, the node
-  resolves the name itself for every connection, drops each address that is loopback,
-  private, link-local, shared (100.64.0.0/10) or unique-local, and connects only to an
-  address it kept, with the name still used for TLS. No packet goes to a refused address,
-  and a name that later resolves to a private one is caught too. A node that needs a
-  `ws://` or local relay names it on the command line, which pins it; relays from the
-  command line are not checked.
+- `relays`: 1 to 16 URLs. `wss://` only; a host name or a public IP address; no user info,
+  query or fragment; at most 255 characters. `ws://`, `localhost` and non-public addresses
+  are refused: over the socket, a relay URL would otherwise make the node send a request
+  to any address on this machine or the local network. Non-public means unspecified
+  (`0.0.0.0/8`, `::`), loopback, private, link-local, shared (100.64.0.0/10),
+  unique-local, multicast or broadcast; an IPv4-mapped IPv6 address is judged as its IPv4
+  address. A name is checked before the node connects: for a relay set over the socket,
+  the node resolves the name itself for every connection, drops each non-public address,
+  and connects only to an address it kept, with the name still used for TLS. No packet
+  goes to a refused address, and a name that later resolves to a private one is caught
+  too. A node that needs a `ws://` or local relay names it on the command line, which pins
+  it; relays from the command line are not checked.
 - `iroh_relays`: 0 to 8 URLs, `https://` only, the same rules. iroh resolves and connects
   to these itself, so a name is checked when it is set and each time the node starts; one
   that moves to a private address in between is not caught.

@@ -77,22 +77,28 @@ local to one machine and is not an NFX protocol document. Tracking issue: #135.
 9. **The tray icon is a third program.** `nutflix-tray` owns the icon and is the only one of
    the three that talks to D-Bus. Closing the window ends the window's process; the icon
    stays and starts the window again. Its menu shows numbers only, never a title.
-10. **The window sandboxes itself; the tray helper does not.** At the start of `main`, after
-    it has started any node: not dumpable, `no_new_privs`, and a Landlock ruleset that reads
-    only places the user cannot write (libraries and data under `/usr`, named files under
-    `/etc`, `/dev/dri`, the window's own `/proc` entry) and, on X11 only, the one X
-    authority file. The window reads its own configuration before it sandboxes itself and
-    may then only write there, never read. No key or seed of this user can lie under a read
-    grant wherever `--key` points, short of naming the X authority file itself as the key,
-    so a compromised window cannot read a key or the seed. The window sandboxes itself
-    before it connects to the display, while it is the only thread, so the X authority file
-    is read under the ruleset. No execute, no TCP. The window shows which of these the
-    kernel gave it. Once sandboxed it cannot start a program: a node that stops while the
-    window is open is started by opening the window again. Landlock carries over to every
-    process a sandboxed one starts, and a node or window started under it would be crippled,
-    so the tray helper, which starts the window, takes only not-dumpable and `no_new_privs`.
-    A ruleset would buy it little: it holds a D-Bus session, through which the user's
-    service manager starts any program. The node marks itself not dumpable too.
+10. **The window sandboxes itself; the tray helper does not.** Before it connects to the
+    display, while it is the only thread, the window makes itself not dumpable, sets
+    `no_new_privs`, and applies a Landlock ruleset that reads only places the user cannot
+    write (libraries and data under `/usr`, named files under `/etc`, `/dev/dri`, the
+    window's own `/proc` entry) and, on X11 only, the one X authority file. It reads its own
+    configuration before that and may then only write there, never read. No key or seed of
+    this user can lie under a read grant wherever `--key` points, short of naming the X
+    authority file itself as the key. No execute, no TCP. The window shows which of these
+    the kernel gave it. A sandboxed window cannot start a program, so when no node is
+    running the window comes up unsandboxed with nothing but the offer to start one: it
+    attaches to no node and reads nothing from any network. Once the user starts a node, the
+    window starts itself again, and the new window finds that node and sandboxes itself
+    before it connects to the display. A node that stops while the window is open is started
+    by opening the window again. Before kernel 7.1 Landlock cannot stop a connection to a
+    pathname Unix socket, so there a compromised window can reach the D-Bus session bus and
+    have the user's service manager start an unsandboxed program, which can read the key as
+    any program of the user can: the window keeps the key from a compromised window only
+    from 7.1. Landlock carries over to every process a sandboxed one starts, and a node or
+    window started under it would be crippled, so the tray helper, which starts the window,
+    takes only not-dumpable and `no_new_privs`. A ruleset would buy it little: it holds a
+    D-Bus session, through which the user's service manager starts any program. The node
+    marks itself not dumpable too.
 11. **The wallet is reserved, not built.** When it exists it lives in the node, in the
     locked money crate, and the window sends intents under a `wallet` capability. The
     window may show balances and what was earned and spent, take a deposit, and cash out
@@ -112,7 +118,7 @@ local to one machine and is not an NFX protocol document. Tracking issue: #135.
 |---|---|---|
 | Hostile titles, relays and peers | Forgery (signatures, sha256), markup and links, a video larger than the cap | A relay that withholds events, or learns the node's IP address and what it asks for |
 | Another user of the machine | Everything: the directory, the socket's mode, the uid check | |
-| A compromised window | Reading a key or the seed (where the kernel has Landlock, unless the key is the X authority file itself or a hard link to it); sending money anywhere but the preset target; changing a mint or a limit; pointing the node's Nostr relays at a `ws://` URL or a private address; deleting what the node published | Every request the window may make: add, pause, remove, publish under a creator key the node holds. An iroh relay name that moves to a private address after it was checked |
+| A compromised window | Reading a key or the seed (on a kernel with Landlock's Unix-socket rules, 7.1 or later; unless the key is the X authority file itself or a hard link to it); sending money anywhere but the preset target; changing a mint or a limit; pointing the node's Nostr relays at a `ws://` URL or a private address; deleting what the node published | Every request the window may make: add, pause, remove, publish under a creator key the node holds. An iroh relay name that moves to a private address after it was checked |
 | A compromised node on another machine | Reaching the window's machine: the client caps frames, cleans every string and ignores `wallet` there | Lying about its own state |
 | A program running as the same user | Reading the node's memory | Reading the node's key file (mode 0600, same owner) and using the socket. Out of scope |
 | Supply chain | The window holds no secret, but for an ecash token its user pastes, until it hands it to the node; its own lock file and `deny.toml`; the smallest feature set | The egui and winit tree, and zbus in the tray helper, are trusted code |
@@ -124,7 +130,8 @@ local to one machine and is not an NFX protocol document. Tracking issue: #135.
   rest; today the key file is plaintext with mode 0600.
 - **Linux first.** The socket, the uid check and Landlock are Linux. On a kernel before 7.1
   Landlock cannot stop a connection to a pathname Unix socket or a UDP packet, so the
-  window's sandbox there covers files and TCP. The window names the level it has.
+  window's sandbox there covers files and TCP, and a compromised window can still reach
+  the session bus (decision 10). The window names the level it has.
 - **Screen readers are off by default.** AccessKit's Linux adapter brings a D-Bus
   connection and about sixty crates, three of them unmaintained. A cargo feature turns it
   on. The keyboard works either way.
