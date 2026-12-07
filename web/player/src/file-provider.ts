@@ -117,7 +117,7 @@ export class FileChannelProvider {
   readonly #haves = new Map<string, Have>();
   /** The hash list's rendition ids in its order, once it verified: what a `have`'s indices name. */
   #renditions: readonly string[] = [];
-  /** Peers whose `have` is ignored for the session: it named a rendition, then `missing`. */
+  /** Peers whose `have` is ignored for the session: it named a rendition, then `missing` (not the two-send limit's). */
   readonly #haveIgnored = new Set<string>();
   readonly #busyUntil = new Map<string, number>();
   /** When each peer last sent a byte of any file we asked it for (`now()`). */
@@ -499,6 +499,9 @@ export class FileChannelProvider {
         this.#delivered.add(k);
         return a.bytes;
       case 'missing': {
+        // Once it has sent the file twice on this channel, its `missing` is the limit's (NFX-10
+        // §6.10), which can cross our `cancel`, and says nothing of what the peer holds.
+        if (this.#peers.get(k)?.sentTwice(want.sha256) === true) return null;
         const rendition = want.role === 'playlist' ? (this.#playlistRendition.get(want.sha256) ?? null) : want.role === 'init' ? want.rendition : null;
         const h = this.#named(this.#haves.get(k));
         if (rendition !== null && (h.whole.includes(rendition) || h.part.includes(rendition))) this.#haveIgnored.add(k);

@@ -480,6 +480,38 @@ const all = new Map([
   prov.destroy();
 }
 {
+  // A `missing` from the two-send limit keeps the peer's `have`: two `get`s cancelled while their
+  // first `data` was on its way, then a third, asked before that `data` came, answered `missing`.
+  const prov = new FileChannelProvider({ root, ...fast });
+  const [page, srv] = pair();
+  srv.binaryType = 'arraybuffer';
+  const gets: number[] = [];
+  srv.addEventListener('message', (e) => {
+    const m = fc.decode(new Uint8Array(e.data as ArrayBuffer));
+    if (m.t === 'list') srv.send(fc.encode({ t: 'have', req: m.req, have: { whole: [], part: [1] } }));
+    if (m.t !== 'get') return;
+    gets.push(m.req);
+    if (gets.length < 3) return;
+    for (const r of gets.slice(0, 2)) for (const x of fc.dataMessages(r, init)) srv.send(x);
+    srv.send(fc.encode({ t: 'missing', req: m.req }));
+  });
+  srv.send(fc.encode({ t: 'hello', version: 1, flags: fc.FLAG_FILES }));
+  prov.add('x', page, 'stream');
+  await sleep(5);
+  await prov.haveFromAll(1000, new AbortController().signal);
+  prov.learnHashList(['360p', '480p', '720p'], new Map());
+  for (let i = 0; i < 2; i++) {
+    const ctl = new AbortController();
+    const a = prov.get(want(sha(init), 'init', false, '480p'), checks(sha(init)), ctl.signal);
+    await sleep(5);
+    ctl.abort();
+    await a;
+  }
+  const got = await prov.get(want(sha(init), 'init', false, '480p'), checks(sha(init)), new AbortController().signal);
+  eq('provider: a missing from the two-send limit keeps the have', [got, gets.length, prov.levels(['360p', '480p', '720p'])], [null, 3, { whole: [], part: ['480p'] }]);
+  prov.destroy();
+}
+{
   // A stream-room channel replaces a video-room one, which closes once idle; the sweep closes
   // a video-room channel idle for 30 s.
   const prov = new FileChannelProvider({ root, ...fast });
