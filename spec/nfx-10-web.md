@@ -771,10 +771,11 @@ under which every pair present connects, does not apply in it:
   rendition it offers (§1), and later only when it needs one that no peer it is connected to
   delivers. It offers whatever the order of keys, with at most 3 of its offers pending at
   once, only to present peers that no file channel it holds may serve: it has none open with
-  them, or the one it has carries a `hello` with bit 0 clear (§6.10). A peer it already
-  reaches in a stream room it asks over that connection's file channel while the peer's
-  `hello` there has bit 0 set or has not come yet; when that `hello` has bit 0 clear, it
-  offers to the peer in the video room: a node that would serve the stream room's
+  them, or the one it has carries a `hello` with bit 0 clear (§6.10). For a peer it already
+  reaches in a stream room it waits for the peer's `hello` on that connection's file channel
+  (at most 3 s, §6.10), and neither asks there nor offers to the peer meanwhile; then it asks
+  over that channel when the `hello` has bit 0 set, and offers to the peer in the video room
+  when it has bit 0 clear or never comes: a node that would serve the stream room's
   `<namespace>:<video-id>` for more than one creator answers nothing there, and serves each of
   those videos in its video room, whose ID names the creator.
   It picks among present peers at random: a session key says nothing of who holds what.
