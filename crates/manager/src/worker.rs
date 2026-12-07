@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::proto::{Call, ErrorCode, HelloOk, List, ListOk, MAX_LIST_PAGES};
+use crate::proto::{Call, ErrorCode, HelloOk, List, ListOk, MAX_LIST_PAGES, MAX_LISTED};
 use crate::socket::{self, Error};
 
 /// How often the library is asked for.
@@ -269,9 +269,12 @@ fn ask(
     send: &dyn Fn(Msg) -> bool,
 ) -> Asked {
     let result = match fetch(link, &call) {
-        Ok(value) => {
+        Ok((value, whole)) => {
             if matches!(call, Call::List(_)) {
-                *rev = value.get("rev").and_then(Value::as_u64);
+                // A list read only in part keeps no revision, so the next pass reads it all.
+                *rev = whole
+                    .then(|| value.get("rev").and_then(Value::as_u64))
+                    .flatten();
             }
             Ok(value)
         }
@@ -289,27 +292,30 @@ fn ask(
     }
 }
 
-/// The node's answer to `call`. A `list` page with more after it is followed to the last
-/// page, at most [`MAX_LIST_PAGES`] of them whatever the node sends, and handed on as one
-/// list: the first page's revision, so a list that changed while it was read is read
-/// again next time, and every page's videos.
-fn fetch(link: &mut dyn Link, call: &Call) -> Result<Value, Error> {
+/// The node's answer to `call`, and whether it is whole. A `list` page with more after it
+/// is followed to the last page and handed on as one list: the first page's revision, so a
+/// list that changed while it was read is read again next time, and every page's videos.
+/// A pass stops at [`MAX_LISTED`] videos or [`MAX_LIST_PAGES`] pages, whatever the node
+/// sends; such a list says `truncated` and is not whole.
+fn fetch(link: &mut dyn Link, call: &Call) -> Result<(Value, bool), Error> {
     let first = link.call(call)?;
     if !matches!(call, Call::List(_)) || first.get("next").is_none() {
-        return Ok(first);
+        return Ok((first, true));
     }
-    let mut list: ListOk = serde_json::from_value(first).map_err(|_| Error::Protocol("list"))?;
+    let bad = |_: serde_json::Error| Error::Protocol("list");
+    let mut list: ListOk = serde_json::from_value(first).map_err(bad)?;
     let mut pages = 1;
+    let mut whole = true;
     while let Some(cursor) = list.next.take() {
-        if pages == MAX_LIST_PAGES {
-            list.truncated = true;
+        if pages == MAX_LIST_PAGES || list.videos.as_ref().map_or(0, Vec::len) >= MAX_LISTED {
+            whole = false;
             break;
         }
         let page = link.call(&Call::List(List {
             rev: None,
             cursor: Some(cursor),
         }))?;
-        let page: ListOk = serde_json::from_value(page).map_err(|_| Error::Protocol("list"))?;
+        let page: ListOk = serde_json::from_value(page).map_err(bad)?;
         pages += 1;
         list.videos
             .get_or_insert_with(Vec::new)
@@ -317,7 +323,12 @@ fn fetch(link: &mut dyn Link, call: &Call) -> Result<Value, Error> {
         list.next = page.next;
         list.truncated |= page.truncated;
     }
-    serde_json::to_value(&list).map_err(|_| Error::Protocol("list"))
+    if let Some(videos) = list.videos.as_mut().filter(|v| v.len() > MAX_LISTED) {
+        videos.truncate(MAX_LISTED);
+        whole = false;
+    }
+    list.truncated |= !whole;
+    Ok((serde_json::to_value(&list).map_err(bad)?, whole))
 }
 
 #[cfg(test)]
@@ -463,7 +474,8 @@ mod tests {
     }
 
     /// A node that always says there is one more page.
-    struct Endless(HelloOk, usize);
+    /// A node that always says there is one more page, of `.2` videos.
+    struct Endless(HelloOk, usize, usize);
 
     impl Link for Endless {
         fn hello(&self) -> &HelloOk {
@@ -472,19 +484,52 @@ mod tests {
 
         fn call(&mut self, _: &Call) -> Result<Value, Error> {
             self.1 += 1;
-            Ok(serde_json::json!({"rev": 1, "videos": [], "next": "more"}))
+            let video = |i: usize| {
+                serde_json::json!({"a": format!("v{}-{i}", self.1), "title": "", "state": "seeding",
+                    "paused": false, "reasons": [], "size": 0, "held": 0, "received": 0,
+                    "seeders": 0, "added_at": 0})
+            };
+            let videos: Vec<Value> = (0..self.2).map(video).collect();
+            Ok(serde_json::json!({"rev": 1, "videos": videos, "next": "more"}))
         }
     }
 
+    fn read_from(node: &mut Endless) -> (ListOk, bool) {
+        let (v, whole) = fetch(node, &Call::List(List::default())).unwrap();
+        (serde_json::from_value(v).unwrap(), whole)
+    }
+
     #[test]
-    fn a_node_that_pages_forever_is_read_for_ten_pages_and_no_more() {
-        let mut node = Endless(HelloOk::default(), 0);
-        let call = Call::List(List::default());
-        let v = fetch(&mut node, &call).unwrap();
-        let list: ListOk = serde_json::from_value(v).unwrap();
+    fn a_node_that_pages_forever_is_read_for_so_many_pages_and_no_more() {
+        let mut node = Endless(HelloOk::default(), 0, 0);
+        let (list, whole) = read_from(&mut node);
         assert_eq!(node.1, MAX_LIST_PAGES);
-        assert!(list.truncated);
+        assert!(list.truncated && !whole);
         assert_eq!(list.next, None);
+    }
+
+    #[test]
+    fn a_pass_stops_at_the_most_videos_a_list_holds() {
+        let mut node = Endless(HelloOk::default(), 0, 100);
+        let (list, whole) = read_from(&mut node);
+        assert_eq!(list.videos.map(|v| v.len()), Some(MAX_LISTED));
+        assert_eq!(node.1, MAX_LISTED / 100);
+        assert!(list.truncated && !whole);
+    }
+
+    #[test]
+    fn a_list_read_only_in_part_keeps_no_revision() {
+        let mut node = Endless(HelloOk::default(), 0, 0);
+        let mut rev = Some(7);
+        let asked = ask(
+            &mut node,
+            Call::List(List::default()),
+            true,
+            &mut rev,
+            &|_| true,
+        );
+        assert!(matches!(asked, Asked::Answered));
+        assert_eq!(rev, None);
     }
 
     #[test]
