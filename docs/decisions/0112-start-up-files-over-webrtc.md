@@ -158,9 +158,10 @@ checks.
    while its peer is connected, and video-room connections close when idle, so before it picks again
    a page offers to more of the video room, as when it wants a file, and asks each new peer `list`.
    A rendition the viewer picked is waited for. A peer whose `have` names a rendition and then
-   answers `missing` for its playlist or init has its `have` ignored for the session. A node usually
-   holds its renditions whole; a page holds what it has watched, in part, unless it keeps the video
-   whole.
+   answers `missing` for its playlist or init has its `have` ignored for the session, unless the
+   page had already counted two sends of that file from that peer on the channel: that `missing` is
+   the two-send limit's (point 2) and says nothing of what the peer holds. A node usually holds its
+   renditions whole; a page holds what it has watched, in part, unless it keeps the video whole.
 4. **Bootstrap with only the manifest**, for a page that asks peers first or only (point 5; a page
    that asks an origin first starts from it as today): join the video room and offer to the peers
    met; `get` the hash list from one, hedge to another after 2 s; verify it; `list` the peers; `get`
@@ -195,17 +196,18 @@ checks.
    0114): never the one a seeder sends to relays on its own networks, nor any beacon, the server's
    own included, naming anything but public unicast addresses, as NFX-03 §4 keeps them off a beacon
    for public relays (a 6to4 or other address embedding a private one included), in `iroh` and
-   `stun` endpoints and as the host of an `https` endpoint; such a beacon is left out whole, never
-   changed. A reader accepts one that passes NFX-03 at its clock, names the video it plays in `a`,
-   and is dated at most 30 s ahead; it keeps the newest per signer and drops it at `expiration`. It
-   trusts it as NFX-17 §§4.1-4.2 trust a beacon that arrived in a tell: **the creator's own beacon
-   (signer = the creator in `a` = the manifest's author) is tier 1 wherever it came from**, so its
-   `stun` endpoint counts (NFX-10 §1 rule 3); a key with a positive trusted score (NFX-16 §4) is
-   tier 2; any other key is a pool entry: `https` endpoints only, no weight, no STUN server. The
-   manifest names no seeders, and this does not add a tag that would make it. A peer re-serves only
-   the exact event it received, verified and live, never re-signed. A page re-serves those of keys
-   in tiers 1 and 2, and of keys whose beacon it got from a peer that then delivered it a file that
-   verified. Presence cannot carry beacons: readers drop a presence whose content is not empty
+   `stun` endpoints and as the host of an `https` endpoint written as an address (a host name is not
+   filtered); such a beacon is left out whole, never changed. A reader accepts one that passes
+   NFX-03 at its clock, names the video it plays in `a`, and is dated at most 30 s ahead; it keeps
+   the newest per signer and drops it at `expiration`. It trusts it as NFX-17 §§4.1-4.2 trust a
+   beacon that arrived in a tell: **the creator's own beacon (signer = the creator in `a` = the
+   manifest's author) is tier 1 wherever it came from**, so its `stun` endpoint counts (NFX-10 §1
+   rule 3); a key with a positive trusted score (NFX-16 §4) is tier 2; any other key is a pool
+   entry: `https` endpoints only, no weight, no STUN server. The manifest names no seeders, and this
+   does not add a tag that would make it. A peer re-serves only the exact event it received,
+   verified and live, never re-signed. A page re-serves those of keys in tiers 1 and 2, and of keys
+   whose beacon it got from a peer that then delivered it a file that verified. Presence cannot
+   carry beacons: readers drop a presence whose content is not empty
    (`crates/nfx-proto/src/signal.rs:472-474`), and NIP-DC defines it so.
 8. **Sources in tiers.** The web library's `SessionSources.get`
    (`web/player/src/session-sources.ts`) asks its tiers in order, the next only when the one before
