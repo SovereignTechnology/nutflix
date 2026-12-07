@@ -59,7 +59,7 @@ frozen before 0.10.0 (NFX-01 to NFX-06 were, until 2026-11-27); the status of ev
 | `crates/nfx-media` | NFX-05 packaging (ladder planning, CMAF output, content addressing); ships the `nutflix-package` binary |
 | `crates/nfx-wasm` | `nfx-proto` for browsers: verifies manifests, beacons, hash lists and files from JS |
 | `crates/nutflixd` | The headless node: `key`, `publish`, `delete`, `run` and `stun` |
-| `crates/desktop` | Tauri 2 desktop viewer on top of the `nutflixd` daemon; its own Cargo workspace, sharing is opt-in |
+| `crates/desktop` | Tauri 2 desktop viewer on top of the `nutflixd` daemon; its own Cargo workspace; keeps and seeds what it plays for a minute, on by default with a notice and an off switch (NFX-18) |
 | `crates/spikes` | Spike code and tools (`s1-iroh`, `s2-tauri`, `s5-hyperdht`, `s6-spilman`, `nfx-verify-store`), each its own workspace |
 | `crates/ci` | `check.sh`, the lock scripts and the dormant GitLab CI definition (the live one is `.github/workflows/ci.yml`) |
 | `crates/nfx-pay-wire`, `crates/nfx-pay` | The pay/1 wire and the open-mode payment contracts (NFX-07), with a mock engine and the adversary suite. **Locked**: see below |

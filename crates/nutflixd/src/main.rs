@@ -634,6 +634,7 @@ async fn run(args: &[String]) -> Result<()> {
         internal_origin: false,
         // `run` seeds only what `--seed` names, and a seeder may use the portmapper.
         seed_watched: false,
+        keep_on_request: false,
         no_portmapper: false,
         // An operator's seeder tells relays on its own networks what it has; any other relay
         // hears only public addresses and `--iroh-external` (nfx_node::relay_class), unless
