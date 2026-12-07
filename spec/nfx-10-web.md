@@ -1006,28 +1006,31 @@ gone, played from its viewers), or the peers that name one answered `busy` or fa
 throughout. Which segments each peer holds then comes from p2p-media-loader's announcements
 in the stream room, and a segment no peer holds is waited for, or rescued where the page may
 (below). A `have` is a claim, and the segments may still not come. A page that takes segments
-from peers only (a page with no origin always does) and that has waited 15 s for the segment
-playback needs next, with no byte of that segment from a peer meanwhile (bytes of segments
-after it, fetched ahead, do not count), sets aside the rendition it waits for and picks its
-levels again by the rules above among the others, then plays on from where it waited. So the
+from peers only (a page with no origin always does) and whose playback has stood still for 15
+s waiting for one segment, the one it needs next, whatever bytes of it or of later segments
+peers send meanwhile (a peer that sends it too slowly to keep playback going is no better
+than one that sends nothing), sets aside the rendition it waits for and picks its levels
+again by the rules above among the others, then plays on from where it waited. So the
 renditions named in `part` get their turn when no other named in `whole` verifies. A page
 sets each rendition aside at most once in a session. When no other verifies, it offers again
 all it had set aside, and from then on it sets none aside but keeps choosing: it offers every
 allowed rendition that a connected peer's `have` names, in `whole` or in `part`, once that
 rendition's media playlist and init have verified, including those named by peers that join
-later. After each further 15 s with no byte from a peer of the segment playback needs next,
-it picks its levels again by that rule and moves playback to the offered rendition it has
-waited for least recently (one it has not waited for since the restore first), so a rendition
-that stalls is never kept while another verified one is offered. A `have` counts only while
-its peer is connected, and a video-room connection closes once idle (§6.9), so before it
-picks its levels again a page offers to more peers of the video room, as when it wants a file
-(§6.9, joining it again if it left), and asks each new peer `list`: a peer whose connection
-has closed can name its renditions again. It waits for a rendition its viewer picked. A peer
-whose `have` names a rendition and then answers `missing` for its playlist or init has its
-`have` ignored for the rest of the session, unless the page had already counted two sends of
-that file from that peer on the channel: that `missing` is the limit's (above) and says
-nothing of what the peer holds. A `have` orders peers and selects levels; it never makes a
-page trust a byte.
+later. After each further 15 s that playback stands still waiting for one segment, it picks
+its levels again by that rule and moves playback to the offered rendition it has waited for
+least recently (one it has not waited for since the restore first), so a rendition that
+stalls is never kept while another verified one is offered. When no connected peer names an
+allowed rendition whose playlist and init have verified, it keeps its levels and playback
+where they are, and picks again after the next 15 s, by which time it has offered to more
+peers (below). A `have` counts only while its peer is connected, and a video-room connection
+closes once idle (§6.9), so before it picks its levels again a page offers to more peers of
+the video room, as when it wants a file (§6.9, joining it again if it left), and asks each
+new peer `list`: a peer whose connection has closed can name its renditions again. It waits
+for a rendition its viewer picked. A peer whose `have` names a rendition and then answers
+`missing` for its playlist or init has its `have` ignored for the rest of the session, unless
+the page had already counted two sends of that file from that peer on the channel: that
+`missing` is the limit's (above) and says nothing of what the peer holds. A `have` orders
+peers and selects levels; it never makes a page trust a byte.
 
 **Starting from a manifest.** A page that holds a video's signed manifest, verified (NFX-02
 §4), signals over Nostr, and asks peers first or only for its files (§1; a page with no origin
