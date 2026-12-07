@@ -55,8 +55,7 @@ OpenSSH sets the socket's mode, not the directory's.
 - The node finishes a request it has started even if the connection ends first. A
   `publish` copies and hashes the whole package and can take minutes: a client gives it
   as long as it needs, and one that stopped waiting or lost the connection reads the
-  outcome back. A finished `publish` shows in `list` with the reason `published`; one that
-  failed leaves nothing, and its cause is on the node's stderr.
+  outcome with `publish.status` (§4.9).
 - More than 20 requests in one second on a connection: `rate_limited`.
 
 ## 3. Requests and replies
@@ -87,7 +86,7 @@ OpenSSH sets the socket's mode, not the directory's.
 | `unknown_method` | The node does not have this method |
 | `unsupported_version` | `hello` named a `proto` the node does not speak |
 | `not_found` | No such video, key or page |
-| `conflict` | Already so: the video is already held, already paused, and so on |
+| `conflict` | Already so: the video is already held, already paused, a `publish` is running, and so on |
 | `invalid` | A value was refused (an address, a relay URL, an npub, a path, a length) |
 | `pinned` | The setting is fixed by the node's command line |
 | `over_cap` | Adding this would pass the storage cap |
@@ -121,8 +120,9 @@ there is one. Never a key, never a peer's address, never a path.
   without a key leaves it out, and has no `library`, `lookup` or `publish`.
 - `caps` names what this node offers. A client uses a method only when its capability is
   listed: `library` (`status`, `list`, `sources`, `routes`, `add`, `pause`, `resume`,
-  `remove`), `lookup`, `publish` (`keys`, `key.create`, `publish`), `settings`
-  (`settings.get`, `settings.set`), `shutdown`. `wallet` is reserved (§6).
+  `remove`), `lookup`, `publish` (`keys`, `key.create`, `publish`,
+  `publish.status`), `settings` (`settings.get`, `settings.set`), `shutdown`. `wallet` is
+  reserved (§6).
 - `pinned` names the settings the command line fixed.
 - `namespaces` are the namespaces of the videos the node holds, most used first; a client
   offers the first as the default for `lookup`.
@@ -301,7 +301,7 @@ deleted over the socket, whatever reasons the video has now: that copy may be th
 one, and removing a video and adding it again does not lift the refusal. (`nutflixd` on a
 terminal can still delete them.)
 
-### 4.9 `keys` (read), `key.create` and `publish` (change)
+### 4.9 `keys` and `publish.status` (read), `key.create` and `publish` (change)
 
 - `keys`: no parameters. Reply `{"keys": ["npub1…"]}`: the creator keys in the node's
   key directory (`<state>/creator-keys/`, mode 0700; each file 0600).
@@ -326,11 +326,30 @@ terminal can still delete them.)
   these: `invalid`, and nothing is kept. It then signs the manifest with the named key,
   publishes it to its relays, and seeds the video with the reason `published`. Reply:
   `{"a": "38504:…", "relays": 3}`. No relay took it: `unavailable`, and nothing is kept.
+  The node runs one `publish` at a time; a second while one runs: `conflict`.
 
   `title` 1 to 200 characters; `description` at most 10000; `alt` at most 1000; at most
   16 tags of at most 64 characters.
 
   Withdrawing a video (NFX-02 §6) is not on the socket: `nutflixd delete` on a terminal.
+
+- `publish.status`: no parameters. It reports the `publish` that is running, or else the
+  last one that finished since the node started, by the `package` it was given:
+
+```json
+{"running": true, "package": "/home/me/videos/bunny.pkg"}
+{"running": false, "package": "/home/me/videos/bunny.pkg", "a": "38504:…", "relays": 3}
+{"running": false, "package": "/home/me/videos/bunny.pkg", "error": "invalid", "field": "package"}
+{"running": false}
+```
+
+  `a` and `relays` are what the `publish` replied; `error` and `field` are the error it
+  answered. A client that lost a `publish` reply asks at most once a second until
+  `running` is false. Its own `package` then gives the outcome. `{"running": false}`, or
+  another package, means the node restarted or another client published since: the
+  client looks in `list` for a video with the reason `published` under that key that its
+  last pass before the `publish` did not show, and when there is none it tells its user
+  the outcome is not known and the cause, if any, is on the node's stderr.
 
 ### 4.10 `shutdown` (destructive)
 
