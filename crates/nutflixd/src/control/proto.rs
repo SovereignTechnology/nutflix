@@ -28,8 +28,13 @@ pub const FRAME_SECS: u64 = 10;
 pub const MAX_PER_SEC: u32 = 20;
 /// The least time between two `settings.set`.
 pub const SETTINGS_EVERY_SECS: u64 = 10;
-/// Videos one `list` reports.
+/// Videos `list` reports in all, over its pages.
 pub const MAX_LISTED: usize = 1000;
+/// Videos one `list` page reports at most. A node sends fewer when one more would take the
+/// reply past [`MAX_FRAME`].
+pub const LIST_PAGE: usize = 100;
+/// Pages a client reads in one pass of `list`, whatever a node sends.
+pub const MAX_LIST_PAGES: usize = MAX_LISTED / LIST_PAGE;
 /// Videos one `lookup` page reports.
 pub const LOOKUP_PAGE: usize = 100;
 /// Creator keys a node holds.
@@ -509,14 +514,15 @@ impl Call {
                     None => Ok(()),
                 }
             }
+            Self::List(p) => match &p.cursor {
+                Some(c) => chars("cursor", c, 1, limit::CURSOR),
+                None => Ok(()),
+            },
             Self::SettingsSet(p) => p.settings.check(),
             Self::Publish(p) => p.check(),
-            Self::List(_)
-            | Self::Status
-            | Self::SettingsGet
-            | Self::Keys
-            | Self::KeyCreate
-            | Self::Shutdown => Ok(()),
+            Self::Status | Self::SettingsGet | Self::Keys | Self::KeyCreate | Self::Shutdown => {
+                Ok(())
+            }
         }
     }
 }
@@ -604,11 +610,14 @@ pub struct StatusOk {
 }
 
 /// `list`: with the revision the client holds, an unchanged list costs one small reply.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+/// With `cursor`, a page's `next`, the page after that one.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct List {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rev: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
 }
 
 /// What `list` answers. With `unchanged` nothing else is set.
@@ -623,7 +632,11 @@ pub struct ListOk {
     pub cap_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub videos: Option<Vec<Video>>,
-    /// The node holds more than [`MAX_LISTED`] videos and reported the newest.
+    /// The cursor of the next page; absent on the last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+    /// The node holds more than [`MAX_LISTED`] videos and reported the newest (on the last
+    /// page).
     #[serde(default, skip_serializing_if = "is_false")]
     pub truncated: bool,
 }

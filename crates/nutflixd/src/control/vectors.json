@@ -67,6 +67,18 @@
       }
     },
     {
+      "name": "list, the page after a cursor",
+      "class": "read",
+      "cap": "library",
+      "json": {
+        "id": 1,
+        "method": "list",
+        "params": {
+          "cursor": "1795800000:big-buck-bunny"
+        }
+      }
+    },
+    {
       "name": "sources",
       "class": "read",
       "cap": "library",
@@ -411,6 +423,35 @@
               "added_at": 1795800100
             }
           ]
+        }
+      }
+    },
+    {
+      "name": "list, a page with more after it",
+      "of": "list",
+      "json": {
+        "id": 8,
+        "result": {
+          "rev": 42,
+          "held_bytes": 48318382080,
+          "cap_bytes": 107374182400,
+          "videos": [
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:big-buck-bunny",
+              "title": "Big Buck Bunny",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800000
+            }
+          ],
+          "next": "1795800000:big-buck-bunny"
         }
       }
     },
@@ -1198,6 +1239,18 @@
         "params": {
           "npub": "npub1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq",
           "namespace": ""
+        }
+      }
+    },
+    {
+      "name": "an empty list cursor",
+      "code": "invalid",
+      "field": "cursor",
+      "json": {
+        "id": 1,
+        "method": "list",
+        "params": {
+          "cursor": ""
         }
       }
     },
