@@ -121,14 +121,19 @@ checks.
    - **Limits**: at most 8 open requests per channel in each direction, counted by each side from
      send (or arrival) to the last answer or `cancel`, so requests that cross never add up; each
      file sent at most twice per channel, a `get` counting from its first `data`, so one cancelled
-     or refused before its turn costs nothing. A node charges file requests to the budget its
-     segment requests use per connection (burst 60, then 20 per second; over it the connection is
-     dropped: `rtc_serve.rs:41-42, 395`), counts their queued bytes in the same 16 MiB
-     (`rtc_serve.rs:35`), and answers `busy` over its global budget (`rtc_serve.rs:43-44, 405`). The
-     web library: burst 30, then 10 per second, per connection.
+     or refused before its turn costs nothing. A file sent twice is unavailable from that peer while
+     the channel lasts: the requester counts the `get`s of it whose first `data` came and asks that
+     peer no more for it there, but other peers; a new connection to it, once this one has closed
+     (an idle video-room connection after 20 s), counts afresh, so retries never keep a connection
+     open. A node charges file requests to the budget its segment requests use per connection (burst
+     60, then 20 per second; over it the connection is dropped: `rtc_serve.rs:41-42, 395`), counts
+     their queued bytes in the same 16 MiB (`rtc_serve.rs:35`), and answers `busy` over its global
+     budget (`rtc_serve.rs:43-44, 405`). The web library: burst 30, then 10 per second, per
+     connection.
    - **Choosing peers** follows NFX-17 §4.3 as for sources: one peer's bytes per file, give up after
      4 s without a byte from the peer on the channel, of any file (a `get` queued behind another is
-     waiting, not stalled) or below the floor, a hedge to a second peer after 2 s without a byte (at
+     waiting, not stalled) or below the floor (sending `cancel` for each request it gives up on, so
+     none keeps holding an open-request slot), a hedge to a second peer after 2 s without a byte (at
      most 3 at once), move on after `missing` or `busy`. Peers that delivered a verified file come
      first, then those whose `have` names the file's rendition, then the rest at random.
 3. **`have` replaces the origin probe.** A page looks only at the renditions it may offer (its
@@ -183,22 +188,23 @@ checks.
    under `.invalid` (RFC 6761) that is never fetched, since every load goes through the session's
    sources. A new option `serveFiles` (default true) turns serving start-up files and staying in the
    video room off.
-7. **Beacons over the file channel.** A server MAY answer `beacons` with its own newest public beacon
-   of the video, if it has one, exactly as it signed it, and with others it holds: at most 4 in all,
-   its own first, then the creator's. Only public beacons travel there (decision record 0114): never
-   the one a seeder sends to relays on its own networks, nor another signer's naming a loopback,
-   private, shared, link-local or unique-local address; such a beacon is left out whole, never
-   changed. A reader accepts one that passes NFX-03 at its clock, names the video it
-   plays in `a`, and is dated at most 30 s ahead; it keeps the newest per signer and drops it at
-   `expiration`. It trusts it as NFX-17 §§4.1-4.2 trust a beacon that arrived in a tell: **the
-   creator's own beacon (signer = the creator in `a` = the manifest's author) is tier 1 wherever it
-   came from**, so its `stun` endpoint counts (NFX-10 §1 rule 3); a key with a positive trusted score
-   (NFX-16 §4) is tier 2; any other key is a pool entry: `https` endpoints only, no weight, no STUN
-   server. The manifest names no seeders, and this does not add a tag that would make it. A peer
-   re-serves only the exact event it received, verified and live, never re-signed. A page re-serves
-   those of keys in tiers 1 and 2, and of keys whose beacon it got from a peer that then delivered it
-   a file that verified. Presence cannot carry beacons: readers drop a presence whose content is not
-   empty (`crates/nfx-proto/src/signal.rs:472-474`), and NIP-DC defines it so.
+7. **Beacons over the file channel.** A server MAY answer `beacons` with its own newest public
+   beacon of the video, if it has one, exactly as it signed it, and with others it holds: at most 4
+   in all, its own first, then the creator's. Only public beacons travel there (decision record
+   0114): never the one a seeder sends to relays on its own networks, nor another signer's naming
+   anything but public unicast addresses, as NFX-03 §4 keeps them off a beacon for public relays (a
+   6to4 or other address embedding a private one included); such a beacon is left out whole, never
+   changed. A reader accepts one that passes NFX-03 at its clock, names the video it plays in `a`,
+   and is dated at most 30 s ahead; it keeps the newest per signer and drops it at `expiration`. It
+   trusts it as NFX-17 §§4.1-4.2 trust a beacon that arrived in a tell: **the creator's own beacon
+   (signer = the creator in `a` = the manifest's author) is tier 1 wherever it came from**, so its
+   `stun` endpoint counts (NFX-10 §1 rule 3); a key with a positive trusted score (NFX-16 §4) is
+   tier 2; any other key is a pool entry: `https` endpoints only, no weight, no STUN server. The
+   manifest names no seeders, and this does not add a tag that would make it. A peer re-serves only
+   the exact event it received, verified and live, never re-signed. A page re-serves those of keys
+   in tiers 1 and 2, and of keys whose beacon it got from a peer that then delivered it a file that
+   verified. Presence cannot carry beacons: readers drop a presence whose content is not empty
+   (`crates/nfx-proto/src/signal.rs:472-474`), and NIP-DC defines it so.
 8. **Sources in tiers.** The web library's `SessionSources.get`
    (`web/player/src/session-sources.ts`) asks its tiers in order, the next only when the one before
    did not give the file. The tiers are the keep store (NFX-10 §7.3, decision 0110), the file channel and

@@ -133,8 +133,9 @@ ignore tags they do not know (NFX-01 §4). No payments, no media.
    outside beacons, such as a page's own origin, holds every rendition unless the client
    knows otherwise. A peer a web page reaches over the file channel holds the renditions its
    `have` names whole, and those it names in part, which the page selects only as NFX-10
-   §6.10 "Which levels" allows (when none named whole has verified, and once it has restored
-   the renditions it set aside).
+   §6.10 "Which levels" allows: before it restores the renditions it set aside, a rendition
+   named in part only when no allowed rendition named whole has verified; after the restore,
+   one named in part once it verifies, whether or not one named whole has verified.
    - A client MUST NOT select a rendition that no reachable source holds.
    - Among the renditions its bandwidth allows, it SHOULD prefer the one held by the most
      seeders. It counts seeders by distinct beacon key (`pubkey`), each by its newest live

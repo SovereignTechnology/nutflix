@@ -65,16 +65,18 @@ through WebRTC and plain HTTPS. The key design point: **the files are identical*
   source it can reach holds (NFX-03 §5): an origin's `https` endpoint names its renditions, a
   bridge's `webrtc` endpoint its swarms, and a peer's `have` on the file channel the
   renditions it holds whole and those it holds in part, which a page offers only as §6.10
-  "Which levels" allows (when no rendition held whole has verified, and once it has restored
-  the renditions it set aside); an origin the page is configured with holds every rendition
-  unless the page knows otherwise. A page that takes its files from peers first offers the
-  renditions peers hold, each only once its media playlist and init have verified, and turns
-  to its origins' only when no peer confirms one in time (§6.10). Levels map to renditions by
-  playlist content name (§2). A page MAY narrow them further, to renditions of its choosing
-  in its order of preference, but never to a level no source holds, whole or in part, and ABR
-  then picks freely among the levels left: a rendition no source the page can reach holds
-  would only fail. When it ranks renditions by how many seeders hold them (NFX-03 §5), it MAY
-  count `iroh` tickets as well, since those seeders feed bridges and pull-through origins.
+  "Which levels" allows (before it restores the renditions it set aside, one held in part
+  only when no allowed rendition held whole has verified; after the restore, one held in part
+  once it verifies, whether or not one held whole has verified); an origin the page is
+  configured with holds every rendition unless the page knows otherwise. A page that takes
+  its files from peers first offers the renditions peers hold, each only once its media
+  playlist and init have verified, and turns to its origins' only when no peer confirms one
+  in time (§6.10). Levels map to renditions by playlist content name (§2). A page MAY narrow
+  them further, to renditions of its choosing in its order of preference, but never to a
+  level no source holds, whole or in part, and ABR then picks freely among the levels left: a
+  rendition no source the page can reach holds would only fail. When it ranks renditions by
+  how many seeders hold them (NFX-03 §5), it MAY count `iroh` tickets as well, since those
+  seeders feed bridges and pull-through origins.
 - **A STUN service announcement.** Whoever runs a STUN server as above (Binding only, no
   authentication) MAY announce it to the networks it serves without seeding anything, with
   an addressable event of kind **33478** (NFX-11 §1) signed by its own key:
@@ -963,23 +965,30 @@ serves from its store, which verifies on read, as it does segments.
   on a channel, so a peer cannot turn small requests into repeated large uploads: a `get`
   counts once the server sends its first `data`, so one cancelled, or answered `missing` or
   `busy`, before its turn costs nothing, and a `get` for a file already sent twice there is
-  answered `missing`. A node charges the budget its segment requests already use: requests on
-  both channels of a connection stay within 60 at once and then 20 a second, a connection
-  over it is dropped, and the bytes queued on both channels together stay within 16 MiB. Over
-  its budget for all connections, a node answers `busy`. The reference library allows 30 at
-  once and then 10 a second per connection, and closes the file channel of a peer over it.
+  answered `missing`. Such a file is unavailable from that peer while the channel lasts: a
+  requester counts the `get`s of a file whose first `data` came on a channel, and after two
+  it asks that peer for that file no more there, but looks for it elsewhere (below). A new
+  connection to that peer, once this one has closed (an idle video-room connection closes
+  after 20 s, §6.9), opens a channel with a count of its own, so the limit bounds the uploads
+  of a file per connection and never keeps a connection open with retries. A node charges the
+  budget its segment requests already use: requests on both channels of a connection stay
+  within 60 at once and then 20 a second, a connection over it is dropped, and the bytes
+  queued on both channels together stay within 16 MiB. Over its budget for all connections, a
+  node answers `busy`. The reference library allows 30 at once and then 10 a second per
+  connection, and closes the file channel of a peer over it.
 
 **Choosing peers.** A requester asks one peer at a time for a file and builds the file from
 that peer's bytes only, as NFX-17 §4.3 says of sources: it gives up on a peer for a file when
 4 s pass with no byte from that peer on the channel, of any file (a server sends one file at
 a time, in the order asked, so a `get` queued behind another is waiting, not stalled), or
-when the peer sends below that section's floor; it joins a request that has had no byte for
-2 s with one to another peer, at most 3 at once; and it moves on after `missing`, or after
-`busy` (asking that peer again no sooner than 5 s later). It asks first the peers that have
-delivered it a file that verified, then, for a rendition's playlist or init, the peers whose
-`have` names the rendition, then the rest at random. When every connected peer has failed a
-file, it offers to more peers of the video room (§6.9) and waits for a new peer or 10 s,
-whichever comes first, before it tries again.
+when the peer sends below that section's floor, and sends `cancel` for each request it gives
+up on, so none keeps holding one of its 8 open requests there; it joins a request that has
+had no byte for 2 s with one to another peer, at most 3 at once; and it moves on after
+`missing`, or after `busy` (asking that peer again no sooner than 5 s later). It asks first
+the peers that have delivered it a file that verified, then, for a rendition's playlist or
+init, the peers whose `have` names the rendition, then the rest at random. When every
+connected peer has failed a file, it offers to more peers of the video room (§6.9) and waits
+for a new peer or 10 s, whichever comes first, before it tries again.
 
 **Which levels.** `have` does for peers what an `https` endpoint's `renditions` and an
 origin's answers do for origins (§1, NFX-03 §5). A page looks only at the renditions it
@@ -1055,9 +1064,11 @@ creator's. Only public beacons travel here, since a peer of the video room may b
 a gossip envelope's reader may (decision record 0114, point 4): a server's own is the beacon
 it sends to relays it reaches at a public address, never the one for relays on its own
 networks (NFX-03 §4), and it serves another signer's only when none of its endpoints names an
-address that 0114 keeps to a seeder's own networks (loopback, private, shared, link-local or
-unique-local, in an `iroh` endpoint's `addrs` or tickets or a `stun` endpoint's `addrs`). It
-leaves out such a beacon whole, never changing one. A reader:
+address that NFX-03 §4 keeps off a beacon for public relays: anything but a public unicast
+address (private, shared, loopback, link-local, unique-local, documentation or another
+special-purpose address, a 6to4 or other address that embeds one included), in an `iroh`
+endpoint's `addrs` or tickets or a `stun` endpoint's `addrs`. It leaves out such a beacon
+whole, never changing one. A reader:
 
 - takes an event only if it passes every NFX-03 check at the reader's clock, its `a` is the
   address of the video the reader plays (so its creator is the manifest's author), and its
@@ -1332,16 +1343,16 @@ and, where the session asks origins, over HTTP (§1).
   messages of at most 16 KiB and never past the peer's `max-message-size`; start-up files
   only, never segments, each capped and verified as over HTTPS; at most 8 open requests in
   each direction and 256 KiB queued per channel; a file sent at most twice per channel,
-  counted from its first `data`; a `get` queued behind another is waiting, not stalled; a
-  node's file requests share its segment budget. `have` replaces the origin probe for the
-  levels a page offers, renditions held in part as §6.10 "Which levels" allows. A server
-  may also serve signed beacons, public ones only (decision record 0114), which readers trust
-  as they trust a tell's. §1: a file comes from an origin or
-  from peers, at the player's choice, and an origin is optional; start-up files are verified
-  the same way over either and never travel over p2p-media-loader. §§2, 6, 6.1, 6.6, 6.7 and
-  6.8 follow; §6.5's one negotiation per peer gains its one exception, a video room's glare;
-  §7.3's tiers are those of start-up files, and a segment stays p2p-media-loader's. (Was: the
-  hash list, playlists and init segments came from an origin only, and rooms needed the hash
-  list.) New vectors `file-channel.json` and
-  `file-channel-invalid.json`, and `mesh-signal.json` gains `video_rooms`, all pending until
-  the reference implementation adds them. NFX-05 §§2 and 6 are amended in place to match.
+  counted from its first `data`, then unavailable from that peer there; a `get` queued behind
+  another is waiting, not stalled; a node's file requests share its segment budget. `have`
+  replaces the origin probe for the levels a page offers, renditions held in part as §6.10
+  "Which levels" allows. A server may also serve signed beacons, public ones only (decision
+  record 0114), which readers trust as they trust a tell's. §1: a file comes from an origin
+  or from peers, at the player's choice, and an origin is optional; start-up files are
+  verified the same way over either and never travel over p2p-media-loader. §§2, 6, 6.1, 6.6,
+  6.7 and 6.8 follow; §6.5's one negotiation per peer gains its one exception, a video room's
+  glare; §7.3's tiers are those of start-up files, and a segment stays p2p-media-loader's.
+  (Was: the hash list, playlists and init segments came from an origin only, and rooms needed
+  the hash list.) New vectors `file-channel.json` and `file-channel-invalid.json`, and
+  `mesh-signal.json` gains `video_rooms`, all pending until the reference implementation adds
+  them. NFX-05 §§2 and 6 are amended in place to match.
