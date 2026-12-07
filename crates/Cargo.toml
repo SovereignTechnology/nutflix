@@ -54,3 +54,7 @@ all = { level = "warn", priority = -1 }
 # panic, never silently free or jam the global cap (M2.0 third audit).
 [profile.release]
 overflow-checks = true
+# One codegen unit per crate, so two builds of one commit make the same bytes. With the default
+# (16 units with thin local LTO), rustc 1.98.0 built nfx-proto two ways in 8 builds of the
+# same source (NFX 0.1.4's release draft and its rebuild differed); with 1 unit, 8 of 8 matched.
+codegen-units = 1
