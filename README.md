@@ -15,19 +15,21 @@ are specified as drafts.
 **Names:** `nutflixd` was `nfxd` and `nutflix-package` was `nfx-package` until 2026-11-26, and
 this repository was `nfx` on GitHub (on Nostr its identifier still is); the protocol is still NFX.
 Releases up to 0.1.4 carry the old binary names with the same commands and flags, so with one of
-those read `nfxd` for `nutflixd` and `nfx-package` for `nutflix-package`. From 0.1.5 a release's
+those read `nfxd` for `nutflixd` and `nfx-package` for `nutflix-package`. From 0.2.0 a release's
 tarball is `nutflixd-<version>-linux-x64.tar.gz` and its signed release notice carries
 `d` = `nutflixd`; up to 0.1.4 they are
 `nfx-<version>-linux-x64.tar.gz` and `d` = `nfx`. Records written before the change (reviews,
 decision records, release notes, spikes) keep the old names.
 
-**Status (2026-12-01):** NFX 0.1.4 is the latest release, cut on 2026-12-01 at `78eb6a8`. A release is a
-prebuilt node and packager for linux-x64 on the
-[Releases page](https://github.com/SovereignTechnology/nutflix/releases), free video only
-([release notes](docs/nfx/releases/v0.1.4.md); it includes [0.1.3](docs/nfx/releases/v0.1.3.md), which was not
-published on its own; earlier:
-[0.1.2](docs/nfx/releases/v0.1.2.md), [0.1.1](docs/nfx/releases/v0.1.1.md),
-[0.1.0](docs/nfx/releases/v0.1.0.md)). This tree is 0.1.4 plus what has merged since. `nutflixd` serves
+**Status (2026-12-06):** NFX 0.1.4 is tagged at `78eb6a8` but was not published: its release draft and a
+rebuild of the same commit gave two different binaries. 0.1.5 is the 0.1.4 changes, built reproducibly (one codegen unit per
+crate, [notes](docs/nfx/releases/v0.1.5.md)); until it is on the
+[Releases page](https://github.com/SovereignTechnology/nutflix/releases), the newest published release is
+[0.1.2](docs/nfx/releases/v0.1.2.md). A release is a prebuilt node and packager for linux-x64, free video only
+([0.1.4 notes](docs/nfx/releases/v0.1.4.md); it includes [0.1.3](docs/nfx/releases/v0.1.3.md), which was not
+published on its own; earlier: [0.1.1](docs/nfx/releases/v0.1.1.md),
+[0.1.0](docs/nfx/releases/v0.1.0.md)). This tree is 0.1.4 plus what has merged since, and the next release
+after 0.1.5 is 0.2.0, which carries the new names (`nutflixd`, `nutflix-package`). `nutflixd` serves
 browsers directly, through NATs, signaling only over Nostr relays (its mesh endpoint, NFX-10 §6),
 and since 0.1.3 its embedded scoped relay can carry that signaling too (`--embed-relay-mesh`);
 since 0.1.4 that relay keeps its manifests across a restart (`--state`) and a client can find a
@@ -41,8 +43,8 @@ NAT traversal, TLS, a CDN or paid delivery. What each run left out:
 [Phase A](docs/nfx/phase-a-exit.md#what-this-does-not-cover).
 The HyperDHT profile (NFX-12) is not implemented. Payments are specified (NFX-07);
 the open-mode contracts, the mock engine and the adversary suite sit in `crates/nfx-pay`
-and `crates/nfx-pay-wire`, behind the lock, and are not deployed. NFX-01 to NFX-06 are
-Frozen; the status of every document and its freeze milestone is in
+and `crates/nfx-pay-wire`, behind the lock, and are not deployed. No spec document is
+frozen before 0.10.0 (NFX-01 to NFX-06 were, until 2026-11-27); the status of every document is in
 [spec/README.md](spec/README.md). Log and resume point:
 [docs/nfx/status.md](docs/nfx/status.md).
 
