@@ -80,17 +80,17 @@ local to one machine and is not an NFX protocol document. Tracking issue: #135.
 10. **The window sandboxes itself; the tray helper does not.** At the start of `main`, after
     it has started any node: not dumpable, `no_new_privs`, and a Landlock ruleset that reads
     only places the user cannot write (libraries and data under `/usr`, named files under
-    `/etc`, `/dev/dri`, the window's own `/proc` entry), the X authority file and the
-    window's own configuration directory, and writes only that directory. No key or seed of
-    this user can lie under such a grant wherever `--key` points, and a node the window
-    starts keeps its state outside that directory, so a compromised window cannot read a key
-    or the seed. No execute, no TCP. The window shows which of these the kernel gave it.
-    Once sandboxed it cannot start a program: a node that stops while the window is open is
-    started by opening the window again. Landlock carries over to every process a sandboxed
-    one starts, and a node or window started under it would be crippled, so the tray helper,
-    which starts the window, takes only not-dumpable and `no_new_privs`. A ruleset would buy
-    it little: it holds a D-Bus session, through which the user's service manager starts any
-    program. The node marks itself not dumpable too.
+    `/etc`, `/dev/dri`, the window's own `/proc` entry) and the one X authority file. The
+    window reads its own configuration before it sandboxes itself and may then only write
+    there, never read. No key or seed of this user can lie under a read grant wherever
+    `--key` points, so a compromised window cannot read a key or the seed. No execute, no
+    TCP. The window shows which of these the kernel gave it. Once sandboxed it cannot start
+    a program: a node that stops while the window is open is started by opening the window
+    again. Landlock carries over to every process a sandboxed one starts, and a node or
+    window started under it would be crippled, so the tray helper, which starts the window,
+    takes only not-dumpable and `no_new_privs`. A ruleset would buy it little: it holds a
+    D-Bus session, through which the user's service manager starts any program. The node
+    marks itself not dumpable too.
 11. **The wallet is reserved, not built.** When it exists it lives in the node, in the
     locked money crate, and the window sends intents under a `wallet` capability. The
     window may show balances and what was earned and spent, take a deposit, and cash out
