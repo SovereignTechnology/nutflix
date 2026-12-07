@@ -57,9 +57,12 @@ checks.
      lookups are addressed by `a`, so a seeder's beacon and its room name the same thing; a revised
      manifest keeps its room; and two creators who pick the same video-id do not share one.
    - Seeders (nodes) join the video room of every video they serve, beside its stream rooms, with the
-     same session key. A page joins it when it opens a video, before it has the hash list, and stays
-     while it plays and serves start-up files.
-   - **Only a session that wants files offers there**, to at most 3 peers at a time, whatever the key
+     same session key. A page that takes its start-up files from peers joins it when it opens a
+     video, before it has the hash list, and stays while it plays and serves start-up files; one
+     that serves none may leave once it has what it needs, and joins again before it offers there
+     later.
+   - **Only a session that wants files offers there** (or that picks its levels again, point 3),
+     to at most 3 peers at a time, whatever the key
      order, and only to peers that no file channel it holds may serve: a peer it reaches in a
      stream room whose `hello` there serves nothing (a nutflixd serving that
      `<namespace>:<video-id>` for two creators) is offered to in the video room. One that serves
@@ -70,7 +73,10 @@ checks.
      that serves none keeps its own offer and ignores the other's; one that serves answers the
      other's, and drops its own when its key is the higher but keeps it when the lower. So one offer
      is answered whenever either serves (the lower key's when both do), and a session drops the rest
-     of its negotiations with a peer once a video-room connection to it opens.
+     of its negotiations with a peer once a video-room connection to it opens. Neither side knows
+     whether the other serves, so a lower key that serves holds two negotiations with that peer, its
+     offer and its answer, until a connection opens or both fail (15 s): NFX-10 §6.5's one exception
+     to one negotiation per peer, both counted in the room's.
    - Relays keep no ephemeral event, so a member that serves sends its presence out of turn when it
      first sees a newcomer: a node at most every 10 s per room, a page at most every 30 s, and never
      within 10 s of its last presence there (NFX-04 §2's limit); one due sooner waits for the 10 s.
@@ -92,8 +98,9 @@ checks.
      is ignored), 9 `beacons`. A
      `data` message carries at most 16,379 bytes of the file, so a whole message is at most 16 KiB,
      and less to a peer whose `max-message-size` (RFC 8841 §6.1) is lower: no message is larger than
-     the peer takes. A file spans as many as it needs. Request ids are never reused on a channel, so
-     a `cancel` needs no answer: anything that still arrives for it is ignored. A malformed message
+     the peer takes. A file spans as many as it needs. Request ids are never reused on a channel,
+     whatever the request (`get`, `list`, `beacons`), so each answer names one request and a
+     `cancel` needs no answer: anything that still arrives for it is ignored. A malformed message
      closes the channel. A new message type takes a new label (`nfx-files/2`), as NFX-12 §3 rules
      for Protomux.
    - **What is served**: the hash list (`get` of `root`) and the files of a hash list of the
@@ -101,7 +108,8 @@ checks.
      never a file of another video, so a channel is no oracle for what else a peer holds.
    - **Caps as over HTTPS today**: a file at most its `size` from the hash list
      (`web/player/src/fetcher.ts:211`), the hash list at most 16 MiB (`web/player/src/verify.ts:12`,
-     nfx-node's `MAX_HASH_LIST_BYTES`); a `beacons` answer at most 64 KiB.
+     nfx-node's `MAX_HASH_LIST_BYTES`), which NFX-05 §2 now states as every hash list's bound, so a
+     valid one reaches a page with no origin; a `beacons` answer at most 64 KiB.
    - **Verification as over HTTPS today**: the hash list against the manifest's `root`, video and
      `segs` (`Anchor.fromBytes`, `web/player/src/verify.ts:102-111`); every other file against its
      listed sha256, and a playlist by the content-name rule (`Anchor.check`,
@@ -136,18 +144,23 @@ checks.
    offers every allowed rendition a `have` names, whole or in part, once its playlist and init
    verify (peers that come later included). After each further 15 s with no byte of that segment it
    picks its levels again and moves playback to the offered rendition it waited for least recently,
-   so a rendition that stalls is never kept while another verified one is offered. A rendition the
-   viewer picked is waited for. A peer whose `have` names a rendition and then answers `missing` for
-   its playlist or init has its `have` ignored for the session. A node usually holds its renditions
-   whole; a page holds what it has watched, in part, unless it keeps the video whole.
-4. **Bootstrap with only the manifest**: join the video room and offer to the peers met; `get` the
-   hash list from one, hedge to another after 2 s; verify it; `list` the peers; `get` the master
-   playlist and, for each allowed rendition (at most 32, six at a time shared as point 3 says, 8 s
-   in all as the origin probe has today), its media playlist and init; offer the confirmed levels;
-   start the player and join their stream rooms. The verified start-up files are kept for the
-   session, answer the page's own loads, and are served to others. With no origin, a page that has
-   no verified level when the 8 s end does not fail: it keeps wanting files, offers to more of the
-   video room, and probes again whenever a new peer is ready or 10 s pass, until a level verifies.
+   so a rendition that stalls is never kept while another verified one is offered. A `have` counts
+   while its peer is connected, and video-room connections close when idle, so before it picks again
+   a page offers to more of the video room, as when it wants a file, and asks each new peer `list`.
+   A rendition the viewer picked is waited for. A peer whose `have` names a rendition and then
+   answers `missing` for its playlist or init has its `have` ignored for the session. A node usually
+   holds its renditions whole; a page holds what it has watched, in part, unless it keeps the video
+   whole.
+4. **Bootstrap with only the manifest**, for a page that asks peers first or only (point 5; a page
+   that asks an origin first starts from it as today): join the video room and offer to the peers
+   met; `get` the hash list from one, hedge to another after 2 s; verify it; `list` the peers; `get`
+   the master playlist and, for each allowed rendition (at most 32, six at a time shared as point 3
+   says, 8 s in all as the origin probe has today), its media playlist and init; offer the confirmed
+   levels; start the player and join their stream rooms. The verified start-up files are kept for
+   the session, answer the page's own loads, and are served to others. With no origin, a page that
+   has no verified master playlist or level when the 8 s end does not fail: it keeps wanting files,
+   offers to more of the video room, and asks and probes again whenever a new peer is ready or 10 s
+   pass, until the master playlist and a level have verified (hls.js needs both).
 5. **Origins become an optional rescue, by `segmentSource`.** Under `https-first` (still the
    library's default), start-up files come over HTTPS as before; the page still serves the file
    channel. Under `peers-then-https`, peers first: a start-up file goes over HTTPS only when peers
@@ -201,7 +214,8 @@ checks.
      not end the file at once (`web/player/src/fetcher.ts:288-292` throws under `once`, and otherwise
      waits 10 s on HTTP alone);
    - a provider may decline a role at once: the file channel declines `segment`, so an HTTP rescue of a
-     segment is never delayed by it.
+     segment is never delayed by it. A segment the keep store lacks is p2p-media-loader's to fetch,
+     from peers and, where the session asks origins, over HTTP through these tiers (NFX-10 §7.3).
 9. **nutflixd** joins the video room of each video it serves while it has at least one of its stream
    rooms, counted in its room limit (`MAX_ROOMS`), never offers there, answers within the sub-limit,
    closes a video-room connection 20 s after its file channel opened or it finished sending its
@@ -287,7 +301,10 @@ checks.
   a well-formed `have` naming an index past the list's end, ignored; the video room (no offer to a
   peer whose file channel serves, an offer to one whose stream-room `hello` serves nothing, and in
   glare a page that serves none keeps its own offer); with no origin and no level verified at 8 s,
-  more offers to the video room and a new probe when a peer comes;
+  more offers to the video room and a new probe when a peer comes; with no origin and the master
+  playlist unverified at 8 s (no peer sends it), the player not started until a peer does; picking
+  levels again offers to more of the video room first, so a peer whose video-room connection closed
+  names its renditions again; every request on a channel with a `req` never used before;
   the tiers (`null` and deadlines fall through, a provider's bytes are verified again, no "every
   source failed" before every tier has); `open()` with no origin (accepted only with `manifestJson`
   and Nostr signaling; rejected at once when WebRTC is blocked; `peers-only` never calls `fetch`).

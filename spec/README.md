@@ -146,6 +146,6 @@ the repository license. Rationale and full context: `docs/decisions/0006-*` (f).
 - 2026-12-01 — **a browser needs no origin to start** (ADR 0112). NFX-05 §6 (Draft) no longer
   counts "browser genesis" among the reasons a network needs an origin, and having one becomes
   a SHOULD; §2 lets a hash list come from a peer too, trusted only because it hashes to `root`,
-  and limits `renditions` to 32, the one check a reader gains. NFX-10 §§6.9–6.10 (Draft) add the
-  video room and the file channel that carry start-up files between peers, and NFX-11 registers
-  both.
+  and limits `renditions` to 32 and a hash list to 16 MiB (the cap readers already applied).
+  NFX-10 §§6.9–6.10 (Draft) add the video room and the file channel that carry start-up files
+  between peers, and NFX-11 registers both.

@@ -63,6 +63,9 @@ Rules:
 - `segs` in the manifest MUST equal `len(files)`.
 - `renditions` has 1 to 32 entries, so a peer can name each in a file channel's `have`
   (NFX-10 §6.10).
+- A hash list is at most 16 MiB (16,777,216 bytes). A packager MUST NOT write a longer one,
+  and a reader reads at most that much of one from any source, origin or peer (NFX-10 §6.10,
+  NFX-12 §4), so every valid hash list reaches every reader.
 - `renditions[].id` values are unique, and `meta` is reserved (NFX-03 §4).
   `renditions[].playlist` MUST equal the `name` of a `files` entry whose role is
   `playlist`. No two renditions name the same playlist, and their playlists' sha256
@@ -238,5 +241,8 @@ server generalizes to an origin when its admin pins NFX-05 content.
   from any other source"). §2 caps `renditions` at 32, so a file channel's `have` can name
   each by its index (was: no limit; no hash list made so far has more), and
   `hashlist-invalid.json` gains a 33-rendition case with the reference implementation; the
-  schema says `maxItems` 32. No other artifact, wire format or check changes: a hash list
-  is still fetched by `root` and verified against it, wherever it comes from.
+  schema says `maxItems` 32. §2 bounds a hash list at 16 MiB, the cap every reader already
+  applied (the web player over HTTPS, nfx-node, NFX-12 §4), so a valid hash list reaches every
+  reader, a peer included (was: no bound in this section). No other artifact, wire format or
+  check changes: a hash list is still fetched by `root` and verified against it, wherever it
+  comes from.

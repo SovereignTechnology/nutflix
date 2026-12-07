@@ -659,11 +659,11 @@ A `disconnect` is kept until it is 60 s old, so an older `connect` replayed late
 bring its peer back.
 
 **Bounds.** A session MUST bound what strangers can make it hold or do. The reference
-library: at most 256 peers' presence per room; one negotiation in flight per peer and 16
-per room, of which at most 4 are offers of its own awaiting an answer (so presence from
-keys that never answer cannot take the slots that answering needs); 8 directed events
-decrypted per sender per 30 s; the ids of the last 4096 events taken; and relay messages
-over 70 KiB (UTF-8) dropped unparsed.
+library: at most 256 peers' presence per room; one negotiation in flight per peer (two
+during a video room's glare, §6.9) and 16 per room, of which at most 4 are offers of its
+own awaiting an answer (so presence from keys that never answer cannot take the slots that
+answering needs); 8 directed events decrypted per sender per 30 s; the ids of the last 4096
+events taken; and relay messages over 70 KiB (UTF-8) dropped unparsed.
 
 ### 6.6 Connecting
 
@@ -759,38 +759,46 @@ video room ID = "nfx/1/web/video/38504:" + creator key + ":" + namespace + ":" +
 - A node that serves start-up files on the file channel (§6.10) joins the video room of each
   video it serves while it is in at least one of that video's stream rooms, with the session
   key of its stream rooms (§6.4). The room counts toward its limit of rooms.
-- A page joins the video room of the video it opens when it starts, before it has the hash
-  list. It stays while it plays that video and serves start-up files; one that serves none
-  leaves once it holds the files it needs.
+- A page that takes its start-up files from peers (§6.10 "Starting from a manifest") joins
+  the video room of the video it opens when it starts, before it has the hash list; one that
+  asks an origin first joins it only to serve start-up files, once it holds them. A page stays
+  while it plays that video and serves start-up files. One that serves none may leave once it
+  holds the files it needs, and joins again before it offers there later (below): for a file
+  it needs then, or to pick its levels again.
 
 **Who offers.** The video room is for starting, not for trading segments, so §6.6's rule,
 under which every pair present connects, does not apply in it:
 
-- A session offers in a video room only while it **wants** start-up files: from joining
-  until it holds the hash list, the master playlist, and the media playlist and init of each
-  rendition it offers (§1), and later only when it needs one that no peer it is connected to
-  delivers. It offers whatever the order of keys, with at most 3 of its offers pending at
-  once, only to present peers that no file channel it holds may serve: it has none open with
-  them, or the one it has carries a `hello` with bit 0 clear (§6.10). For a peer it already
-  reaches in a stream room it waits for the peer's `hello` on that connection's file channel
-  (at most 3 s, §6.10), and neither asks there nor offers to the peer meanwhile; then it asks
-  over that channel when the `hello` has bit 0 set, and offers to the peer in the video room
-  when it has bit 0 clear or never comes: a node that would serve the stream room's
-  `<namespace>:<video-id>` for more than one creator answers nothing there, and serves each of
-  those videos in its video room, whose ID names the creator.
-  It picks among present peers at random: a session key says nothing of who holds what.
+- A session offers in a video room only while it **wants** start-up files: from joining until
+  it holds the hash list, the master playlist, and the media playlist and init of each
+  rendition it offers (§1); later only when it needs one that no peer it is connected to
+  delivers, and when it picks its levels again (§6.10 "Which levels"), which needs the `have`
+  of peers it may no longer reach. It offers whatever the order of keys, with at most 3 of
+  its offers pending at once, only to present peers that no file channel it holds may serve:
+  it has none open with them, or the one it has carries a `hello` with bit 0 clear (§6.10).
+  For a peer it already reaches in a stream room it waits for the peer's `hello` on that
+  connection's file channel (at most 3 s, §6.10), and neither asks there nor offers to the
+  peer meanwhile; then it asks over that channel when the `hello` has bit 0 set, and offers
+  to the peer in the video room when it has bit 0 clear or never comes: a node that would
+  serve the stream room's `<namespace>:<video-id>` for more than one creator answers nothing
+  there, and serves each of those videos in its video room, whose ID names the creator. It
+  picks among present peers at random: a session key says nothing of who holds what.
 - A session answers a video-room offer only if it serves start-up files and holds fewer
   video-room connections than its limit (the reference library: 4; a node: a quarter of its
   connection limit, at least 2), within the bounds of §6.5, whether or not it reaches the
   offerer in a stream room.
 - **Glare.** When two sessions that both want files offer to each other, only one that serves
-  start-up files can answer, so glare there goes by what each serves, not by keys alone. A
-  session that serves none keeps its own offer and ignores the other's. One that serves
-  answers the other's offer, and drops its own when its key is the higher (§6.6) but keeps it
-  when its key is the lower. So one offer is answered whenever either serves: the lower key's
-  when both do. A session keeps one video-room connection per peer: once one opens, it drops
-  its pending offer to that peer and any other negotiation with it, and neither counts as a
-  failed offer (§6.6).
+  start-up files can answer, so glare there goes by what each serves, not by keys alone; and
+  neither knows whether the other serves. A session that serves none keeps its own offer and
+  ignores the other's. One that serves answers the other's offer, and drops its own when its
+  key is the higher (§6.6) but keeps it when its key is the lower. So one offer is answered
+  whenever either serves: the lower key's when both do. A lower key that serves then holds
+  two negotiations with that peer, its offer and its answer: the one exception to §6.5's one
+  per peer, and it lasts only until a connection with that peer opens or both fail (15 s,
+  §6.6). Both count toward §6.5's negotiations in the room, and the offer toward its 3
+  pending offers here. A session keeps one video-room connection per peer: once one opens, it
+  drops its pending offer to that peer and any other negotiation with it, and neither counts
+  as a failed offer (§6.6).
 - A session that wants nothing never offers there, so viewers that have started do not
   connect to each other through it.
 
@@ -879,9 +887,11 @@ name the roles in one exchange.
 
 **Requests and answers.**
 
+- Every request, `get`, `list` or `beacons`, carries a `req` its requester has never used on
+  the channel for any request, so each answer names one request.
 - `get` asks for one file by its sha256, as NFX-12 §4's does: `sha` equal to the manifest's
-  `root` asks for the hash list. The requester picks a `req` it has never used on the
-  channel, and never has two open requests for one `sha` there.
+  `root` asks for the hash list. A requester never has two open requests for one `sha` on a
+  channel.
 - The server answers with the file's bytes in order, in `data` messages tagged with `req`,
   then `end`; or with `missing` (it does not hold the file, or will not serve it); or with
   `busy` (it is over a limit now: ask elsewhere). A requester accepts answers to different
@@ -921,9 +931,9 @@ serves from its store, which verifies on read, as it does segments.
 
 **Receiver duties.** A requester:
 
-- reads at most the file's `size` from the hash list, the hash list itself at most 16 MiB,
-  and a `beacons` answer at most 65,536 bytes; more bytes, or `end` before a file's size, is
-  a mismatch;
+- reads at most the file's `size` from the hash list, the hash list itself at most 16 MiB
+  (NFX-05 §2's bound, so every valid hash list fits), and a `beacons` answer at most 65,536
+  bytes; more bytes, or `end` before a file's size, is a mismatch;
 - verifies before it uses, keeps or serves a byte: the hash list hashes to the manifest's
   `root` and names its video with as many files as its `segs` (NFX-02 §3, NFX-05 §2); any
   other file hashes to its listed sha256, and a playlist obeys the content-name rule
@@ -984,13 +994,18 @@ and init have verified, including those named by peers that join later. After ea
 15 s with no byte from a peer of the segment playback needs next, it picks its levels again by
 that rule and moves playback to the offered rendition it has waited for least recently (one it
 has not waited for since the restore first), so a rendition that stalls is never kept while
-another verified one is offered. It waits for a rendition its viewer picked. A peer whose
+another verified one is offered. A `have` counts only while its peer is connected, and a
+video-room connection closes once idle (§6.9), so before it picks its levels again a page
+offers to more peers of the video room, as when it wants a file (§6.9, joining it again if it
+left), and asks each new peer `list`: a peer whose connection has closed can name its
+renditions again. It waits for a rendition its viewer picked. A peer whose
 `have` names a rendition and then answers `missing` for its playlist or init has its `have`
 ignored for the rest of the session. A `have` orders peers and selects levels; it never makes
 a page trust a byte.
 
 **Starting from a manifest.** A page that holds a video's signed manifest, verified (NFX-02
-§4), and signals over Nostr:
+§4), signals over Nostr, and asks peers first or only for its files (§1; a page with no origin
+always does):
 
 1. joins the video room (§6.9) and offers to the peers it meets;
 2. asks one of them for the hash list, joining another to the request after 2 s without a
@@ -1009,10 +1024,15 @@ waiting for, and only once peers have had their wait (the reference library: `pe
 origins' renditions only when no peer confirms any within the 8 s of step 3. A page with no
 origin takes every file from peers, start-up files and segments, whatever source policy it was
 given (it has nothing to rescue with): it waits for peers, and SHOULD say that it is waiting.
-When no allowed rendition has verified at the end of step 3's 8 s, it stays in step 3 and does
-not fail: it still wants files, so it offers to more peers of the video room (§6.9); it asks
-each new peer `list`, probes again whenever a new peer is ready or 10 s have passed, and goes on
-to step 4 once a rendition verifies.
+When the master playlist, or every allowed rendition, is still unverified at the end of step
+3's 8 s, it stays in step 3 and does not fail: it still wants files, so it offers to more
+peers of the video room (§6.9); it asks each new peer `list`, asks again for the master
+playlist and probes again whenever a new peer is ready or 10 s have passed, and goes on to
+step 4 once the master playlist and an allowed rendition have verified.
+
+A page that asks an origin first (§1; `https-first`, §7.3) takes its start-up files from its
+origins and offers their renditions, as §1 and NFX-03 §5 say: these steps are not how it
+starts. A page with no origin never asks one first, whatever it was given.
 
 **Beacons over the file channel.** Beacons (NFX-03) travel through relays, which a page may
 not reach, and presence cannot carry one (§6.5: its content is empty). A server MAY answer
@@ -1087,10 +1107,12 @@ NFX-18's.
 ### 7.3 Where a file comes from
 
 A page that keeps, or that speaks the file channel (§6.10), asks for each file in tiers. Its
-keep store comes first, whatever the session's `segmentSource`. The tiers after it follow
-`segmentSource` (decision record 0112): with `peers-then-https`, the file channel (which
-declines segments), then HTTP origins; with `peers-only`, the file channel alone; with
-`https-first`, HTTP origins, and the file channel only for a session that has no origin.
+keep store comes first, whatever the session's `segmentSource`. For a start-up file the tiers
+after it follow `segmentSource` (decision record 0112): with `peers-then-https`, the file
+channel, then HTTP origins; with `peers-only`, the file channel alone; with `https-first`,
+HTTP origins, and the file channel only for a session that has no origin. A segment never
+goes to the file channel: one the keep store does not hold is p2p-media-loader's, from peers
+and, where the session asks origins, over HTTP (§1).
 
 - A tier is asked by the file's HTTP path (`<root>`, or `<root>/<content name>`) and told
   the sha256, role and size the hash list gives the file. It answers with bytes it has
@@ -1295,7 +1317,9 @@ declines segments), then HTTP origins; with `peers-only`, the file channel alone
   beacons, which readers trust as they trust a tell's. §1: a file comes from an origin or
   from peers, at the player's choice, and an origin is optional; start-up files are verified
   the same way over either and never travel over p2p-media-loader. §§2, 6, 6.1, 6.6, 6.7 and
-  6.8 follow. (Was: the hash list, playlists and init segments came from an origin only, and
-  rooms needed the hash list.) New vectors `file-channel.json` and
+  6.8 follow; §6.5's one negotiation per peer gains its one exception, a video room's glare;
+  §7.3's tiers are those of start-up files, and a segment stays p2p-media-loader's. (Was: the
+  hash list, playlists and init segments came from an origin only, and rooms needed the hash
+  list.) New vectors `file-channel.json` and
   `file-channel-invalid.json`, and `mesh-signal.json` gains `video_rooms`, all pending until
   the reference implementation adds them. NFX-05 §§2 and 6 are amended in place to match.
