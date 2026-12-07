@@ -724,7 +724,9 @@ async function peerLevels(
     }
     if (!forever) return null;
     log(`files: waiting for a peer that holds an allowed rendition (${files.ready} with a file channel)`);
-    await files.waitForPeer(NEW_PEER_WAIT_MS, stop);
+    // Still wanting files (§6.10 "Starting from a manifest"): offer to more of the video room,
+    // and probe again when a new peer is ready or 10 s have passed.
+    await files.lookForPeers(NEW_PEER_WAIT_MS, stop);
     if (signal?.aborted) throw abortError(signal);
   }
 }

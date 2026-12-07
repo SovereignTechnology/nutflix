@@ -388,5 +388,39 @@ const all = new Map([
   eq('provider: destroy closes every channel', spage.readyState, 'closed');
 }
 
+{
+  // A stream-room channel whose peer serves nothing there (§6.9: a node serving that
+  // <namespace>:<video-id> for two creators): asked nothing and not held, so the video room
+  // offers to that peer; a video-room channel with it then replaces the silent one.
+  const prov = new FileChannelProvider({ root, ...fast });
+  const [spage, ssrv] = pair();
+  const silent = new Server(ssrv, all, { flags: 0 });
+  prov.add('n', spage, 'stream');
+  eq('provider: a channel whose hello has not come counts as held', prov.has('n'), true);
+  await sleep(5);
+  eq('provider: a silent stream-room channel is asked nothing and not held', [silent.lists, silent.gets, prov.has('n'), prov.ready], [0, 0, false, 0]);
+  const [vpage, vsrv] = pair();
+  const served = new Server(vsrv, all, { have: { whole: [0], part: [] } });
+  prov.add('n', vpage, 'video');
+  await sleep(5);
+  eq('provider: a video-room channel replaces it', [spage.readyState, vpage.readyState, prov.has('n'), prov.ready, served.lists], ['closed', 'open', true, 1, 1]);
+  const got = await prov.get(want(root, 'hashlist', false, null), checks(root), new AbortController().signal);
+  eq('provider: and serves', got === null ? null : sha(got), root);
+  prov.destroy();
+}
+{
+  // Looking for peers wants files (the video room offers only then) and asks for more of them,
+  // until a new peer is ready or the wait ends (§6.10 "Starting from a manifest").
+  let more = 0;
+  const prov = new FileChannelProvider({ root, ...fast, morePeers: () => (more += 1) });
+  const looking = prov.lookForPeers(10_000, new AbortController().signal);
+  await sleep(1);
+  eq('provider: looking for peers wants files and offers to more', [prov.wanting, more], [true, 1]);
+  serverFor(prov, 'late', all);
+  await looking;
+  eq('provider: a new peer ends the wait', [prov.wanting, prov.ready], [false, 1]);
+  prov.destroy();
+}
+
 console.log(`files: ${ran - bad}/${ran} ok`);
 process.exit(bad === 0 ? 0 : 1);

@@ -710,13 +710,14 @@ async fn the_endpoint_that_offers_opens_the_file_channel_after_the_first() {
     let video = VideoAddr::parse(&v.list.video).unwrap();
     let room = Room::derive(&video.web_stream_swarm_id("720p"));
     // The endpoint's key is the lower: it offers.
-    let session = loop {
-        let s = Session::new(rand_bytes(), rand_bytes()).unwrap();
+    let (secret, id) = loop {
+        let (secret, id) = (rand_bytes(), rand_bytes());
+        let s = Session::new(secret, id).unwrap();
         if signal::offers_to(mesh.session_key(), s.pubkey()) {
-            break s;
+            break (secret, id);
         }
     };
-    let mut browser = Browser::join(&url, room, session).await;
+    let mut browser = Browser::join(&url, room, Session::new(secret, id).unwrap()).await;
     let (mut rtc, _) = browser.negotiate(mesh.session_key()).await;
     let asks = start_up_asks(&v);
     let (flags, labels, got) = browser.ask_files(&mut rtc, &asks).await;
@@ -727,8 +728,23 @@ async fn the_endpoint_that_offers_opens_the_file_channel_after_the_first() {
         "the file channel opens after the first"
     );
     check_start_up_files(&v, &*store, &got);
+
+    // The same session, connected in the stream room, offers in the video room too: the
+    // endpoint answers there whether or not it reaches the offerer in a stream room (§6.9).
+    let video_room = Room::video(&v.manifest.a_tag()).unwrap();
+    let mut again = Browser::join(&url, video_room, Session::new(secret, id).unwrap()).await;
+    again.offer_label = fc::LABEL;
+    again.always_offers = true;
+    let (mut rtc2, _) = again.negotiate(mesh.session_key()).await;
+    let (flags, labels, got) = again.ask_files(&mut rtc2, &asks).await;
+    assert_eq!(flags, fc::FLAG_FILES);
+    assert_eq!(labels, [fc::LABEL]);
+    check_start_up_files(&v, &*store, &got);
+    let s = until(&mesh, "answered in the video room", |s| s.answers >= 1).await;
+    assert_eq!(s.answers, 1, "it answered the video-room offer");
     mesh.shutdown().await;
     browser.client.shutdown().await;
+    again.client.shutdown().await;
     let _ = std::fs::remove_dir_all(&d);
 }
 

@@ -148,8 +148,11 @@ export class FileChannelProvider {
     const held = this.#peers.get(peer);
     if (held !== undefined && !held.closed) {
       // One per peer. A stream-room channel lives as long as its connection, so it replaces a
-      // video-room one, which finishes what it carries; any other second channel is closed.
-      if (!(room === 'stream' && this.#rooms.get(peer) === 'video')) {
+      // video-room one, which finishes what it carries. A video-room one replaces a stream-room
+      // one whose peer serves nothing there (§6.9: a node serving that `<namespace>:<video-id>`
+      // for two creators serves each video in its video room). Any other second channel is closed.
+      const was = this.#rooms.get(peer);
+      if (!(room === 'stream' && was === 'video') && !(room === 'video' && was === 'stream' && !serves(held))) {
         channel.close();
         return;
       }
@@ -163,6 +166,8 @@ export class FileChannelProvider {
       () => {
         if (this.#peers.get(peer) !== p) return;
         for (const f of [...this.#newPeer]) f();
+        // A request goes only to a peer whose `hello` set its bit (§6.10).
+        if (!serves(p)) return;
         void p.list(this.#o.root).then((a) => {
           if (this.#peers.get(peer) !== p) return;
           if (a.t === 'have') this.#haves.set(peer, a.have);
@@ -174,10 +179,14 @@ export class FileChannelProvider {
     );
   }
 
-  /** Whether a file channel with `peer` is open (the video room offers to no such peer). */
+  /**
+   * Whether `peer` has an open file channel that may serve: its `hello` has bit 0 set or has not
+   * come yet. The video room offers to no such peer, and does offer to one whose stream-room
+   * channel serves nothing (§6.9).
+   */
   has(peer: string): boolean {
     const p = this.#peers.get(peer);
-    return p !== undefined && !p.closed;
+    return p !== undefined && !p.closed && (p.flags === null || serves(p));
   }
 
   /** Whether a file is wanted now (the video room offers only then, §6.9). */
@@ -243,8 +252,9 @@ export class FileChannelProvider {
   }
 
   /**
-   * Look for peers while playing: offer to more of the video room (§6.9) and wait for a new one,
-   * at most `ms`. Its channels there may have closed idle since the start.
+   * Look for peers: offer to more of the video room (§6.9) and wait for a new one, at most `ms`.
+   * While starting with no level verified, and while playing, when its channels there may have
+   * closed idle since the start.
    */
   async lookForPeers(ms: number, signal: AbortSignal): Promise<void> {
     this.#inFlight += 1; // what is wanted now is who holds the renditions
@@ -254,11 +264,6 @@ export class FileChannelProvider {
     } finally {
       this.#inFlight -= 1;
     }
-  }
-
-  /** Resolves when a new peer is ready, after `ms`, or when `signal` aborts. */
-  waitForPeer(ms: number, signal: AbortSignal): Promise<void> {
-    return this.#waitForPeer(ms, signal);
   }
 
   /** Told of a file another tier delivered (./session-sources.ts): kept, if a start-up file. */
@@ -328,7 +333,7 @@ export class FileChannelProvider {
 
   #live(k: string): boolean {
     const p = this.#peers.get(k);
-    return p !== undefined && !p.closed && p.flags !== null && (p.flags & 1) === 1 && !this.#dropped.has(k);
+    return p !== undefined && !p.closed && serves(p) && !this.#dropped.has(k);
   }
 
   /** The peers to ask for `want`, best first, of those not in `tried`. */
@@ -511,4 +516,9 @@ export class FileChannelProvider {
       globalThis.reportError?.(e);
     }
   }
+}
+
+/** Whether the peer's `hello` has come with bit 0 set: it answers `get` and `list` (§6.10). */
+function serves(p: FilePeer): boolean {
+  return p.flags !== null && (p.flags & 1) === 1;
 }
