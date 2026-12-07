@@ -348,7 +348,8 @@ export class FileChannelProvider {
       const h = this.#named(this.#haves.get(k));
       return h.whole.includes(rendition) || h.part.includes(rendition);
     };
-    const keys = [...this.#peers.keys()].filter((k) => this.#live(k) && !tried.has(k) && (this.#busyUntil.get(k) ?? 0) <= now);
+    // A peer that has sent this file twice on its channel answers `missing` there from now on.
+    const keys = [...this.#peers.keys()].filter((k) => this.#live(k) && !tried.has(k) && (this.#busyUntil.get(k) ?? 0) <= now && this.#peers.get(k)?.sentTwice(want.sha256) !== true);
     const rank = (k: string): number => (this.#delivered.has(k) ? 0 : names(k) ? 1 : 2);
     const shuffled = keys.map((k) => ({ k, r: rank(k), x: this.#o.random() }));
     shuffled.sort((a, b) => a.r - b.r || a.x - b.x);

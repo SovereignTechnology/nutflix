@@ -134,6 +134,8 @@ class Server {
       if (mode === 'missing' || f === undefined || admit === 'missing') return answer([fc.encode({ t: 'missing', req })]);
       if (mode === 'corrupt') return answer(fc.dataMessages(req, f.map((x) => x ^ 1)));
       if (mode === 'oversize') return answer(fc.dataMessages(req, new Uint8Array(f.length + 1)));
+      // Its first `data` goes: it counts toward the file's two sends (NFX-10 §6.10).
+      this.book.begin(req);
       answer(fc.dataMessages(req, f));
     }, this.o.delayMs ?? 1);
   }
@@ -405,6 +407,19 @@ const all = new Map([
   }
   admits.push(ask(6));
   eq('channel: cancelled before its turn, three times, then sent twice, then missing', admits, ['serve', 'serve', 'serve', 'serve', 'serve', 'missing']);
+}
+{
+  // A file the peer has sent twice on a channel: it answers `missing` there from then on, so the
+  // requester asks that peer for it no more on this channel (NFX-10 §6.10).
+  const small = bytes(70, 13);
+  const [page, srv] = pair();
+  new Server(srv, new Map([[sha(small), small]]));
+  const p = new FilePeer('b'.repeat(64), page);
+  await p.ready;
+  const got: string[] = [];
+  for (let i = 0; i < 3; i++) got.push((await p.get(sha(small), 1000)).t);
+  eq('peer: a file sent twice, then missing; the requester knows', [got, p.sentTwice(sha(small)), p.sentTwice(root)], [['file', 'file', 'missing'], true, false]);
+  p.close();
 }
 {
   // No peer: a tier that is not the last hands on after the first-peer wait; the last one waits.

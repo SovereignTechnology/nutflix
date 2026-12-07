@@ -66,6 +66,8 @@ export class FilePeer {
   readonly #book = new fc.Channel();
   readonly #open = new Map<number, Pending>();
   readonly #openShas = new Set<string>();
+  /** How many of our `get`s of each file the peer began answering (their first `data` came). */
+  readonly #begun = new Map<string, number>();
   readonly #waiting: Waiting[] = [];
   #nextReq = 1;
   #closed = false;
@@ -126,6 +128,15 @@ export class FilePeer {
   }
 
   /** Ask for the file `sha` (the manifest's root asks for the hash list), at most `maxBytes`. */
+  /**
+   * Whether the peer has begun sending this file twice on this channel: it answers any further
+   * `get` of it here `missing` (NFX-10 §6.10), so the file is to be asked of others, or of this
+   * peer on a new connection.
+   */
+  sentTwice(sha: string): boolean {
+    return (this.#begun.get(sha) ?? 0) >= fc.MAX_ANSWERS_PER_FILE;
+  }
+
   get(sha: string, maxBytes: number, signal?: AbortSignal, progress?: (bytes: number) => void): Promise<Answer> {
     return this.#ask((req) => ({ t: 'get', req, sha }), 'get', sha, maxBytes, signal, progress);
   }
@@ -270,6 +281,7 @@ export class FilePeer {
     switch (m.t) {
       case 'data':
         if (p.kind !== 'get') return this.#end('data for a list');
+        if (p.got === 0 && p.sha !== null) this.#begun.set(p.sha, (this.#begun.get(p.sha) ?? 0) + 1);
         p.got += m.bytes.length;
         if (p.got > p.maxBytes) return this.#end(`more than ${p.maxBytes} bytes for one file`);
         // The message's buffer belongs to this event: keep a copy.
