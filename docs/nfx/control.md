@@ -50,8 +50,13 @@ OpenSSH sets the socket's mode, not the directory's.
   frame outside it ends the connection; the node first answers `too_large` with id 0.
 - Requests on a connection are answered one at a time, in the order they arrive. A client
   sends a request and reads its reply before it sends the next.
-- A connection with no request for 30 s is closed. A frame that takes more than 10 s to
-  arrive whole ends the connection.
+- A connection with no request for 30 s is closed; the 30 s do not run while the node
+  answers a request. A frame that takes more than 10 s to arrive whole ends the connection.
+- The node finishes a request it has started even if the connection ends first. A
+  `publish` copies and hashes the whole package and can take minutes: a client gives it
+  as long as it needs, and one that stopped waiting or lost the connection reads the
+  outcome back. A finished `publish` shows in `list` with the reason `published`; one that
+  failed leaves nothing, and its cause is on the node's stderr.
 - More than 20 requests in one second on a connection: `rate_limited`.
 
 ## 3. Requests and replies
@@ -219,9 +224,10 @@ it:
 
 `settings.set` takes `{"settings": {…}}` with any of the four fields; a field left out
 keeps its value. The node checks every field, writes the settings file atomically,
-restarts its node with them, and falls back to the old settings if the new ones do not
-start. Reply: `{"restarted": true}`. Until the restart is done other methods answer
-`unavailable`.
+restarts its node with them. Reply: `{"restarted": true}`. If the new settings do not
+start, the node writes the old settings file back, starts again on the old settings and
+answers `internal` with `field` `settings`: nothing changed, and a later start reads the
+old settings too. Until the restart is done other methods answer `unavailable`.
 
 - `relays`: 1 to 16 URLs. `wss://` only; a host name or a public IP address; no user info,
   query or fragment; at most 255 characters. `ws://`, `localhost` and non-public addresses
@@ -259,7 +265,9 @@ The node asks its relays for that creator's manifests in that namespace, verifie
  "next": "…"}
 ```
 
-- 100 videos a page; `next` is absent on the last page.
+- A page holds at most 100 videos, and fewer when one more would take the reply past the
+  frame limit (§2), as in `list`; `next` is absent on the last page. `title` is at most
+  200 characters; the node caps it.
 - Only an npub is accepted. Hex is refused: a pasted secret key would pass for a public
   key and go out to relays as a filter. An nsec is refused as one.
 - This tells the node's relays which creator the user asked about, as watching does.
