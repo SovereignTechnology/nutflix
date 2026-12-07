@@ -64,17 +64,17 @@ through WebRTC and plain HTTPS. The key design point: **the files are identical*
   source may hold only some (NFX-03 §4). A page offers hls.js only the levels of renditions a
   source it can reach holds (NFX-03 §5): an origin's `https` endpoint names its renditions, a
   bridge's `webrtc` endpoint its swarms, and a peer's `have` on the file channel the
-  renditions it holds whole and those it holds in part, which a page offers only when §6.10
-  "Which levels" allows (no rendition held whole has verified); an origin the page is
-  configured with holds every rendition unless the page knows otherwise. A page that takes
-  its files from peers first offers the renditions peers hold, each only once its media
-  playlist and init have verified, and turns to its origins' only when no peer confirms one
-  in time (§6.10). Levels map to renditions by playlist content name (§2). A page MAY narrow
-  them further, to renditions of its choosing in its order of preference, but never to a
-  level no source holds, whole or in part, and ABR then picks freely among the levels left: a
-  rendition no source the page can reach holds would only fail. When it ranks renditions by
-  how many seeders hold them (NFX-03 §5), it MAY count `iroh` tickets as well, since those
-  seeders feed bridges and pull-through origins.
+  renditions it holds whole and those it holds in part, which a page offers only as §6.10
+  "Which levels" allows (when no rendition held whole has verified, and once it has restored
+  the renditions it set aside); an origin the page is configured with holds every rendition
+  unless the page knows otherwise. A page that takes its files from peers first offers the
+  renditions peers hold, each only once its media playlist and init have verified, and turns
+  to its origins' only when no peer confirms one in time (§6.10). Levels map to renditions by
+  playlist content name (§2). A page MAY narrow them further, to renditions of its choosing
+  in its order of preference, but never to a level no source holds, whole or in part, and ABR
+  then picks freely among the levels left: a rendition no source the page can reach holds
+  would only fail. When it ranks renditions by how many seeders hold them (NFX-03 §5), it MAY
+  count `iroh` tickets as well, since those seeders feed bridges and pull-through origins.
 - **A STUN service announcement.** Whoever runs a STUN server as above (Binding only, no
   authentication) MAY announce it to the networks it serves without seeding anything, with
   an addressable event of kind **33478** (NFX-11 §1) signed by its own key:
@@ -954,9 +954,11 @@ serves from its store, which verifies on read, as it does segments.
   in flight never add up and never close the channel. A request is open for its requester
   from when it sends it until it receives its last answer (`end`, `missing`, `busy` or
   `have`) or sends its `cancel`, and for its server from when it arrives until the server
-  sends that last answer or receives the `cancel`. The channel is ordered, so a server never
-  counts more of its peer's requests open than the peer does. A requester that wants more
-  waits for an answer; a ninth open request from a peer is a protocol error.
+  sends that last answer or receives the `cancel`. The channel is ordered, so a `cancel`
+  reaches the server before any request its requester sends after it: a server may count a
+  cancelled request open until that `cancel` arrives, but when a request arrives it never
+  counts more of its peer's requests open than the peer did when it sent it. A requester that
+  wants more waits for an answer; a ninth open request from a peer is a protocol error.
 - A server charges each request to a per-connection budget, and sends one file at most twice
   on a channel, so a peer cannot turn small requests into repeated large uploads: a `get`
   counts once the server sends its first `data`, so one cancelled, or answered `missing` or
@@ -1332,7 +1334,7 @@ and, where the session asks origins, over HTTP (§1).
   each direction and 256 KiB queued per channel; a file sent at most twice per channel,
   counted from its first `data`; a `get` queued behind another is waiting, not stalled; a
   node's file requests share its segment budget. `have` replaces the origin probe for the
-  levels a page offers, renditions held in part only when none held whole verifies. A server
+  levels a page offers, renditions held in part as §6.10 "Which levels" allows. A server
   may also serve signed beacons, public ones only (decision record 0114), which readers trust
   as they trust a tell's. §1: a file comes from an origin or
   from peers, at the player's choice, and an origin is optional; start-up files are verified
