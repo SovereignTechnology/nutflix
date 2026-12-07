@@ -33,8 +33,12 @@ pub const MAX_LISTED: usize = 1000;
 /// Videos one `list` page reports at most. A node sends fewer when one more would take the
 /// reply past [`MAX_FRAME`].
 pub const LIST_PAGE: usize = 100;
-/// Pages a client reads in one pass of `list`, whatever a node sends.
-pub const MAX_LIST_PAGES: usize = MAX_LISTED / LIST_PAGE;
+/// Videos every `list` page but the last holds at least: the length limits keep one video's
+/// entry under 6 KiB, so this many always fit a frame.
+pub const LIST_PAGE_MIN: usize = 40;
+/// Pages a client reads in one pass of `list`, whatever a node sends: enough for
+/// [`MAX_LISTED`] videos in pages of [`LIST_PAGE_MIN`].
+pub const MAX_LIST_PAGES: usize = MAX_LISTED / LIST_PAGE_MIN;
 /// Videos one `lookup` page reports.
 pub const LOOKUP_PAGE: usize = 100;
 /// Creator keys a node holds.
@@ -982,6 +986,43 @@ pub struct PublishOk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The largest entry the length limits allow: every string at its limit, in a character
+    /// JSON writes as six bytes.
+    fn largest_video() -> Video {
+        let six = |n: usize| "\u{1}".repeat(n);
+        Video {
+            a: six(limit::ADDRESS),
+            title: six(limit::TITLE),
+            state: State::AwaitingRelay,
+            detail: Some(six(limit::DETAIL)),
+            paused: true,
+            reasons: vec![Reason::Watched, Reason::Downloaded, Reason::Published],
+            size: u64::MAX,
+            held: u64::MAX,
+            received: u64::MAX,
+            seeders: u32::MAX,
+            added_at: u64::MAX,
+        }
+    }
+
+    #[test]
+    fn a_list_page_of_the_least_size_always_fits_a_frame() {
+        let one = serde_json::to_vec(&largest_video()).unwrap().len();
+        assert!(one < 6 * 1024, "{one} bytes");
+        let page = ListOk {
+            rev: u64::MAX,
+            held_bytes: Some(u64::MAX),
+            cap_bytes: Some(u64::MAX),
+            videos: Some(vec![largest_video(); LIST_PAGE_MIN]),
+            next: Some("\u{1}".repeat(limit::CURSOR)),
+            truncated: true,
+            ..ListOk::default()
+        };
+        assert!(encode(&Reply::ok(u32::MAX, &page)).is_ok());
+        const { assert!(LIST_PAGE_MIN <= LIST_PAGE) };
+        const { assert!(MAX_LIST_PAGES * LIST_PAGE_MIN >= MAX_LISTED) };
+    }
 
     /// Every shape of the protocol, shared by the node and the manager.
     const VECTORS: &str = include_str!("vectors.json");
