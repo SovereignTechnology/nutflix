@@ -158,16 +158,17 @@ checks.
    that sends nothing is never kept while another verified one is offered. A move restarts that
    segment from its first byte (hls.js drops a fragment it has in part), so the restarts are
    bounded: each rendition is set aside at most once before the restore, and after it playback moves
-   only when no byte of that segment came, and a segment still coming, however slowly, is waited
-   for. When no connected peer names one that verified, it keeps its levels and picks again 15 s
-   later. A `have` counts while its peer is connected, and video-room connections close when idle,
-   so before it picks again a page offers to more of the video room, as when it wants a file, and
-   asks each new peer `list`. A rendition the viewer picked is waited for. A peer whose `have` names
-   a rendition and then answers `missing` for its playlist or init has its `have` ignored for the
-   session, unless the page had already counted two sends of that file from that peer on the
-   channel: that `missing` is the two-send limit's (point 2) and says nothing of what the peer
-   holds. A node usually holds its renditions whole; a page holds what it has watched, in part,
-   unless it keeps the video whole.
+   only once 15 s have passed with no byte of that segment, so a restart comes only after its
+   transfer has stopped for 15 s (dropping what came before), at most one per 15 s, and a segment
+   that keeps coming, however slowly, is waited for. When no connected peer names one that verified,
+   it keeps its levels and picks again 15 s later. A `have` counts while its peer is connected, and
+   video-room connections close when idle, so before it picks again a page offers to more of the
+   video room, as when it wants a file, and asks each new peer `list`. A rendition the viewer picked
+   is waited for. A peer whose `have` names a rendition and then answers `missing` for its playlist
+   or init has its `have` ignored for the session, unless the page had already counted two sends of
+   that file from that peer on the channel: that `missing` is the two-send limit's (point 2) and
+   says nothing of what the peer holds. A node usually holds its renditions whole; a page holds what
+   it has watched, in part, unless it keeps the video whole.
 4. **Bootstrap with only the manifest**, for a page that asks peers first or only (point 5; a page
    that asks an origin first starts from it as today): join the video room and offer to the peers
    met; `get` the hash list from one, hedge to another after 2 s; verify it; `list` the peers; `get`
