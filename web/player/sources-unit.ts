@@ -130,6 +130,19 @@ eq('host of junk', hostOf('not a url'), null);
   eq('stopped twice: last', drain(set, null, T + 3 * REST_MS), ['https://o.example', 'https://c.example']);
 }
 {
+  // Whether any could be asked now: not one that rests or is out, and asking changes nothing.
+  const set = new SourceSet(counter());
+  eq('any: none', set.any(null, T), false);
+  set.update([src('https://c.example', 1), src('https://o.example', 3)], T);
+  eq('any', [set.any(null, T), set.any(null, T)], [true, true]);
+  set.outcome('https://o.example', { kind: 'bad-bytes' }, T);
+  set.outcome('https://c.example', { kind: 'error' }, T);
+  set.outcome('https://c.example', { kind: 'error' }, T);
+  eq('any: one out, one resting', set.any(null, T), false);
+  eq('any: rested', set.any(null, T + REST_MS), true);
+  eq('any: nothing was marked as asked', drain(set, null, T + REST_MS), ['https://c.example']);
+}
+{
   // Bytes that do not verify: never again, even after a wake.
   const set = new SourceSet(counter());
   set.update([src('https://c.example', 1), src('https://o.example', 3)], T);
