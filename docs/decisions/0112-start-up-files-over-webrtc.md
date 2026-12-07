@@ -153,17 +153,21 @@ checks.
    the others and plays on from there. When no other verifies it offers all again and from then on
    sets none aside, but keeps choosing: it offers every allowed rendition a `have` names, whole or
    in part, once its playlist and init verify (peers that come later included). After each further
-   15 s that playback stands still on one segment it picks its levels again and moves playback to
-   the offered rendition it waited for least recently, so a rendition that stalls is never kept
-   while another verified one is offered; when no connected peer names one that verified, it keeps
-   its levels and picks again 15 s later. A `have` counts while its peer is connected, and
-   video-room connections close when idle, so before it picks again a page offers to more of the
-   video room, as when it wants a file, and asks each new peer `list`. A rendition the viewer picked
-   is waited for. A peer whose `have` names a rendition and then answers `missing` for its playlist
-   or init has its `have` ignored for the session, unless the page had already counted two sends of
-   that file from that peer on the channel: that `missing` is the two-send limit's (point 2) and
-   says nothing of what the peer holds. A node usually holds its renditions whole; a page holds what
-   it has watched, in part, unless it keeps the video whole.
+   15 s that playback stands still on one segment with no byte of it from a peer it picks its levels
+   again and moves playback to the offered rendition it waited for least recently, so a rendition
+   that sends nothing is never kept while another verified one is offered. A move restarts that
+   segment from its first byte (hls.js drops a fragment it has in part), so the restarts are
+   bounded: each rendition is set aside at most once before the restore, and after it playback moves
+   only when no byte of that segment came, and a segment still coming, however slowly, is waited
+   for. When no connected peer names one that verified, it keeps its levels and picks again 15 s
+   later. A `have` counts while its peer is connected, and video-room connections close when idle,
+   so before it picks again a page offers to more of the video room, as when it wants a file, and
+   asks each new peer `list`. A rendition the viewer picked is waited for. A peer whose `have` names
+   a rendition and then answers `missing` for its playlist or init has its `have` ignored for the
+   session, unless the page had already counted two sends of that file from that peer on the
+   channel: that `missing` is the two-send limit's (point 2) and says nothing of what the peer
+   holds. A node usually holds its renditions whole; a page holds what it has watched, in part,
+   unless it keeps the video whole.
 4. **Bootstrap with only the manifest**, for a page that asks peers first or only (point 5; a page
    that asks an origin first starts from it as today): join the video room and offer to the peers
    met; `get` the hash list from one, hedge to another after 2 s; verify it; `list` the peers; `get`
@@ -319,17 +323,17 @@ checks.
   first `data` counted toward the file's two sends; a file sent twice asked of that peer no more on
   that channel); the levels (a rendition is set aside once playback has stood still 15 s on one
   segment, however many bytes of it or of later segments come, once, and taken back when no other
-  verifies); a well-formed `have` naming an index past the list's end, ignored; the video room (no
-  offer to a peer whose file channel serves, an offer to one whose stream-room `hello` serves
-  nothing, and in glare a page that serves none keeps its own offer); with no origin and no level
-  verified at 8 s, more offers to the video room and a new probe when a peer comes; with no origin
-  and the master playlist unverified at 8 s (no peer sends it), the player not started until a peer
-  does; picking levels again offers to more of the video room first, so a peer whose video-room
-  connection closed names its renditions again; every request on a channel with a `req` never used
-  before; the tiers (`null` and deadlines fall through, a provider's bytes are verified again, no
-  "every source failed" before every tier has); `open()` with no origin (accepted only with
-  `manifestJson` and Nostr signaling; rejected at once when WebRTC is blocked; `peers-only` never
-  calls `fetch`).
+  verifies; after that, playback moves only after 15 s with no byte of the segment); a well-formed
+  `have` naming an index past the list's end, ignored; the video room (no offer to a peer whose file
+  channel serves, an offer to one whose stream-room `hello` serves nothing, and in glare a page that
+  serves none keeps its own offer); with no origin and no level verified at 8 s, more offers to the
+  video room and a new probe when a peer comes; with no origin and the master playlist unverified at
+  8 s (no peer sends it), the player not started until a peer does; picking levels again offers to
+  more of the video room first, so a peer whose video-room connection closed names its renditions
+  again; every request on a channel with a `req` never used before; the tiers (`null` and deadlines
+  fall through, a provider's bytes are verified again, no "every source failed" before every tier
+  has); `open()` with no origin (accepted only with `manifestJson` and Nostr signaling; rejected at
+  once when WebRTC is blocked; `peers-only` never calls `fetch`).
 - **Browser end to end** (`web/player/e2e-no-origin.ts`): the test server serves the page and its
   WASM and has no origin route at all from the first moment; a nutflixd seeds over a stock relay.
   Asserts the first frame, 20 s of play, levels equal to what nutflixd holds, and no HTTP request but

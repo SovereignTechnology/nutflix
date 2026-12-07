@@ -1016,21 +1016,26 @@ sets each rendition aside at most once in a session. When no other verifies, it 
 all it had set aside, and from then on it sets none aside but keeps choosing: it offers every
 allowed rendition that a connected peer's `have` names, in `whole` or in `part`, once that
 rendition's media playlist and init have verified, including those named by peers that join
-later. After each further 15 s that playback stands still waiting for one segment, it picks
-its levels again by that rule and moves playback to the offered rendition it has waited for
-least recently (one it has not waited for since the restore first), so a rendition that
-stalls is never kept while another verified one is offered. When no connected peer names an
-allowed rendition whose playlist and init have verified, it keeps its levels and playback
-where they are, and picks again after the next 15 s, by which time it has offered to more
-peers (below). A `have` counts only while its peer is connected, and a video-room connection
-closes once idle (§6.9), so before it picks its levels again a page offers to more peers of
-the video room, as when it wants a file (§6.9, joining it again if it left), and asks each
-new peer `list`: a peer whose connection has closed can name its renditions again. It waits
-for a rendition its viewer picked. A peer whose `have` names a rendition and then answers
-`missing` for its playlist or init has its `have` ignored for the rest of the session, unless
-the page had already counted two sends of that file from that peer on the channel: that
-`missing` is the limit's (above) and says nothing of what the peer holds. A `have` orders
-peers and selects levels; it never makes a page trust a byte.
+later. After each further 15 s that playback stands still waiting for one segment with no
+byte of it from a peer meanwhile (bytes of segments after it, fetched ahead, do not count),
+it picks its levels again by that rule and moves playback to the offered rendition it has
+waited for least recently (one it has not waited for since the restore first), so a rendition
+that sends nothing is never kept while another verified one is offered. Moving playback
+restarts the segment it waits for from its first byte (a player drops a segment it has in
+part), so these rules bound the restarts: before the restore each rendition is set aside at
+most once, and after it playback moves only when no byte of that segment came, when a restart
+loses nothing; a segment still coming after the restore, however slowly, is waited for. When
+no connected peer names an allowed rendition whose playlist and init have verified, it keeps
+its levels and playback where they are, and picks again after the next 15 s, by which time it
+has offered to more peers (below). A `have` counts only while its peer is connected, and a
+video-room connection closes once idle (§6.9), so before it picks its levels again a page
+offers to more peers of the video room, as when it wants a file (§6.9, joining it again if it
+left), and asks each new peer `list`: a peer whose connection has closed can name its
+renditions again. It waits for a rendition its viewer picked. A peer whose `have` names a
+rendition and then answers `missing` for its playlist or init has its `have` ignored for the
+rest of the session, unless the page had already counted two sends of that file from that
+peer on the channel: that `missing` is the limit's (above) and says nothing of what the peer
+holds. A `have` orders peers and selects levels; it never makes a page trust a byte.
 
 **Starting from a manifest.** A page that holds a video's signed manifest, verified (NFX-02
 §4), signals over Nostr, and asks peers first or only for its files (§1; a page with no origin
