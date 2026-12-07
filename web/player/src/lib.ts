@@ -84,6 +84,7 @@ import {
   type MeshTuning,
   PeerBook,
   PlayIntent,
+  SegmentBytes,
   checkSegmentSource,
   meshConfig,
   probeWebRtc,
@@ -909,6 +910,8 @@ function start(
   /** Changes where the mesh takes segments from, while it plays; set once there is a mesh. */
   let applySource: ((source: SegmentSource) => void) | null = null;
   const book = new PeerBook();
+  // What peers sent of each segment: the set-aside wait counts the one playback needs (§6.10).
+  const segmentBytes = new SegmentBytes();
   const nostr = o.nostr;
   let engine: string;
   if (o.signaling !== null) {
@@ -937,6 +940,7 @@ function start(
       ...(o.httpWindow === undefined ? {} : { httpWindow: o.httpWindow }),
       segmentSource: o.segmentSource,
       peerWaitMs: o.peerWaitMs,
+      segmentBytes,
       onRescue: (url) => {
         emit({ type: 'rescue', url });
         log(`mesh: rescue over HTTPS: ${url}`);
@@ -1079,9 +1083,10 @@ function start(
       // With HTTPS first the origin delivers what peers do not: there is no wait to report.
       const starved = meshStats.source !== 'https-first' && el.readyState < HAVE_FUTURE_DATA && !el.ended && intent.wanted;
       starvedSince = starved ? (starvedSince ?? performance.now()) : null;
-      // Standing still on one segment, whatever bytes of it come (§6.10 "Which levels").
+      // Standing still on one segment (§6.10 "Which levels"); after the restore, a byte of it
+      // starts the wait again, as moving playback would restart a segment still coming.
       const need = starved ? neededSegment() : '';
-      if (meshStats.source === 'peers-only' && aside.stuck(starved, need, performance.now()) && !repicking) {
+      if (meshStats.source === 'peers-only' && aside.stuck(starved, need, segmentBytes.of(need), performance.now()) && !repicking) {
         repicking = true;
         setAside(() => starvedSince !== null && meshStats.source === 'peers-only')
           .catch((e: unknown) => log(`mesh: could not pick the levels again: ${message(e)}`))

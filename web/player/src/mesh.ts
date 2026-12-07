@@ -88,6 +88,50 @@ export interface MeshTuning {
   peerWaitMs?: number;
   /** A segment came over HTTPS although peers come first. */
   onRescue?: (url: string) => void;
+  /** Counts what peers send of each segment, for the set-aside wait (NFX-10 §6.10). */
+  segmentBytes?: SegmentBytes;
+}
+
+/** How many segments `SegmentBytes` remembers: the newest. */
+const SEGMENT_BYTES_KEPT = 256;
+
+/**
+ * The bytes peers sent of each segment, by URL. A page waiting for the segment playback needs
+ * counts only that segment's bytes (NFX-10 §6.10 "Which levels"): bytes of segments fetched
+ * ahead must not keep a stalled rendition offered. The engine (p2p-media-loader-core 4.0.0)
+ * asks a peer for one segment at a time (`Peer.downloadingSegment`) and names the peer when that
+ * download starts, so a peer's chunks between its start and its end are that segment's.
+ */
+export class SegmentBytes {
+  readonly #sending = new Map<string, string>();
+  readonly #bytes = new Map<string, number>();
+
+  /** `peerId` began sending the segment at `url`. */
+  started(peerId: string, url: string): void {
+    this.#sending.set(peerId, url);
+  }
+
+  /** `peerId`'s download ended: loaded, failed, aborted, or the peer closed. */
+  ended(peerId: string): void {
+    this.#sending.delete(peerId);
+  }
+
+  /** `n` bytes came from `peerId`: they belong to the segment it is sending, if any. */
+  received(peerId: string, n: number): void {
+    const url = this.#sending.get(peerId);
+    if (url === undefined) return;
+    const had = this.#bytes.get(url);
+    if (had === undefined && this.#bytes.size >= SEGMENT_BYTES_KEPT) {
+      const oldest = this.#bytes.keys().next().value;
+      if (oldest !== undefined) this.#bytes.delete(oldest);
+    }
+    this.#bytes.set(url, (had ?? 0) + n);
+  }
+
+  /** The bytes peers sent of the segment at `url` so far. */
+  of(url: string): number {
+    return this.#bytes.get(url) ?? 0;
+  }
 }
 
 /** `OpenCommon.peerWaitMs`'s default and bound. */
@@ -595,13 +639,19 @@ export function meshConfig(
         const e = hls.p2pEngine;
         e.addEventListener('onChunkDownloaded', (n: number, source: string, peerId?: string) => {
           if (source === 'p2p' || source === 'http') stats.bytes[source] += n;
-          if (source === 'p2p' && peerId !== undefined) book.received(peerId, n);
+          if (source === 'p2p' && peerId !== undefined) {
+            book.received(peerId, n);
+            tuning.segmentBytes?.received(peerId, n);
+          }
         });
         e.addEventListener('onChunkUploaded', (n: number, peerId?: string) => {
           stats.uploaded += n;
           if (peerId !== undefined) book.sent(peerId, n);
         });
         e.addEventListener('onSegmentStart', (d: { downloadSource?: string; peerId?: string; segment?: { runtimeId?: unknown; url?: unknown } }) => {
+          if (d.downloadSource === 'p2p' && typeof d.peerId === 'string' && typeof d.segment?.url === 'string') {
+            tuning.segmentBytes?.started(d.peerId, d.segment.url);
+          }
           if (d.downloadSource !== 'http') return;
           // Bounded: a download that neither loads, fails nor aborts would otherwise stay.
           if (httpBeganAsRescue.size >= 256) httpBeganAsRescue.clear();
@@ -609,6 +659,7 @@ export function meshConfig(
         });
         const forget = (d: { downloadSource?: string; peerId?: string; segment?: { runtimeId?: unknown; url?: unknown } }): void => {
           if (d.downloadSource === 'http') httpBeganAsRescue.delete(segmentKey(d));
+          if (d.downloadSource === 'p2p' && typeof d.peerId === 'string') tuning.segmentBytes?.ended(d.peerId);
         };
         e.addEventListener('onSegmentError', forget);
         e.addEventListener('onSegmentAbort', forget);
@@ -618,7 +669,10 @@ export function meshConfig(
             stats.startup.segmentMs ??= since();
           }
           if (d.downloadSource === 'p2p') stats.startup.peerSegmentMs ??= since();
-          if (d.downloadSource === 'p2p' && d.peerId !== undefined) book.segment(d.peerId);
+          if (d.downloadSource === 'p2p' && d.peerId !== undefined) {
+            book.segment(d.peerId);
+            tuning.segmentBytes?.ended(d.peerId);
+          }
           // This one came over HTTP, and peers came first when its download began: a rescue.
           if (d.downloadSource === 'http') {
             const key = segmentKey(d);
@@ -636,7 +690,10 @@ export function meshConfig(
           stats.startup.peerMs ??= since();
           book.connect(d);
         });
-        e.addEventListener('onPeerClose', (d: { peerId?: string; infoHash?: string }) => book.close(d));
+        e.addEventListener('onPeerClose', (d: { peerId?: string; infoHash?: string }) => {
+          book.close(d);
+          if (typeof d.peerId === 'string') tuning.segmentBytes?.ended(d.peerId);
+        });
       },
     },
   };

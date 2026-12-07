@@ -202,7 +202,7 @@ export function cutMaster(text: string, base: string, keep: ReadonlySet<string>)
   return { text: out, kept: left.length };
 }
 
-/** How long playback of a page that asks peers only stands still on one segment, whatever bytes of it come, before it gives up on the rendition. */
+/** How long playback of a page that asks peers only stands still on one segment before it gives up on the rendition (after the restore: with no byte of it). */
 export const SET_ASIDE_AFTER_MS = 15_000;
 
 /**
@@ -210,13 +210,16 @@ export const SET_ASIDE_AFTER_MS = 15_000;
  * a page that takes segments from peers only, its playback standing still for `SET_ASIDE_AFTER_MS`
  * on one segment, whatever bytes of it or of later segments come (a peer too slow to keep playback
  * going is no better than none), gives up on the rendition it waits for and picks its levels again
- * without it. Each is set aside
- * once; when no other verifies, all are offered again and none is set aside after that: each
- * further wait moves playback to the offered rendition waited for least recently (`next`).
+ * without it. Each is set aside once; when no other verifies, all are offered again and none is
+ * set aside after that: each further wait, with no byte of the segment from a peer (bytes of
+ * segments fetched ahead do not count), moves playback to the offered rendition waited for least
+ * recently (`next`). A move restarts the segment from its first byte, so a segment still coming
+ * after the restore is waited for: the restarts stay bounded.
  */
 export class SetAside {
   readonly #ids = new Set<string>();
   #segment: string | null = null;
+  #bytes = -1;
   #since: number | null = null;
   #restored = false;
   /** Since the restore: when playback last waited for each rendition. */
@@ -224,12 +227,16 @@ export class SetAside {
 
   /**
    * Whether the play has waited long enough: `starved` now, for `segment` (what playback needs
-   * next). Only another segment, or playback going on, starts the wait again: bytes of this one
-   * do not, so a peer that sends it too slowly cannot keep the rendition offered.
+   * next), of which peers have sent `bytes` so far. Another segment, or playback going on, starts
+   * the wait again. Before the restore bytes of this one do not, so a peer that sends it too
+   * slowly cannot keep the rendition offered; after it they do, so a move never restarts a
+   * segment still coming.
    */
-  stuck(starved: boolean, segment: string, now: number): boolean {
-    if (!starved || segment !== this.#segment || this.#since === null) {
+  stuck(starved: boolean, segment: string, bytes: number, now: number): boolean {
+    const more = this.#restored && bytes !== this.#bytes;
+    if (!starved || segment !== this.#segment || more || this.#since === null) {
       this.#segment = segment;
+      this.#bytes = bytes;
       this.#since = starved ? now : null;
       return false;
     }
