@@ -156,9 +156,11 @@ reports changes. When a request without `cursor` carries the current `rev`, the 
 ```
 
 - Pages run from the most recently added video. A page holds at most 100 videos, and
-  fewer when one more would take the reply past the frame limit (§2): a page always fits.
-  `next` is absent on the last page; otherwise the client sends it back as `cursor`, with
-  no `rev`, for the following page. A cursor the node did not make: `invalid`.
+  fewer when one more would take the reply past the frame limit (§2), so a page always
+  fits. The field limits keep one video's entry under 6 KiB, so every page but the last
+  holds at least 40. `next` is absent on the last page; otherwise the client sends it
+  back as `cursor`, with no `rev`, for the following page. A cursor the node did not
+  make: `invalid`.
 - A cursor names the last video of its page, not a revision: a video added while a client
   pages shows in its next pass, and one removed is skipped. Every page carries the `rev`
   it was read at. A client keeps the first page's, so a list that changed while it paged
@@ -174,9 +176,11 @@ reports changes. When a request without `cursor` carries the current `rev`, the 
   since it started.
 - `seeders` is how many seeders the node knows for the video, itself not counted.
 - `title` is at most 200 characters. The node caps it; a client still treats it as hostile.
-- At most 1000 videos in all, so at most 10 pages. A node that holds more reports the
-  1000 most recently added, and its last page says `"truncated": true`. A client reads at
-  most 10 pages a pass, whatever a node sends.
+- At most 1000 videos in all. A node that holds more reports the 1000 most recently
+  added, and its last page says `"truncated": true`. A client stops a pass at 1000 videos
+  or 25 pages, whatever a node sends. A pass it had to stop is incomplete: it does not
+  keep that pass's `rev`, so its next pass reads from the first page again and is never
+  answered `unchanged` for videos it did not get.
 - A client starts a pass at most once a second.
 
 ### 4.4 `sources` and `routes` (read)
@@ -220,12 +224,13 @@ start. Reply: `{"restarted": true}`. Until the restart is done other methods ans
   info, query or fragment; at most 255 characters. `ws://`, `localhost`, and loopback,
   private, link-local and unique-local addresses are refused: over the socket, a relay
   URL would otherwise make the node send a request to any address on the local network.
-  A name is checked where the node connects: for a relay set over the socket, the node
-  looks at the address each TCP connection reached, before it sends anything on it, and
-  closes it when that address is loopback, private, link-local, shared (100.64.0.0/10) or
-  unique-local. It does so on every connection, so a name that later resolves to a
-  private address is caught too. A node that needs a `ws://` or local relay names it on
-  the command line, which pins it; relays from the command line are not checked.
+  A name is checked before the node connects: for a relay set over the socket, the node
+  resolves the name itself for every connection, drops each address that is loopback,
+  private, link-local, shared (100.64.0.0/10) or unique-local, and connects only to an
+  address it kept, with the name still used for TLS. No packet goes to a refused address,
+  and a name that later resolves to a private one is caught too. A node that needs a
+  `ws://` or local relay names it on the command line, which pins it; relays from the
+  command line are not checked.
 - `iroh_relays`: 0 to 8 URLs, `https://` only, the same rules. iroh resolves and connects
   to these itself, so a name is checked when it is set and each time the node starts; one
   that moves to a private address in between is not caught.
