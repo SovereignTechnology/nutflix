@@ -120,16 +120,17 @@ checks.
      channel; a requester accepts answers interleaved, as NFX-12 §4 allows.
    - **Limits**: at most 8 open requests per channel in each direction, counted by each side from
      send (or arrival) to the last answer or `cancel`, so requests that cross never add up; each
-     file sent at most twice per channel, a `get` counting from its first `data`, so one cancelled
-     or refused before its turn costs nothing. A file sent twice is unavailable from that peer while
-     the channel lasts: the requester counts the `get`s of it whose first `data` came and asks that
-     peer no more for it there, but other peers; a new connection to it, once this one has closed
-     (an idle video-room connection after 20 s), counts afresh, so retries never keep a connection
-     open. A node charges file requests to the budget its segment requests use per connection (burst
-     60, then 20 per second; over it the connection is dropped: `rtc_serve.rs:41-42, 395`), counts
-     their queued bytes in the same 16 MiB (`rtc_serve.rs:35`), and answers `busy` over its global
-     budget (`rtc_serve.rs:43-44, 405`). The web library: burst 30, then 10 per second, per
-     connection.
+     file sent at most twice per channel, a `get` counting once its first `data` is written to the
+     transport, so one cancelled or refused before then costs nothing. A file sent twice is
+     unavailable from that peer while the channel lasts: the requester counts the `get`s of it whose
+     first `data` came, one that came after its `cancel` included (the one answer to a cancelled
+     request it does not ignore), so both sides count the same sends, and asks that peer no more for
+     it there, but other peers; a new connection to it, once this one has closed (an idle video-room
+     connection after 20 s), counts afresh, so retries never keep a connection open. A node charges
+     file requests to the budget its segment requests use per connection (burst 60, then 20 per
+     second; over it the connection is dropped: `rtc_serve.rs:41-42, 395`), counts their queued
+     bytes in the same 16 MiB (`rtc_serve.rs:35`), and answers `busy` over its global budget
+     (`rtc_serve.rs:43-44, 405`). The web library: burst 30, then 10 per second, per connection.
    - **Choosing peers** follows NFX-17 §4.3 as for sources: one peer's bytes per file, give up after
      4 s without a byte from the peer on the channel, of any file (a `get` queued behind another is
      waiting, not stalled) or below the floor (sending `cancel` for each request it gives up on, so
@@ -193,17 +194,18 @@ checks.
    in all, its own first, then the creator's. Only public beacons travel there (decision record
    0114): never the one a seeder sends to relays on its own networks, nor another signer's naming
    anything but public unicast addresses, as NFX-03 §4 keeps them off a beacon for public relays (a
-   6to4 or other address embedding a private one included); such a beacon is left out whole, never
-   changed. A reader accepts one that passes NFX-03 at its clock, names the video it plays in `a`,
-   and is dated at most 30 s ahead; it keeps the newest per signer and drops it at `expiration`. It
-   trusts it as NFX-17 §§4.1-4.2 trust a beacon that arrived in a tell: **the creator's own beacon
-   (signer = the creator in `a` = the manifest's author) is tier 1 wherever it came from**, so its
-   `stun` endpoint counts (NFX-10 §1 rule 3); a key with a positive trusted score (NFX-16 §4) is
-   tier 2; any other key is a pool entry: `https` endpoints only, no weight, no STUN server. The
-   manifest names no seeders, and this does not add a tag that would make it. A peer re-serves only
-   the exact event it received, verified and live, never re-signed. A page re-serves those of keys
-   in tiers 1 and 2, and of keys whose beacon it got from a peer that then delivered it a file that
-   verified. Presence cannot carry beacons: readers drop a presence whose content is not empty
+   6to4 or other address embedding a private one included), in `iroh` and `stun` endpoints and as
+   the host of an `https` endpoint; such a beacon is left out whole, never changed. A reader accepts
+   one that passes NFX-03 at its clock, names the video it plays in `a`, and is dated at most 30 s
+   ahead; it keeps the newest per signer and drops it at `expiration`. It trusts it as NFX-17
+   §§4.1-4.2 trust a beacon that arrived in a tell: **the creator's own beacon (signer = the creator
+   in `a` = the manifest's author) is tier 1 wherever it came from**, so its `stun` endpoint counts
+   (NFX-10 §1 rule 3); a key with a positive trusted score (NFX-16 §4) is tier 2; any other key is a
+   pool entry: `https` endpoints only, no weight, no STUN server. The manifest names no seeders, and
+   this does not add a tag that would make it. A peer re-serves only the exact event it received,
+   verified and live, never re-signed. A page re-serves those of keys in tiers 1 and 2, and of keys
+   whose beacon it got from a peer that then delivered it a file that verified. Presence cannot
+   carry beacons: readers drop a presence whose content is not empty
    (`crates/nfx-proto/src/signal.rs:472-474`), and NIP-DC defines it so.
 8. **Sources in tiers.** The web library's `SessionSources.get`
    (`web/player/src/session-sources.ts`) asks its tiers in order, the next only when the one before
@@ -309,19 +311,21 @@ checks.
   daemon test in which a native requester takes the hash list and an init over a real connection.
 - **Web library, unit**: the codec over the vectors; the requester (hello within 3 s, hedge at 2 s,
   give-up at 4 s without a byte on the channel, not while a file asked before it is still coming,
-  `missing` and `busy` move on, a mismatch drops the peer, late data after `cancel` ignored); the
-  levels (a rendition is set aside after 15 s with no byte of the segment playback needs, however
-  many bytes of later segments come, once, and taken back when no other verifies); a well-formed
-  `have` naming an index past the list's end, ignored; the video room (no offer to a peer whose file
-  channel serves, an offer to one whose stream-room `hello` serves nothing, and in glare a page that
-  serves none keeps its own offer); with no origin and no level verified at 8 s, more offers to the
-  video room and a new probe when a peer comes; with no origin and the master playlist unverified at
-  8 s (no peer sends it), the player not started until a peer does; picking levels again offers to
-  more of the video room first, so a peer whose video-room connection closed names its renditions
-  again; every request on a channel with a `req` never used before; the tiers (`null` and deadlines
-  fall through, a provider's bytes are verified again, no "every source failed" before every tier
-  has); `open()` with no origin (accepted only with `manifestJson` and Nostr signaling; rejected at
-  once when WebRTC is blocked; `peers-only` never calls `fetch`).
+  `missing` and `busy` move on, a mismatch drops the peer, late data after `cancel` ignored, but its
+  first `data` counted toward the file's two sends; a file sent twice asked of that peer no more on
+  that channel); the levels (a rendition is set aside after 15 s with no byte of the segment
+  playback needs, however many bytes of later segments come, once, and taken back when no other
+  verifies); a well-formed `have` naming an index past the list's end, ignored; the video room (no
+  offer to a peer whose file channel serves, an offer to one whose stream-room `hello` serves
+  nothing, and in glare a page that serves none keeps its own offer); with no origin and no level
+  verified at 8 s, more offers to the video room and a new probe when a peer comes; with no origin
+  and the master playlist unverified at 8 s (no peer sends it), the player not started until a peer
+  does; picking levels again offers to more of the video room first, so a peer whose video-room
+  connection closed names its renditions again; every request on a channel with a `req` never used
+  before; the tiers (`null` and deadlines fall through, a provider's bytes are verified again, no
+  "every source failed" before every tier has); `open()` with no origin (accepted only with
+  `manifestJson` and Nostr signaling; rejected at once when WebRTC is blocked; `peers-only` never
+  calls `fetch`).
 - **Browser end to end** (`web/player/e2e-no-origin.ts`): the test server serves the page and its
   WASM and has no origin route at all from the first moment; a nutflixd seeds over a stock relay.
   Asserts the first frame, 20 s of play, levels equal to what nutflixd holds, and no HTTP request but

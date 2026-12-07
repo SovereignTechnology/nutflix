@@ -900,7 +900,9 @@ name the roles in one exchange.
   `busy` (it is over a limit now: ask elsewhere). A requester accepts answers to different
   requests interleaved.
 - `cancel` ends an open request: the server sends nothing more for it. A requester ignores
-  any answer for a `req` that is not open; it may have crossed a `cancel`.
+  any answer for a `req` that is not open; it may have crossed a `cancel`. One such answer
+  still counts: the first `data` of a `get` it cancelled, toward that file's two sends
+  (below), as the server counts it.
 - `list` asks which renditions of the hash list `root` the server holds, for a hash list of
   the channel's video only. `have` answers it: a JSON object `{"whole":[…],"part":[…]}`, two
   arrays of distinct integers from 0 to 31, none in both arrays (other members are ignored).
@@ -963,19 +965,20 @@ serves from its store, which verifies on read, as it does segments.
   wants more waits for an answer; a ninth open request from a peer is a protocol error.
 - A server charges each request to a per-connection budget, and sends one file at most twice
   on a channel, so a peer cannot turn small requests into repeated large uploads: a `get`
-  counts once the server sends its first `data`, so one cancelled, or answered `missing` or
-  `busy`, before its turn costs nothing, and a `get` for a file already sent twice there is
-  answered `missing`. Such a file is unavailable from that peer while the channel lasts: a
-  requester counts the `get`s of a file whose first `data` came on a channel, and after two
-  it asks that peer for that file no more there, but looks for it elsewhere (below). A new
-  connection to that peer, once this one has closed (an idle video-room connection closes
-  after 20 s, §6.9), opens a channel with a count of its own, so the limit bounds the uploads
-  of a file per connection and never keeps a connection open with retries. A node charges the
-  budget its segment requests already use: requests on both channels of a connection stay
-  within 60 at once and then 20 a second, a connection over it is dropped, and the bytes
-  queued on both channels together stay within 16 MiB. Over its budget for all connections, a
-  node answers `busy`. The reference library allows 30 at once and then 10 a second per
-  connection, and closes the file channel of a peer over it.
+  counts once the server has written its first `data` to the transport, not merely queued it,
+  so one cancelled, or answered `missing` or `busy`, before then costs nothing, and a `get`
+  for a file already sent twice there is answered `missing`. Such a file is unavailable from
+  that peer while the channel lasts: a requester counts the `get`s of a file whose first
+  `data` came on a channel, one that came after its `cancel` included, so both sides count
+  the same sends, and after two it asks that peer for that file no more there, but looks for
+  it elsewhere (below). A new connection to that peer, once this one has closed (an idle
+  video-room connection closes after 20 s, §6.9), opens a channel with a count of its own, so
+  the limit bounds the uploads of a file per connection and never keeps a connection open
+  with retries. A node charges the budget its segment requests already use: requests on both
+  channels of a connection stay within 60 at once and then 20 a second, a connection over it
+  is dropped, and the bytes queued on both channels together stay within 16 MiB. Over its
+  budget for all connections, a node answers `busy`. The reference library allows 30 at once
+  and then 10 a second per connection, and closes the file channel of a peer over it.
 
 **Choosing peers.** A requester asks one peer at a time for a file and builds the file from
 that peer's bytes only, as NFX-17 §4.3 says of sources: it gives up on a peer for a file when
@@ -1067,8 +1070,8 @@ networks (NFX-03 §4), and it serves another signer's only when none of its endp
 address that NFX-03 §4 keeps off a beacon for public relays: anything but a public unicast
 address (private, shared, loopback, link-local, unique-local, documentation or another
 special-purpose address, a 6to4 or other address that embeds one included), in an `iroh`
-endpoint's `addrs` or tickets or a `stun` endpoint's `addrs`. It leaves out such a beacon
-whole, never changing one. A reader:
+endpoint's `addrs` or tickets, a `stun` endpoint's `addrs` or the host of an `https` endpoint
+written as an address. It leaves out such a beacon whole, never changing one. A reader:
 
 - takes an event only if it passes every NFX-03 check at the reader's clock, its `a` is the
   address of the video the reader plays (so its creator is the manifest's author), and its
