@@ -153,8 +153,13 @@ pub(crate) struct FileChan {
     todo: VecDeque<(u32, String)>,
     /// The file being sent: its request, its bytes, how far.
     sending: Option<(u32, Bytes, usize)>,
-    /// Messages ready to write, each with the request it answers (`None`: our `hello`).
+    /// Messages ready to write, each with the request it answers (`None`: our `hello`). Taken
+    /// off with [`FileChan::pop_sent`] once written.
     pub out: VecDeque<(Option<u32>, Bytes)>,
+    /// Requests whose file has `data` in `out` and none written yet, with that file: a file counts
+    /// toward its two sends only once its first `data` has gone, so a `cancel` that drops it from
+    /// `out` first costs nothing, and both sides count the same sends (NFX-10 §6.10).
+    unsent: BTreeMap<u32, [u8; 32]>,
     /// When the channel last had work: a request read, or an answer still being sent (see
     /// [`FileChan::idle_for`]), or the opening. What a video-room connection idles from.
     pub last_answer: Instant,
@@ -190,6 +195,7 @@ impl FileChan {
             todo: VecDeque::new(),
             sending: None,
             out,
+            unsent: BTreeMap::new(),
             last_answer: now,
             served: 0,
             max_data: max_message.saturating_sub(5).clamp(1, fc::MAX_DATA),
@@ -276,6 +282,17 @@ impl FileChan {
             self.sending = None;
         }
         self.out.retain(|(r, _)| *r != Some(req));
+        self.unsent.remove(&req);
+    }
+
+    /// The front of `out` was written to the transport: take it off, and count a file toward its
+    /// two sends when that was its first `data`.
+    pub(crate) fn pop_sent(&mut self) {
+        if let Some((Some(req), _)) = self.out.pop_front()
+            && let Some(sha) = self.unsent.remove(&req)
+        {
+            self.book.begin(sha);
+        }
     }
 
     /// Move the next `data` messages into `out` while it and the transport (`buffered`) hold
@@ -289,8 +306,11 @@ impl FileChan {
                 };
                 match fetch(&sha) {
                     Some(bytes) if !bytes.is_empty() => {
-                        // From its first `data` it counts toward the file's two sends.
-                        self.book.begin(req);
+                        // It counts toward the file's two sends once its first `data` is written.
+                        let mut raw = [0u8; 32];
+                        if hex::decode_to_slice(&sha, &mut raw).is_ok() {
+                            self.unsent.insert(req, raw);
+                        }
                         self.sending = Some((req, bytes, 0));
                     }
                     _ => {
@@ -466,7 +486,10 @@ mod tests {
             if f.out.is_empty() {
                 return got;
             }
-            got.extend(f.out.drain(..).map(|(_, b)| b.to_vec()));
+            while let Some((_, b)) = f.out.front() {
+                got.push(b.to_vec());
+                f.pop_sent();
+            }
         }
     }
 
@@ -595,6 +618,69 @@ mod tests {
             Duration::from_secs(5),
             "idle from the end of the transfer, not from the request"
         );
+    }
+
+    #[test]
+    fn a_send_counts_once_its_first_data_is_written() {
+        // NFX-10 §6.10: a file counts toward its two sends once its first `data` has gone to the
+        // transport, so a `cancel` that drops it from the queue first costs nothing, and the
+        // requester, which counts the first `data` it receives, counts the same.
+        let x = fixture();
+        let now = Instant::now();
+        let mut f = chan(now);
+        let (mut yes, mut yes2) = (|| true, || true);
+        let mut read = |f: &mut FileChan, m: Message<'_>| {
+            f.read(
+                &m.encode().unwrap(),
+                &x.files,
+                &x.store,
+                now,
+                &mut yes,
+                &mut yes2,
+            )
+        };
+        read(
+            &mut f,
+            Message::Hello {
+                version: 1,
+                flags: 0,
+            },
+        );
+        f.out.clear(); // our hello
+        let fetch = |s: &str| x.store.get(s).ok().map(Bytes::from);
+        // Three times: its first `data` is queued, then cancelled before it is written.
+        for req in [1, 2, 3] {
+            read(
+                &mut f,
+                Message::Get {
+                    req,
+                    sha: sha(&x.init_a),
+                },
+            );
+            f.refill(0, &mut |s| fetch(s));
+            assert!(!f.out.is_empty(), "queued");
+            read(&mut f, Message::Cancel { req });
+            assert!(f.out.is_empty(), "dropped before it was written");
+        }
+        // Then sent twice, and a third `get` is `missing`.
+        let mut ends = Vec::new();
+        for req in [4, 5, 6] {
+            read(
+                &mut f,
+                Message::Get {
+                    req,
+                    sha: sha(&x.init_a),
+                },
+            );
+            for b in drain(&mut f, &x.store) {
+                match Message::decode(&b).unwrap() {
+                    Message::End { req } => ends.push(format!("end {req}")),
+                    Message::Missing { req } => ends.push(format!("missing {req}")),
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(ends, ["end 4", "end 5", "missing 6"]);
     }
 
     #[test]

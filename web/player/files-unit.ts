@@ -135,7 +135,7 @@ class Server {
       if (mode === 'corrupt') return answer(fc.dataMessages(req, f.map((x) => x ^ 1)));
       if (mode === 'oversize') return answer(fc.dataMessages(req, new Uint8Array(f.length + 1)));
       // Its first `data` goes: it counts toward the file's two sends (NFX-10 §6.10).
-      this.book.begin(req);
+      this.book.begin(asked.sha);
       answer(fc.dataMessages(req, f));
     }, this.o.delayMs ?? 1);
   }
@@ -352,7 +352,7 @@ const all = new Map([
     for (let req = queue.shift(); req !== undefined; req = queue.shift()) {
       const f = files.get(asked.get(req) ?? '');
       if (f === undefined) continue;
-      book.begin(req);
+      book.begin(asked.get(req) ?? '');
       for (const m of fc.dataMessages(req, f)) {
         if (!asked.has(req)) break;
         srv.send(m);
@@ -402,7 +402,7 @@ const all = new Map([
   }
   for (const req of [4, 5]) {
     admits.push(ask(req));
-    ch.begin(req);
+    ch.begin('ab'.repeat(32));
     ch.answered(req);
   }
   admits.push(ask(6));
@@ -419,6 +419,33 @@ const all = new Map([
   const got: string[] = [];
   for (let i = 0; i < 3; i++) got.push((await p.get(sha(small), 1000)).t);
   eq('peer: a file sent twice, then missing; the requester knows', [got, p.sentTwice(sha(small)), p.sentTwice(root)], [['file', 'file', 'missing'], true, false]);
+  p.close();
+}
+{
+  // A `data` that crosses our `cancel` still counts toward the file's two sends, as the server
+  // counts it once its first `data` is written (NFX-10 §6.10).
+  const small = bytes(60, 17);
+  const [page, srv] = pair();
+  srv.binaryType = 'arraybuffer';
+  const gets: number[] = [];
+  srv.addEventListener('message', (e) => {
+    const m = fc.decode(new Uint8Array(e.data as ArrayBuffer));
+    if (m.t === 'get') gets.push(m.req);
+  });
+  srv.send(fc.encode({ t: 'hello', version: 1, flags: fc.FLAG_FILES }));
+  const p = new FilePeer('c'.repeat(64), page);
+  await p.ready;
+  const answers: string[] = [];
+  for (let i = 0; i < 2; i++) {
+    const ctl = new AbortController();
+    const a = p.get(sha(small), 1000, ctl.signal);
+    await sleep(5);
+    ctl.abort();
+    for (const m of fc.dataMessages(gets[i] ?? -1, small)) srv.send(m);
+    answers.push((await a).t);
+    await sleep(5);
+  }
+  eq('peer: data that crossed our cancel counts toward the two sends', [answers, p.sentTwice(sha(small))], [['cancelled', 'cancelled'], true]);
   p.close();
 }
 {

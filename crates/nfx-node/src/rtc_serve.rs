@@ -433,7 +433,7 @@ impl Uploader {
         };
         match ch.write(true, msg) {
             Ok(true) => {
-                f.out.pop_front();
+                f.pop_sent();
                 true
             }
             Ok(false) => false,

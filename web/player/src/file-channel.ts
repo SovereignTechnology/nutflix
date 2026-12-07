@@ -358,10 +358,12 @@ export class Channel {
     return this.#open.delete(req);
   }
 
-  /** We send the first `data` of the file `req` asked for: it counts toward the file's two sends. */
-  begin(req: number): void {
-    const a = this.#open.get(req);
-    if (a?.t === 'file') this.#answered.set(a.sha, (this.#answered.get(a.sha) ?? 0) + 1);
+  /**
+   * We wrote the first `data` of the file `sha`: it counts toward the file's two sends. By file,
+   * not by request, which may have closed by then (its `end` queued behind that `data`).
+   */
+  begin(sha: string): void {
+    this.#answered.set(sha, (this.#answered.get(sha) ?? 0) + 1);
   }
 
   get openCount(): number {

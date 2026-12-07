@@ -60,6 +60,9 @@ interface Waiting {
   readonly signal: AbortSignal | undefined;
 }
 
+/** How many cancelled `get`s a channel remembers, waiting for a `data` that crossed the `cancel`. */
+const CANCELLED_KEPT = 64;
+
 export class FilePeer {
   readonly ready: Promise<number>;
   readonly #ch: DataChannelLike;
@@ -68,6 +71,11 @@ export class FilePeer {
   readonly #openShas = new Set<string>();
   /** How many of our `get`s of each file the peer began answering (their first `data` came). */
   readonly #begun = new Map<string, number>();
+  /**
+   * Our `get`s we cancelled before their first `data` came, by `req`: a `data` that crossed the
+   * `cancel` still counts toward the file's two sends, as the server counts it (NFX-10 §6.10).
+   */
+  readonly #cancelledGets = new Map<number, string>();
   readonly #waiting: Waiting[] = [];
   #nextReq = 1;
   #closed = false;
@@ -217,6 +225,14 @@ export class FilePeer {
         () => {
           if (this.#open.get(req) !== p) return;
           this.#settled(req, p);
+          if (p.kind === 'get' && p.got === 0 && p.sha !== null) {
+            this.#cancelledGets.set(req, p.sha);
+            // Kept only while an answer may still cross: the oldest go first.
+            for (const old of this.#cancelledGets.keys()) {
+              if (this.#cancelledGets.size <= CANCELLED_KEPT) break;
+              this.#cancelledGets.delete(old);
+            }
+          }
           this.#send({ t: 'cancel', req });
           p.settle({ t: 'cancelled' });
           this.#pump();
@@ -270,8 +286,16 @@ export class FilePeer {
   #answer(m: fc.Message): void {
     if (!('req' in m)) return;
     const p = this.#open.get(m.req);
-    // An answer for a request that is not open may have crossed our `cancel`.
-    if (p === undefined) return;
+    // An answer for a request that is not open may have crossed our `cancel`: ignored, but the
+    // first `data` of a `get` we cancelled still counts toward that file's sends.
+    if (p === undefined) {
+      const sha = this.#cancelledGets.get(m.req);
+      if (sha !== undefined) {
+        this.#cancelledGets.delete(m.req);
+        if (m.t === 'data') this.#begun.set(sha, (this.#begun.get(sha) ?? 0) + 1);
+      }
+      return;
+    }
     this.lastActivity = Date.now();
     const done = (a: Answer): void => {
       this.#settled(m.req, p);

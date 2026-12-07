@@ -413,8 +413,8 @@ pub enum Admit {
 /// been sent. A request is open from its arrival until the server's `end`, `missing`, `busy` or
 /// `have` for it, or the requester's `cancel`. Our own requests are the requester's to count
 /// (NFX-10 §6.10: 8 in each direction), so requests that cross never add up here. A file counts
-/// once its first `data` goes ([`Requests::begin`]): a `get` cancelled, or answered `missing`
-/// or `busy`, before its turn costs nothing.
+/// once its first `data` is written to the transport ([`Requests::begin`]): a `get` cancelled,
+/// or answered `missing` or `busy`, before then costs nothing.
 #[derive(Debug, Default)]
 pub struct Requests {
     open: BTreeMap<u32, Asked>,
@@ -444,13 +444,12 @@ impl Requests {
         Ok(Admit::Serve)
     }
 
-    /// The server sends the first `data` of the file `req` asked for: from now it counts toward
-    /// the file's two sends. Nothing for a `req` that is not an open `get`. One `get` of a file is
-    /// open at a time, so the count it was admitted under still holds.
-    pub fn begin(&mut self, req: u32) {
-        if let Some(Asked::File(sha)) = self.open.get(&req) {
-            *self.answered.entry(*sha).or_insert(0) += 1;
-        }
+    /// The server wrote the first `data` of the file `sha` to the transport: from now it counts
+    /// toward the file's two sends. By file, not by request: the request may have closed by then,
+    /// its `end` queued behind that `data`. A requester asks for a file again only once that
+    /// `end` (or its own `cancel`) has gone, so no `get` of it is admitted in between.
+    pub fn begin(&mut self, sha: [u8; 32]) {
+        *self.answered.entry(sha).or_insert(0) += 1;
     }
 
     /// The server answered `req` for the last time (`end`, `missing`, `busy` or `have`), or the
@@ -542,9 +541,9 @@ impl Channel {
         self.requests.close(req)
     }
 
-    /// We send the first `data` of the file `req` asked for ([`Requests::begin`]).
-    pub fn begin(&mut self, req: u32) {
-        self.requests.begin(req);
+    /// We wrote the first `data` of the file `sha` ([`Requests::begin`]).
+    pub fn begin(&mut self, sha: [u8; 32]) {
+        self.requests.begin(sha);
     }
 
     /// The requests the peer has open with us.
@@ -719,7 +718,7 @@ mod tests {
         }
         assert!(book.arrive(8, Asked::Beacons).is_err());
         // Req 0's first `data` goes, then it ends: file 0 has been sent once.
-        book.begin(0);
+        book.begin([0; 32]);
         assert!(book.close(0));
         assert!(!book.close(0));
         assert!(book.arrive(1, Asked::Beacons).is_err(), "1 is open");
@@ -730,8 +729,9 @@ mod tests {
         // File 0: sent once (req 0, closed above after its first `data`), sent again, then a
         // third `get` is `missing`.
         assert_eq!(book.arrive(10, Asked::File([0; 32])).unwrap(), Admit::Serve);
-        book.begin(10);
         book.close(10);
+        // Its first `data` is written after its `end` was queued, which closed it: still counted.
+        book.begin([0; 32]);
         assert_eq!(
             book.arrive(11, Asked::File([0; 32])).unwrap(),
             Admit::Missing
@@ -746,11 +746,15 @@ mod tests {
             );
             assert!(book.close(req));
         }
-        // `begin` of a `list`, or of a `req` that is not open, counts nothing.
-        assert_eq!(book.arrive(15, Asked::List([2; 32])).unwrap(), Admit::Serve);
-        book.begin(15);
-        book.begin(99);
-        assert_eq!(book.arrive(16, Asked::File([2; 32])).unwrap(), Admit::Serve);
+        // Sends count by file: two of file 2, and the next `get` of it is `missing`.
+        book.begin([2; 32]);
+        assert_eq!(book.arrive(15, Asked::File([2; 32])).unwrap(), Admit::Serve);
+        assert!(book.close(15));
+        book.begin([2; 32]);
+        assert_eq!(
+            book.arrive(16, Asked::File([2; 32])).unwrap(),
+            Admit::Missing
+        );
     }
 
     #[test]
