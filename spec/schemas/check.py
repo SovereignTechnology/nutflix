@@ -19,7 +19,10 @@ import jsonschema
 HERE = Path(__file__).resolve().parent
 VECTORS = HERE.parent / "test-vectors"
 
-SCHEMA_REJECTS_HASHLISTS = {"version-2", "meta-rendition-id", "bad-sha256", "unknown-role", "no-files"}
+SCHEMA_REJECTS_HASHLISTS = {
+    "version-2", "meta-rendition-id", "bad-sha256", "unknown-role", "no-files",
+    "33-renditions",  # the schema's maxItems: 32 (NFX-05 §2)
+}
 SCHEMA_REJECTS_BEACONS = {
     "content-not-json", "paying-without-mints", "paying-empty-mints", "no-endpoints", "chunks-missing",
 }
