@@ -7,9 +7,9 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::proto::{
-    self, AddOk, Call, Done, ErrorBody, ErrorCode, HelloOk, KeyCreateOk, KeysOk, ListOk, LookupOk,
-    PublishOk, Reason, RemoveOk, RoutesOk, Settings, SettingsGetOk, SettingsSetOk, SourcesOk,
-    State, StatusOk, Video, cap, setting,
+    self, AddOk, Call, Done, ErrorBody, ErrorCode, HelloOk, KeyCreateOk, KeysOk, LIST_PAGE, ListOk,
+    LookupOk, PublishOk, Reason, RemoveOk, RoutesOk, Settings, SettingsGetOk, SettingsSetOk,
+    SourcesOk, State, StatusOk, Video, cap, setting,
 };
 use crate::socket::Error;
 use crate::worker::Link;
@@ -20,6 +20,8 @@ pub struct Fake {
     hello: HelloOk,
     videos: Vec<Video>,
     rev: u64,
+    /// Videos a `list` page holds.
+    page: usize,
     settings: Settings,
     keys: Vec<String>,
     methods: Vec<&'static str>,
@@ -97,6 +99,7 @@ impl Fake {
             },
             videos,
             rev: 1,
+            page: LIST_PAGE,
             settings: Settings {
                 relays: vec!["wss://relay.example".into()],
                 iroh_relays: Vec::new(),
@@ -107,6 +110,17 @@ impl Fake {
             methods: Vec::new(),
             away: false,
         }
+    }
+
+    /// The same node answering `list` in pages of `page` videos.
+    pub fn paging(mut self, page: usize) -> Self {
+        self.page = page.max(1);
+        self
+    }
+
+    /// The videos it holds.
+    pub fn videos(&self) -> &[Video] {
+        &self.videos
     }
 
     /// The same node without capability `cap`.
@@ -181,22 +195,32 @@ impl Fake {
                     seeding_on: self.settings.seeding,
                 })
             }
-            Call::List(l) if l.rev == Some(self.rev) => json(&ListOk {
+            Call::List(l) if l.cursor.is_none() && l.rev == Some(self.rev) => json(&ListOk {
                 rev: self.rev,
                 unchanged: true,
-                held_bytes: None,
-                cap_bytes: None,
-                videos: None,
-                truncated: false,
+                ..ListOk::default()
             }),
-            Call::List(_) => json(&ListOk {
-                rev: self.rev,
-                unchanged: false,
-                held_bytes: Some(self.held()),
-                cap_bytes: Some(self.settings.cap_bytes),
-                videos: Some(self.videos.clone()),
-                truncated: false,
-            }),
+            Call::List(l) => {
+                // This fake's cursor is the index of the page's first video.
+                let start = match &l.cursor {
+                    None => 0,
+                    Some(c) => c
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|&i| i <= self.videos.len())
+                        .ok_or_else(|| ErrorBody::about(ErrorCode::Invalid, "cursor"))?,
+                };
+                let end = (start + self.page).min(self.videos.len());
+                json(&ListOk {
+                    rev: self.rev,
+                    unchanged: false,
+                    held_bytes: Some(self.held()),
+                    cap_bytes: Some(self.settings.cap_bytes),
+                    videos: Some(self.videos[start..end].to_vec()),
+                    next: (end < self.videos.len()).then(|| end.to_string()),
+                    truncated: false,
+                })
+            }
             Call::Sources(v) => self.find(&v.a).and_then(|_| json(&SourcesOk::default())),
             Call::Routes(v) => self.find(&v.a).and_then(|_| json(&RoutesOk::default())),
             Call::SettingsGet => json(&SettingsGetOk {

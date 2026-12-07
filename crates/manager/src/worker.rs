@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::proto::{Call, ErrorCode, HelloOk, List};
+use crate::proto::{Call, ErrorCode, HelloOk, List, ListOk, MAX_LIST_PAGES};
 use crate::socket::{self, Error};
 
 /// How often the library is asked for.
@@ -180,7 +180,7 @@ fn run(mut connect: Connect, cmds: &Receiver<Cmd>, msgs: &Sender<Msg>, wake: &dy
                 next_status = now + STATUS_EVERY;
             }
             if now >= next_list {
-                polls.push(Call::List(List { rev }));
+                polls.push(Call::List(List { rev, cursor: None }));
                 next_list = now + LIST_EVERY;
             }
             for call in polls.into_iter().filter(|c| offers(c)) {
@@ -268,7 +268,7 @@ fn ask(
     rev: &mut Option<u64>,
     send: &dyn Fn(Msg) -> bool,
 ) -> Asked {
-    let result = match link.call(&call) {
+    let result = match fetch(link, &call) {
         Ok(value) => {
             if matches!(call, Call::List(_)) {
                 *rev = value.get("rev").and_then(Value::as_u64);
@@ -287,6 +287,37 @@ fn ask(
     } else {
         Asked::Quit
     }
+}
+
+/// The node's answer to `call`. A `list` page with more after it is followed to the last
+/// page, at most [`MAX_LIST_PAGES`] of them whatever the node sends, and handed on as one
+/// list: the first page's revision, so a list that changed while it was read is read
+/// again next time, and every page's videos.
+fn fetch(link: &mut dyn Link, call: &Call) -> Result<Value, Error> {
+    let first = link.call(call)?;
+    if !matches!(call, Call::List(_)) || first.get("next").is_none() {
+        return Ok(first);
+    }
+    let mut list: ListOk = serde_json::from_value(first).map_err(|_| Error::Protocol("list"))?;
+    let mut pages = 1;
+    while let Some(cursor) = list.next.take() {
+        if pages == MAX_LIST_PAGES {
+            list.truncated = true;
+            break;
+        }
+        let page = link.call(&Call::List(List {
+            rev: None,
+            cursor: Some(cursor),
+        }))?;
+        let page: ListOk = serde_json::from_value(page).map_err(|_| Error::Protocol("list"))?;
+        pages += 1;
+        list.videos
+            .get_or_insert_with(Vec::new)
+            .extend(page.videos.unwrap_or_default());
+        list.next = page.next;
+        list.truncated |= page.truncated;
+    }
+    serde_json::to_value(&list).map_err(|_| Error::Protocol("list"))
 }
 
 #[cfg(test)]
@@ -361,7 +392,7 @@ mod tests {
             )
         });
         let Some(Msg::Answer {
-            call: Call::List(List { rev: Some(_) }),
+            call: Call::List(List { rev: Some(_), .. }),
             ..
         }) = seen.last()
         else {
@@ -397,6 +428,63 @@ mod tests {
             worker.drain().iter().all(|m| !matches!(m, Msg::Down(_))),
             "said twice"
         );
+    }
+
+    #[test]
+    fn a_library_in_pages_reaches_the_window_as_one_list() {
+        let fake = Arc::new(Mutex::new(Fake::new().paging(1)));
+        let held = fake.lock().unwrap().videos().len();
+        assert!(held >= 2, "too few videos to page");
+        let shared = fake.clone();
+        let worker = Worker::spawn(Box::new(move || Fake::connect(&shared)), || {});
+        let seen = wait_for(&worker, |m| {
+            matches!(
+                m,
+                Msg::Answer {
+                    call: Call::List(_),
+                    ..
+                }
+            )
+        });
+        let Some(Msg::Answer { result: Ok(v), .. }) = seen.last() else {
+            panic!("{seen:?}");
+        };
+        let list: ListOk = serde_json::from_value(v.clone()).unwrap();
+        let got: Vec<_> = list.videos.unwrap().into_iter().map(|v| v.a).collect();
+        let want: Vec<_> = fake
+            .lock()
+            .unwrap()
+            .videos()
+            .iter()
+            .map(|v| v.a.clone())
+            .collect();
+        assert_eq!(got, want);
+        assert_eq!((list.next, list.truncated), (None, false));
+    }
+
+    /// A node that always says there is one more page.
+    struct Endless(HelloOk, usize);
+
+    impl Link for Endless {
+        fn hello(&self) -> &HelloOk {
+            &self.0
+        }
+
+        fn call(&mut self, _: &Call) -> Result<Value, Error> {
+            self.1 += 1;
+            Ok(serde_json::json!({"rev": 1, "videos": [], "next": "more"}))
+        }
+    }
+
+    #[test]
+    fn a_node_that_pages_forever_is_read_for_ten_pages_and_no_more() {
+        let mut node = Endless(HelloOk::default(), 0);
+        let call = Call::List(List::default());
+        let v = fetch(&mut node, &call).unwrap();
+        let list: ListOk = serde_json::from_value(v).unwrap();
+        assert_eq!(node.1, MAX_LIST_PAGES);
+        assert!(list.truncated);
+        assert_eq!(list.next, None);
     }
 
     #[test]

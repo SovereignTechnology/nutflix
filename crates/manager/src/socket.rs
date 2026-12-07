@@ -260,10 +260,7 @@ mod tests {
                 &ListOk {
                     rev: 3,
                     unchanged: true,
-                    held_bytes: None,
-                    cap_bytes: None,
-                    videos: None,
-                    truncated: false,
+                    ..ListOk::default()
                 },
             ),
             "pause" => Reply::err_with(request.id, ErrorBody::about(ErrorCode::NotFound, "a")),
@@ -277,7 +274,12 @@ mod tests {
         let dir = scratch("honest");
         let mut c = Client::connect(&node(&dir, honest)).unwrap();
         assert_eq!(c.hello().node.as_deref(), Some("ab".repeat(32).as_str()));
-        let list: ListOk = c.call_as(&Call::List(List { rev: Some(2) })).unwrap();
+        let list: ListOk = c
+            .call_as(&Call::List(List {
+                rev: Some(2),
+                cursor: None,
+            }))
+            .unwrap();
         assert_eq!((list.rev, list.unchanged), (3, true));
         let refused = c.call(&Call::Pause(proto::VideoRef { a: "x".into() }));
         match refused {
