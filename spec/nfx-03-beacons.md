@@ -131,7 +131,9 @@ ignore tags they do not know (NFX-01 §4). No payments, no media.
    it (§4): an `iroh` endpoint with a ticket for it, or a `webrtc` or `https` endpoint
    whose `renditions` names it or is absent. A source the client is configured with
    outside beacons, such as a page's own origin, holds every rendition unless the client
-   knows otherwise.
+   knows otherwise. A peer a web page reaches over the file channel holds the renditions its
+   `have` names whole, and those it names in part, which the page selects only when none
+   named whole has verified (NFX-10 §6.10 "Which levels").
    - A client MUST NOT select a rendition that no reachable source holds.
    - Among the renditions its bandwidth allows, it SHOULD prefer the one held by the most
      seeders. It counts seeders by distinct beacon key (`pubkey`), each by its newest live
@@ -206,3 +208,8 @@ edit in this spec is ever required to grow the relay set.
   document is frozen again, a change to it is an edit in place with a line in this changelog,
   and a regenerated vector where it touches one; the freeze gate of NFX-01 §4 does not apply
   to it until then.
+- 2026-12-01 (ADR 0112, no `specver` bump: a new source a reader may count). §5: a peer a web
+  page reaches over NFX-10's file channel holds the renditions its `have` names, those named
+  in part only when none named whole has verified, so a page with no origin may select a
+  rendition its peers hold only in part (was: only beacons' endpoints and configured sources
+  held renditions).

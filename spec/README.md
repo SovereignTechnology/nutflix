@@ -148,4 +148,5 @@ the repository license. Rationale and full context: `docs/decisions/0006-*` (f).
   a SHOULD; §2 lets a hash list come from a peer too, trusted only because it hashes to `root`,
   and limits `renditions` to 32 and a hash list to 16 MiB (the cap readers already applied).
   NFX-10 §§6.9–6.10 (Draft) add the video room and the file channel that carry start-up files
-  between peers, and NFX-11 registers both.
+  between peers, NFX-03 §5 (Draft) counts what a peer's `have` names among the renditions a
+  source holds, and NFX-11 registers both.
