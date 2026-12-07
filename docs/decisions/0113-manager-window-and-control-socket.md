@@ -29,9 +29,11 @@ local to one machine and is not an NFX protocol document. Tracking issue: #135.
 1. **Two programs, never one.** The window is `nutflix-manager`, a new crate in
    `crates/manager` with its own Cargo workspace, as `crates/desktop` has. It contains no
    node code and links none of `nutflixd`'s dependencies. The node is always the `nutflixd`
-   binary built from the main workspace, so the node, and later the wallet, is always
-   code the lock covers (`crates/ci/check-locked.sh`). A manager with a node inside it
-   would be money code resolved by a lock file the lock never reads.
+   binary built from the main workspace. The lock (`crates/ci/check-locked.sh`) does not
+   cover `nutflixd` itself: it pins the money crates and the stubs it names, and checks
+   what they are built from against the main workspace's `Cargo.lock`. Keeping the node
+   there means the wallet, when it comes, is built only where the lock looks. A manager
+   with a node inside it would be money code resolved by a lock file the lock never reads.
 2. **egui, not a web view.** The window is drawn by Rust code (egui and eframe, the glow
    renderer). There is no HTML, no JavaScript and no browser engine. The features that
    open links, read system fonts or keep state on disk are off.
@@ -39,14 +41,21 @@ local to one machine and is not an NFX protocol document. Tracking issue: #135.
    `AF_UNIX` socket, mode 0600, in a directory it creates 0700. It refuses a directory
    that is a symlink, belongs to another user, or is open to group or other. It takes a
    lock file first, so a second node cannot take the socket from a running one. It checks
-   the peer's uid on every connection. Without `--control` there is no socket. There is
+   the peer's uid on every connection. A node that serves another user names that user
+   with `--control-allow-uid` and a group of theirs with `--control-group`: the directory
+   is then 0710 and the socket 0660, both in that group, and the uid check still decides
+   who is answered. Without `--control` there is no socket. There is
    no TCP listener in any mode. A node on another machine is managed by forwarding its
    socket over SSH. The protocol is in [`docs/nfx/control.md`](../nfx/control.md).
-4. **Nothing secret crosses the socket.** No request returns a node key, a creator key, a
-   wallet seed or ecash. A creator key is named by its npub and lives in one directory
+4. **No secret comes out of the socket.** No reply carries a node key, a creator key, a
+   wallet seed or ecash. One reserved request carries a secret in: `wallet.token.receive`
+   takes an ecash token the user pasted into the window, and the node swaps it at a
+   trusted mint at once, so the pasted copy is spent; the window held it already.
+   A creator key is named by its npub and lives in one directory
    the node owns; no request takes the path of a key. An nsec in any field is refused,
    and the refusal never repeats it.
-5. **What the socket may change is short.** Relays (`wss://` only), iroh relays, the
+5. **What the socket may change is short.** Relays (`wss://` only, and never one whose
+   connection reaches a private address: §4.5 of the protocol), iroh relays, the
    storage cap and the seeding switch. The store, the state directory and the key files
    are fixed when the node starts. A flag given on the command line is pinned: the socket
    reports it and cannot change it.
@@ -57,7 +66,9 @@ local to one machine and is not an NFX protocol document. Tracking issue: #135.
    and is never saved (as the viewer's "Stats for nerds" does).
 7. **Removing is careful.** `remove` keeps the files unless asked to delete them, and
    refuses to delete the files of a video this node published: that copy may be the only
-   one. `add` is refused at the storage cap; the manager never evicts to make room.
+   one. The node keeps its own record of what it published, apart from the library, so
+   removing a video and adding it again does not lift the refusal. `add` is refused at
+   the storage cap; the manager never evicts to make room.
 8. **Its own node, in the background.** When no node is running the window offers to
    start one. It starts the `nutflixd` beside its own executable (found through
    `/proc/self/exe`, never `PATH`), in its own process group, and that node keeps seeding
@@ -66,10 +77,19 @@ local to one machine and is not an NFX protocol document. Tracking issue: #135.
 9. **The tray icon is a third program.** `nutflix-tray` owns the icon and is the only one of
    the three that talks to D-Bus. Closing the window ends the window's process; the icon
    stays and starts the window again. Its menu shows numbers only, never a title.
-10. **The window and the tray helper sandbox themselves.** At the start of `main`, after
-    any node has been started: not dumpable, `no_new_privs`, and a Landlock ruleset (files
-    read-only outside their own directories, no execute, no TCP). The window shows which
-    of these the kernel gave it. The node marks itself not dumpable too.
+10. **The window sandboxes itself; the tray helper does not.** At the start of `main`,
+    after it has started any node: not dumpable, `no_new_privs`, and a Landlock ruleset
+    that reads only a fixed list of system places (`/usr`, `/etc`, `/proc`, `/sys`, `/dev`,
+    the display's runtime directory and X authority file) and writes only the window's own
+    configuration directory. The home directory, the node's state directory and its key
+    files are not on the list, so a compromised window cannot read a key or the seed. No
+    execute, no TCP. The window shows which of these the kernel gave it. Once sandboxed it
+    cannot start a program: a node that stops while the window is open is started by
+    opening the window again. Landlock carries over to every process a sandboxed one
+    starts, and a node or window started under it would be crippled, so the tray helper,
+    which starts the window, takes only not-dumpable and `no_new_privs`. A ruleset would
+    buy it little: it holds a D-Bus session, through which the user's service manager
+    starts any program. The node marks itself not dumpable too.
 11. **The wallet is reserved, not built.** When it exists it lives in the node, in the
     locked money crate, and the window sends intents under a `wallet` capability. The
     window may show balances and what was earned and spent, take a deposit, and cash out
@@ -89,7 +109,7 @@ local to one machine and is not an NFX protocol document. Tracking issue: #135.
 |---|---|---|
 | Hostile titles, relays and peers | Forgery (signatures, sha256), markup and links, a video larger than the cap | A relay that withholds events, or learns the node's IP address and what it asks for |
 | Another user of the machine | Everything: the directory, the socket's mode, the uid check | |
-| A compromised window | Reading a key or the seed; sending money anywhere but the preset target; changing a mint or a limit; pointing the node at a `ws://` or private address; deleting what the node published | Every request the window may make: add, pause, remove, publish under a creator key the node holds |
+| A compromised window | Reading a key or the seed (where the kernel has Landlock); sending money anywhere but the preset target; changing a mint or a limit; pointing the node's Nostr relays at a `ws://` URL or a private address; deleting what the node published | Every request the window may make: add, pause, remove, publish under a creator key the node holds. An iroh relay name that moves to a private address after it was checked |
 | A compromised node on another machine | Reaching the window's machine: the client caps frames, cleans every string and ignores `wallet` there | Lying about its own state |
 | A program running as the same user | Reading the node's memory | Reading the node's key file (mode 0600, same owner) and using the socket. Out of scope |
 | Supply chain | The window holds no secret; its own lock file and `deny.toml`; the smallest feature set | The egui and winit tree, and zbus in the tray helper, are trusted code |
@@ -112,12 +132,13 @@ local to one machine and is not an NFX protocol document. Tracking issue: #135.
   helper exits and the node still keeps seeding.
 - **No file is dropped on the window under Wayland** (winit 0.30 has no drop there): a
   package's path is typed or pasted.
-- **CI does not build the manager yet.** `.github/workflows` is pinned by the lock, so a job
-  for `crates/manager` is a re-pin by the maintainer. Until then
-  `crates/manager/check.sh` is the gate, as `crates/desktop` is checked today.
+- **A CI job for the manager is a re-pin.** `.github/workflows` is pinned by the lock, so a
+  job for `crates/manager` waits for the maintainer to read and pin it (#151 carries one).
+  Until then `crates/manager/check.sh` is the gate, as `crates/desktop` is checked today.
 - **"Bytes sent" comes later.** Nothing in `nfx-node` counts what a node uploads. The
   library shows size, progress, bytes received and seeders known first.
-- **`nutflixd` gains flags:** `--control`, `--control-allow-uid`, `--control-allow-shutdown`.
+- **`nutflixd` gains flags:** `--control`, `--control-allow-uid`, `--control-group`,
+  `--control-allow-shutdown`.
   Its `publish` and `delete` logic moves from the binary into the library, unchanged.
 - **Keep-and-seed (decision 0110, NFX-18) is the base.** A video the manager adds is kept
   for the reason `downloaded`, one it publishes for `published`, and neither is evicted to

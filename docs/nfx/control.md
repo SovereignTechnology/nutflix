@@ -15,23 +15,32 @@ Status: **design**. Nothing here is built yet; the types will live in
 - The socket's directory is created by the node with mode 0700. The node refuses to start
   the socket when the directory is a symlink, is not owned by the node's user, or grants
   anything to group or other. The socket's mode is 0600.
+- A node that serves another user (a service account managed by a person's login) names
+  that user with `--control-allow-uid <uid>` and a group the user is in with
+  `--control-group <group>`. The directory is then 0710 and the socket 0660, both with
+  that group: members may reach the socket and list nothing in the directory. The node
+  then refuses a directory that grants anything to other, write to the group, or anything
+  to another group. A non-root uid allowed without `--control-group` could not reach the
+  socket at all, so the node refuses to start with that combination.
 - The node takes an exclusive lock on `control.lock` in that directory, then removes any
   old socket file and binds. A second node on the same directory fails to take the lock
   and stops; it never removes the first one's socket.
 - On each connection the node reads the peer's credentials. The peer's uid must be the
   node's own, or one named by `--control-allow-uid <uid>` (for a node that runs as a
-  service account). Any other peer is closed without a reply.
+  service account). Any other peer, a member of the group among them, is closed without
+  a reply.
 - A client makes the same checks from its side before it sends anything: the directory's
-  owner and mode, and that the peer's uid is the socket file's owner.
+  owner and mode, and that the peer's uid is the socket file's owner. `nutflix-manager`
+  is stricter: it connects only to a node of its own user, in a 0700 directory.
 - The path must fit `sun_path` (107 bytes on Linux).
 - At most 2 connections at once. A third is closed without a reply.
 - Root is not let in unless the node runs as root or `--control-allow-uid 0` says so.
 
 A node on another machine is reached by forwarding the socket, for example
 `ssh -N -o StreamLocalBindUnlink=yes -L /run/user/1000/nfx-remote/booth.sock:/run/user/1001/nutflixd/control.sock host`.
-The far node sees the uid of the SSH login, so log in as the node's user or allow that
-uid. Make the local directory 0700 yourself: OpenSSH sets the socket's mode, not the
-directory's.
+The far node sees the uid of the SSH login, so log in as the node's user, or allow that
+uid and put it in the `--control-group` group. Make the local directory 0700 yourself:
+OpenSSH sets the socket's mode, not the directory's.
 
 ## 2. Framing
 
@@ -128,11 +137,12 @@ handles text from the network.
 
 ```json
 {"rev": 41}
+{"cursor": "…"}
 ```
 
-`rev` is optional. The node counts a revision each time anything a `list` reports
-changes. When the client's `rev` is current the reply is `{"rev": 41, "unchanged": true}`.
-Otherwise:
+`rev` and `cursor` are optional. The node counts a revision each time anything a `list`
+reports changes. When a request without `cursor` carries the current `rev`, the reply is
+`{"rev": 41, "unchanged": true}`. Otherwise it is a page:
 
 ```json
 {"rev": 42, "held_bytes": 48318382080, "cap_bytes": 107374182400,
@@ -141,8 +151,18 @@ Otherwise:
    "state": "seeding", "paused": false, "reasons": ["downloaded"],
    "size": 276134947, "held": 276134947, "received": 276134947,
    "seeders": 3, "added_at": 1795800000}
- ]}
+ ],
+ "next": "…"}
 ```
+
+- Pages run from the most recently added video. A page holds at most 100 videos, and
+  fewer when one more would take the reply past the frame limit (§2): a page always fits.
+  `next` is absent on the last page; otherwise the client sends it back as `cursor`, with
+  no `rev`, for the following page. A cursor the node did not make: `invalid`.
+- A cursor names the last video of its page, not a revision: a video added while a client
+  pages shows in its next pass, and one removed is skipped. Every page carries the `rev`
+  it was read at. A client keeps the first page's, so a list that changed while it paged
+  is read again on its next pass.
 
 - `state` is one of `resolving`, `fetching`, `seeding`, `unannounced`, `awaiting_relay`,
   `serving`, `deleted`, `failed`. `detail` (at most 200 characters) says why for
@@ -154,9 +174,10 @@ Otherwise:
   since it started.
 - `seeders` is how many seeders the node knows for the video, itself not counted.
 - `title` is at most 200 characters. The node caps it; a client still treats it as hostile.
-- At most 1000 videos. A node that holds more reports the 1000 most recently added and
-  `"truncated": true`.
-- A client asks at most once a second.
+- At most 1000 videos in all, so at most 10 pages. A node that holds more reports the
+  1000 most recently added, and its last page says `"truncated": true`. A client reads at
+  most 10 pages a pass, whatever a node sends.
+- A client starts a pass at most once a second.
 
 ### 4.4 `sources` and `routes` (read)
 
@@ -199,9 +220,15 @@ start. Reply: `{"restarted": true}`. Until the restart is done other methods ans
   info, query or fragment; at most 255 characters. `ws://`, `localhost`, and loopback,
   private, link-local and unique-local addresses are refused: over the socket, a relay
   URL would otherwise make the node send a request to any address on the local network.
-  (A name that resolves to a private address is not caught here.) A node that needs a
-  `ws://` or local relay names it on the command line, which pins it.
-- `iroh_relays`: 0 to 8 URLs, `https://` only, the same rules.
+  A name is checked where the node connects: for a relay set over the socket, the node
+  looks at the address each TCP connection reached, before it sends anything on it, and
+  closes it when that address is loopback, private, link-local, shared (100.64.0.0/10) or
+  unique-local. It does so on every connection, so a name that later resolves to a
+  private address is caught too. A node that needs a `ws://` or local relay names it on
+  the command line, which pins it; relays from the command line are not checked.
+- `iroh_relays`: 0 to 8 URLs, `https://` only, the same rules. iroh resolves and connects
+  to these itself, so a name is checked when it is set and each time the node starts; one
+  that moves to a private address in between is not caught.
 - `cap_bytes`: 1 GiB to 1 PiB.
 - `seeding`: off stops announcing and serving; files stay.
 - A pinned field: `pinned`. Any refused value: `invalid`. Both name the setting in `field`.
@@ -248,9 +275,14 @@ All take `{"a": "<address>"}`.
 
 The node stops the video and forgets it. `delete_files` defaults to false. With true it
 also deletes the video's files that no other kept video shares. Reply:
-`{"deleted_bytes": 276134947}`, with 0 when the files stayed. For a video with the reason `published`, `delete_files`
-is refused with `denied`: that copy may be the only one. (`nutflixd` on a terminal can still
-do it.)
+`{"deleted_bytes": 276134947}`, with 0 when the files stayed.
+
+The node keeps a record of what it published, apart from the library: each address, and
+the files its hash list names. `remove` never takes anything out of it. `delete_files` is
+refused with `denied` for a published address, and a file the record names is never
+deleted over the socket, whatever reasons the video has now: that copy may be the only
+one, and removing a video and adding it again does not lift the refusal. (`nutflixd` on a
+terminal can still delete them.)
 
 ### 4.9 `keys` (read), `key.create` and `publish` (change)
 
@@ -268,10 +300,15 @@ do it.)
 
   `package` is the absolute path of a directory made by `nutflix-package`. The node refuses a
   path that is not absolute, is not a directory, is reached through a symlink at its last
-  component, or is not owned by the node's user. It copies the package's files into its
-  store, signs the manifest with the named key, publishes it to its relays, and seeds the
-  video with the reason `published`. Reply: `{"a": "38504:…", "relays": 3}`. No relay
-  took it: `unavailable`, and nothing is kept.
+  component, is not owned by the node's user, or is writable by group or other. Inside it
+  the node follows no symbolic link: it opens every entry without following one, and
+  refuses the package when any entry is a symbolic link, is not a regular file or a
+  directory, or is not owned by the node's user. It checks each file's sha256 against the
+  package's hash list as it copies it into its store, so a file that is not what the
+  package says (a key file planted there among them) is never kept or served. Any of
+  these: `invalid`, and nothing is kept. It then signs the manifest with the named key,
+  publishes it to its relays, and seeds the video with the reason `published`. Reply:
+  `{"a": "38504:…", "relays": 3}`. No relay took it: `unavailable`, and nothing is kept.
 
   `title` 1 to 200 characters; `description` at most 10000; `alt` at most 1000; at most
   16 tags of at most 64 characters.
@@ -311,8 +348,13 @@ The wallet lives in the node, in the locked money crate. A window sends intents:
 | `wallet.history` | read | earned from seeding, spent on playback, deposits, cash-outs |
 | `wallet.limits.get` | read | the spend limits in force |
 | `wallet.deposit.quote`, `wallet.deposit.status` | change | an amount → a Lightning invoice from a trusted mint; then whether it was paid |
-| `wallet.token.receive` | change | swap a pasted token into the wallet, at a trusted mint only |
+| `wallet.token.receive` | change | swap a pasted token into the wallet, at a trusted mint only (the one request that carries a secret; below) |
 | `wallet.cashout.quote`, `wallet.cashout.confirm` | change | the fee, then the payment, **to the one target set on the command line** |
+
+`wallet.token.receive` is the one request that carries a secret into the node: an ecash
+token the user pasted into the window. The node swaps it at once, so the pasted copy is
+spent. A compromised window could keep the token instead of sending it, but it held the
+token already. No reply carries a token, the seed or a key.
 
 **Never on the socket**, only on a terminal (`nutflixd wallet …`): setting the cash-out
 target; adding, removing or trusting a mint; changing a limit; sending a token; paying
