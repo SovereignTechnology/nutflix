@@ -769,7 +769,7 @@ video room ID = "nfx/1/web/video/38504:" + creator key + ":" + namespace + ":" +
 - Its key pair is derived as in §6.1, with the video room ID in place of the stream swarm
   ID. No video room ID is a stream swarm ID: those continue `nfx/1/web/nfx:` (a namespace
   begins `nfx:`, NFX-01 §2) and this one `nfx/1/web/video/`. `mesh-signal.json` pins the
-  derivation (`video_rooms`; pending, with §6.10's vectors).
+  derivation (`video_rooms`).
 - A video room exists only in Nostr signaling: it has no tracker swarm. Its events are those
   of §§6.2–6.5, unchanged; presence content stays empty.
 
@@ -1121,8 +1121,7 @@ of keys whose beacon it received from a peer that has since delivered it a file 
 verified. So keys that only flood beacons are not spread by honest pages. A node that must
 not link its session key to its beacon key (§6.7) does not serve its own.
 
-**Vectors** (pending: they land with the reference implementation of this section, which
-adds the files and their generator, `filechan.py`). `file-channel.json` holds every message,
+**Vectors** (generator `filechan.py`). `file-channel.json` holds every message,
 a transfer that spans three `data` messages, a `have`, a `beacons` answer, and beacons a
 reader takes, with the tier it gives each; `file-channel-invalid.json` holds every message
 that MUST close the channel and every beacon a reader MUST refuse.
@@ -1395,3 +1394,7 @@ and, where the session asks origins, over HTTP (§1).
   sooner waits. §6.2 lets a client stop gathering 300 ms after its first server-reflexive
   candidate, so a STUN server that never answers no longer costs 5 s per side, and lets a
   native client reuse one gathering. Nothing on the wire changes.
+- Draft 2026-12-08 (the reference implementation of §§6.9 and 6.10, nutflixd and the player):
+  the vectors `file-channel.json` and `file-channel-invalid.json`, their generator
+  `filechan.py`, and `mesh-signal.json`'s `video_rooms` are in, so §§6.9 and 6.10 no longer
+  call them pending. No rule changes.

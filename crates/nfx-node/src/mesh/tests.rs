@@ -1354,6 +1354,52 @@ async fn with_no_stun_server_of_its_own_it_falls_back_too() {
     assert!(s.fallback.servers.is_empty() && s.fallback.mapped.is_empty());
 }
 
+/// A video room tells every newcomer it is here, out of turn, whatever the newcomer's key (a
+/// node never offers there), and never sends two presences in it within 10 s: one due sooner
+/// waits (NFX-10 §6.9).
+#[tokio::test]
+async fn a_video_room_tells_a_newcomer_and_keeps_its_presence_10_s_apart() {
+    let mut s = state(16).await;
+    let manifest_a = format!("38504:{}:nfx:mainnet:1:salt-flats-dusk", "a".repeat(64));
+    let video = Room::derive(&signal::video_room_id(&manifest_a).unwrap());
+    let key = video.pubkey().to_owned();
+    s.rooms.insert(
+        key.clone(),
+        RoomState {
+            room: video.clone(),
+            swarm: Swarm {
+                segments: vec![],
+                loaded: vec![],
+            },
+            presence: PresenceBook::default(),
+            seen: SeenIds::default(),
+            limiter: SenderLimiter::default(),
+            backoff: OfferBackoff::default(),
+            last_connect: None,
+            presence_due: None,
+            video: "nfx:mainnet:1:salt-flats-dusk".into(),
+            kind: RoomKind::Video { manifest_a },
+            files: VideoFiles::default(),
+        },
+    );
+    let (hi, lo) = peers();
+    let now = unix_now();
+    let sent = s.sent.len();
+    feed(&mut s, &hi[0].connect(&video, now).unwrap());
+    assert!(s.links.is_empty(), "it never offers in a video room");
+    assert_eq!(s.sent.len(), sent + 1, "a higher key is told too");
+    let told = s.sent.last().unwrap();
+    assert_eq!(tag(told, "t"), Some("connect"));
+    assert_eq!(tag(told, "P"), Some(key.as_str()));
+    feed(&mut s, &lo[0].connect(&video, now).unwrap());
+    assert_eq!(s.sent.len(), sent + 1, "never two presences within 10 s");
+    let r = &s.rooms[&key];
+    let (Some(last), Some(due)) = (r.last_connect, r.presence_due) else {
+        panic!("the second newcomer's presence is deferred, not dropped")
+    };
+    assert_eq!(due, last + PRESENCE_MIN_GAP);
+}
+
 /// One video's served hash list: a playlist and its init, under the video `video`.
 fn served_list(video: &str, init: &str) -> (String, VideoFiles) {
     let sha = |b: &[u8]| hex::encode(nfx_proto::sha256(b));

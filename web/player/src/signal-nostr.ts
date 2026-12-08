@@ -614,9 +614,11 @@ export class RoomClient {
    * A newcomer is to offer (its key is lower) and heard nothing of this session yet: relays
    * keep no ephemeral event, so without this it waits for our next round, up to 30 s. Our
    * presence goes out of turn, at most once per `ANSWER_NEWCOMERS_EVERY_MS`, and only with
-   * room for another peer (NFX-10 §6.6).
+   * room for another peer (NFX-10 §6.6). Not in a video room: there only a session that
+   * serves start-up files tells newcomers (§6.9), and a page serves none.
    */
   #answerNewcomer(peer: string): void {
+    if (this.kind === 'video') return;
     if (offersTo(this.#me, peer) || this.#negotiating.has(peer)) return;
     if (this.#negotiating.size >= LIMITS.negotiationsPerRoom || !this.#ctx.shouldGenerateOffers()) return;
     if (this.#clock.answer(Date.now())) this.#announceAll();
