@@ -108,6 +108,7 @@ import {
 } from './src/probe';
 import { MAX_REMOTE_CANDIDATES, filterRemoteSdp, filterRemoteSdpCounted } from './src/remote-sdp';
 import {
+  DroppedPeers,
   LIMITS,
   OfferBackoff,
   PresenceBook,
@@ -115,6 +116,8 @@ import {
   PresenceClock,
   SeenIds,
   SenderLimiter,
+  closeConnection,
+  endsWithConnection,
   eventHead,
   eventId,
   isServerReflexive,
@@ -645,6 +648,14 @@ eq('probeOrder: ids the list lacks are ignored', probeOrder(['720p'], ['4320p', 
   b.started('p1', 'u/a.m4s');
   b.received('p1', 5);
   eq('segment bytes: a second download of one segment adds to it', b.of('u/a.m4s'), 125);
+  b.started('p4', 'u/x.m4s', 's1');
+  b.started('p4', 'u/y.m4s', 's2');
+  b.received('p4', 3, 's1');
+  b.received('p4', 4, 's2');
+  b.ended('p4', 's1');
+  b.received('p4', 6, 's2');
+  b.received('p4', 8, 's1');
+  eq('segment bytes: one peer in two swarms: each its own, ended apart', [b.of('u/x.m4s'), b.of('u/y.m4s')], [3, 10]);
   const many = new SegmentBytes();
   many.started('p', 'first');
   many.received('p', 1);
@@ -1070,6 +1081,78 @@ throws('nine relays', () => checkRelays(Array.from({ length: 9 }, (_, i) => `wss
   eq('senders bounded', lim.take('z', 1000), false);
   eq('room once a window ends', lim.take('z', 2500), true);
   eq('reference limits', [LIMITS.directedPerSender, LIMITS.directedWindowMs, LIMITS.peersPerRoom], [8, 30_000, 256]);
+}
+{
+  // A peer dropped for the session (NFX-10 §6.10): every connection held to it closes, in every
+  // room, and one made with it later is closed at once; other peers' are untouched.
+  const conn = (state = 'connected') => ({
+    connectionState: state,
+    closed: 0,
+    close() {
+      this.closed += 1;
+    },
+  });
+  const d = new DroppedPeers<ReturnType<typeof conn>>();
+  const a1 = conn();
+  const a2 = conn();
+  const b1 = conn();
+  eq('dropped: connections held', [d.track('a', a1), d.track('a', a2), d.track('b', b1)], [true, true, true]);
+  d.drop('a');
+  eq('dropped: every connection to it closed, none other', [a1.closed, a2.closed, b1.closed, d.has('a'), d.has('b')], [1, 1, 0, true, false]);
+  const a3 = conn('new');
+  eq('dropped: a later connection with it is closed at once', [d.track('a', a3), a3.closed], [false, 1]);
+  // Ended connections are let go: a peer's failed one is not closed again on a drop.
+  const c1 = conn();
+  d.track('c', c1);
+  c1.connectionState = 'failed';
+  d.track('e', conn());
+  d.drop('c');
+  eq('dropped: an ended connection is no longer held', c1.closed, 0);
+}
+{
+  // A file channel ends with its connection's terminal failure (WebRTC closes no data channel
+  // for that): closed, and its `close` listeners told now. `disconnected` may recover: left alone.
+  const pc = Object.assign(new EventTarget(), { connectionState: 'connected' });
+  const channel = Object.assign(new EventTarget(), {
+    readyState: 'open',
+    close() {
+      this.readyState = 'closed';
+    },
+  });
+  let closes = 0;
+  channel.addEventListener('close', () => (closes += 1));
+  endsWithConnection(pc as never, channel);
+  pc.connectionState = 'disconnected';
+  pc.dispatchEvent(new Event('connectionstatechange'));
+  eq('ends with: disconnected is left alone', [channel.readyState, closes], ['open', 0]);
+  pc.connectionState = 'failed';
+  pc.dispatchEvent(new Event('connectionstatechange'));
+  eq('ends with: failed closes it and tells its listeners', [channel.readyState, closes], ['closed', 1]);
+  pc.connectionState = 'closed';
+  pc.dispatchEvent(new Event('connectionstatechange'));
+  eq('ends with: once only', closes, 1);
+  // A connection the page closes: the browser tells no watcher, so `closeConnection` does, and
+  // the file channel on it ends too (the engine reads the ICE state, `endsWithConnection` the other).
+  const pc2 = Object.assign(new EventTarget(), {
+    connectionState: 'connected',
+    iceConnectionState: 'connected',
+    close() {
+      this.connectionState = 'closed';
+      this.iceConnectionState = 'closed';
+    },
+  });
+  const ch2 = Object.assign(new EventTarget(), {
+    readyState: 'open',
+    close() {
+      this.readyState = 'closed';
+    },
+  });
+  const seen: string[] = [];
+  pc2.addEventListener('iceconnectionstatechange', () => seen.push(`ice:${pc2.iceConnectionState}`));
+  ch2.addEventListener('close', () => seen.push('channel closed'));
+  endsWithConnection(pc2 as never, ch2);
+  closeConnection(pc2);
+  eq('close connection: its watchers are told', seen, ['ice:closed', 'channel closed']);
 }
 eq('eventId', [eventId('{"id":"' + 'a'.repeat(64) + '"}'), eventId('{"id":"A"}'), eventId('nope'), eventId('{"id":7}')], [
   'a'.repeat(64),
@@ -1983,21 +2066,31 @@ refuses('httpWindow beside peers only', () => checkSegmentSource({ segmentSource
   const h3 = new Map<string, (...a: never[]) => void>();
   cfg3.p2p.onHlsJsCreated({ p2pEngine: { addEventListener: (name, h) => void h3.set(name, h) } });
   const fire3 = (name: string, ...a: unknown[]): void => (h3.get(name) as ((...x: unknown[]) => void) | undefined)?.(...a);
-  fire3('onSegmentStart', { downloadSource: 'p2p', peerId: 'p1', segment: seg('h') });
-  fire3('onSegmentStart', { downloadSource: 'p2p', peerId: 'p2', segment: seg('i') });
-  fire3('onChunkDownloaded', 10, 'p2p', 'p1');
-  fire3('onChunkDownloaded', 30, 'p2p', 'p2');
-  fire3('onChunkDownloaded', 99, 'http', undefined);
+  // p2p-media-loader-core 4.0.0 names the swarm (`infoHash`) in each of these events, the
+  // chunk's as its 5th argument.
+  fire3('onSegmentStart', { downloadSource: 'p2p', peerId: 'p1', infoHash: 'sa', segment: seg('h') });
+  fire3('onSegmentStart', { downloadSource: 'p2p', peerId: 'p2', infoHash: 'sa', segment: seg('i') });
+  fire3('onChunkDownloaded', 10, 'p2p', 'p1', 'main', 'sa');
+  fire3('onChunkDownloaded', 30, 'p2p', 'p2', 'main', 'sa');
+  fire3('onChunkDownloaded', 99, 'http', undefined, 'main', 'sa');
   eq('segment bytes: from the engine\'s events', [sb.of(seg('h').url), sb.of(seg('i').url)], [10, 30]);
-  fire3('onSegmentLoaded', { downloadSource: 'p2p', peerId: 'p1', segment: seg('h') });
-  fire3('onSegmentAbort', { downloadSource: 'p2p', peerId: 'p2', segment: seg('i') });
-  fire3('onChunkDownloaded', 5, 'p2p', 'p1');
-  fire3('onChunkDownloaded', 5, 'p2p', 'p2');
+  fire3('onSegmentLoaded', { downloadSource: 'p2p', peerId: 'p1', infoHash: 'sa', segment: seg('h') });
+  fire3('onSegmentAbort', { downloadSource: 'p2p', peerId: 'p2', infoHash: 'sa', segment: seg('i') });
+  fire3('onChunkDownloaded', 5, 'p2p', 'p1', 'main', 'sa');
+  fire3('onChunkDownloaded', 5, 'p2p', 'p2', 'main', 'sa');
   eq('segment bytes: loaded or aborted, a peer\'s later chunks count for none', [sb.of(seg('h').url), sb.of(seg('i').url)], [10, 30]);
-  fire3('onSegmentStart', { downloadSource: 'p2p', peerId: 'p1', segment: seg('j') });
-  fire3('onPeerClose', { peerId: 'p1', infoHash: 'i' });
-  fire3('onChunkDownloaded', 5, 'p2p', 'p1');
+  fire3('onSegmentStart', { downloadSource: 'p2p', peerId: 'p1', infoHash: 'sa', segment: seg('j') });
+  fire3('onPeerClose', { peerId: 'p1', infoHash: 'sa' });
+  fire3('onChunkDownloaded', 5, 'p2p', 'p1', 'main', 'sa');
   eq('segment bytes: a closed peer\'s download ends', sb.of(seg('j').url), 0);
+  // One peer in two renditions' swarms (after a level switch, the old loader lingers): the close
+  // of the old swarm's connection ends nothing in the new one, and each swarm's chunks are its own.
+  fire3('onSegmentStart', { downloadSource: 'p2p', peerId: 'p3', infoHash: 'old', segment: seg('k') });
+  fire3('onSegmentStart', { downloadSource: 'p2p', peerId: 'p3', infoHash: 'new', segment: seg('l') });
+  fire3('onPeerClose', { peerId: 'p3', infoHash: 'old' });
+  fire3('onChunkDownloaded', 40, 'p2p', 'p3', 'main', 'new');
+  fire3('onChunkDownloaded', 9, 'p2p', 'p3', 'main', 'old');
+  eq('segment bytes: an old swarm\'s close leaves the new swarm\'s download', [sb.of(seg('k').url), sb.of(seg('l').url)], [0, 40]);
   eq('startup: the first peer and the first segments are timed', [counted.startup.peerMs, counted.startup.peerSegmentMs, counted.startup.segmentMs].map((x) => typeof x === 'number' && x >= 0), [true, true, true]);
   const plain = blank();
   const cfg2 = meshConfig({} as never, trackers, [], plain, () => undefined, {});

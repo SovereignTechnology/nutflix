@@ -1,7 +1,9 @@
 /**
  * One peer's file channel (NFX-10 §6.10), the requester's side: a page that asks a peer for
  * start-up files over an `nfx-files/1` data channel, and answers nothing (its `hello` sets no
- * bit, so a compliant peer asks it nothing; a peer that asks anyway gets `missing`).
+ * bit, so a compliant peer asks it nothing; a peer that asks anyway gets `missing`, each request
+ * charged to the channel's budget: 30 at once, then 10 a second, and a peer over it has the
+ * channel closed).
  *
  * - Our `hello` goes when the channel opens (at once if it is open already). `ready` settles
  *   once the peer's `hello` has come (with its flags), or rejects 3 s after the opening
@@ -9,9 +11,11 @@
  * - `get` / `list` each open one request (at most 8 at once, and one file never asked twice at
  *   once: more wait their turn) and settle
  *   with the answer: the file's bytes, which the caller verifies; `have`; or `missing` /
- *   `busy`. A peer that sends more than `maxBytes` for a file, a `data` for no open request
- *   of ours, or anything `file-channel.ts` refuses has broken the protocol: the channel
- *   closes, every open request settles `closed`, and `onBroken` is told.
+ *   `busy`. A peer that sends more than `maxBytes` for a file has sent a mismatch (§6.10
+ *   "Receiver duties"): that request settles `mismatch`, for the caller to drop the peer for
+ *   the session, and the channel closes. One that sends a `data` for no open request of ours,
+ *   or anything `file-channel.ts` refuses, has broken the protocol: the channel closes. Either
+ *   way every other open request settles `closed`, and `onBroken` is told.
  * - `progress` is told of every byte, so the caller can give up on a peer that has gone
  *   quiet (the choosing of peers is the provider's, ./file-provider.ts).
  * - Aborting a request's signal sends `cancel` and settles it `cancelled`.
@@ -41,7 +45,9 @@ export type Answer =
   | { readonly t: 'missing' }
   | { readonly t: 'busy' }
   | { readonly t: 'cancelled' }
-  | { readonly t: 'closed' };
+  | { readonly t: 'closed' }
+  /** More bytes than the file may have: the peer is to be dropped for the session (§6.10). */
+  | { readonly t: 'mismatch' };
 
 interface Pending {
   readonly kind: 'get' | 'list';
@@ -89,6 +95,8 @@ export class FilePeer {
   readonly #onOpen = (): void => this.#start();
   readonly #helloTimeoutMs: number;
   #reject: (e: Error) => void = () => {};
+  /** What the peer's requests are charged to (NFX-10 §6.10: the reference library's figures). */
+  readonly #budget = new fc.RequestBudget();
 
   constructor(
     /** The peer's session key. */
@@ -272,6 +280,11 @@ export class FilePeer {
         this.#pump();
         return;
       case 'request':
+        // Every request is charged, one we answer `missing` too: over the budget, the channel closes.
+        if (!this.#budget.take(Date.now())) {
+          this.#end(`over the request budget (${fc.REQUEST_BURST} at once, then ${fc.REQUESTS_PER_SECOND} a second)`);
+          return;
+        }
         // We answer nothing (our hello said so): `missing`, at once.
         if (r.admit === 'serve') this.#book.answered(r.req);
         this.#send({ t: 'missing', req: r.req });
@@ -307,7 +320,12 @@ export class FilePeer {
         if (p.kind !== 'get') return this.#end('data for a list');
         if (p.got === 0 && p.sha !== null) this.#begun.set(p.sha, (this.#begun.get(p.sha) ?? 0) + 1);
         p.got += m.bytes.length;
-        if (p.got > p.maxBytes) return this.#end(`more than ${p.maxBytes} bytes for one file`);
+        if (p.got > p.maxBytes) {
+          // A mismatch, not a plain close: the caller drops the peer for the session.
+          this.#settled(m.req, p);
+          p.settle({ t: 'mismatch' });
+          return this.#end(`more than ${p.maxBytes} bytes for one file`);
+        }
         // The message's buffer belongs to this event: keep a copy.
         p.parts.push(m.bytes.slice());
         p.progress?.(m.bytes.length);

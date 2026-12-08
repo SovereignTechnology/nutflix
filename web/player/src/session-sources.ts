@@ -10,7 +10,9 @@
  * bytes it has checked or null; the same check runs again here before anything is used. A tier
  * that answers null hands on to the next at once; one still silent at its deadline is joined by
  * the next, and the first bytes that verify win. The last tier with a chance has no deadline.
- * A file has failed only when every tier has.
+ * A file has failed only when every tier has. HTTP is a tier only while `http()` allows it
+ * (NFX-10 §7.3: under `peers-only` a page that speaks the file channel asks no origin); the
+ * origins are kept meanwhile, for a later switch.
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
@@ -147,17 +149,22 @@ export interface SessionSourcesOptions {
   /** The tiers before HTTP, in order (NFX-10 §7: the keep store, then the file channel). */
   providers?: readonly FileProvider[];
   env?: SourcesEnv;
+  /** Whether HTTP may be asked now (default: always). Asked at each file's every round. */
+  http?: () => boolean;
+  /** The meter of NFX-17 §4.3's floor and link rate (default: a new one); a provider may share it. */
+  meter?: Meter;
 }
 
 export class SessionSources {
   readonly set: SourceSet;
-  readonly meter = new Meter();
+  readonly meter: Meter;
   readonly #facts = new Map<string, Facts>();
   /** What the verified hash list says of each file, by sha256. */
   readonly #files = new Map<string, { role: FileRole; size: number | null }>();
   #master: string | null = null;
   readonly #providers: readonly FileProvider[];
   readonly #env: SourcesEnv;
+  readonly #http: () => boolean;
   #buffer: () => number = () => 0;
   #log: (m: string) => void = () => {};
   #reject: (source: string, path: string) => void = () => {};
@@ -170,8 +177,10 @@ export class SessionSources {
     o: SessionSourcesOptions = {},
   ) {
     this.set = new SourceSet(o.random);
+    this.meter = o.meter ?? new Meter();
     this.#providers = [...(o.providers ?? [])];
     this.#env = o.env ?? browserEnv;
+    this.#http = o.http ?? (() => true);
     this.add(origins);
   }
 
@@ -294,6 +303,7 @@ export class SessionSources {
     let got: FetchResult;
     if (want === null) {
       // No provider can be asked for it: HTTP alone, as before there were providers.
+      if (!this.#http()) throw new Error(`${path}: no source may be asked for it (no file over HTTPS now)`);
       got = await fetchFile(spec, deps(once), signal);
     } else {
       got = await this.#tiered(want, spec, verify, deps(true), once, signal);
@@ -365,7 +375,7 @@ export class SessionSources {
         return false;
       }
     });
-    let httpIn = this.set.any(spec.rendition, env.now());
+    let httpIn = this.#http() && this.set.any(spec.rendition, env.now());
     const tiers: (FileProvider | null)[] = [...providers, ...(httpIn ? [null] : [])];
     if (tiers.length === 0) return Promise.resolve(null);
     const ctl = new AbortController();
@@ -443,7 +453,7 @@ export class SessionSources {
           if (next === i + 1) startNext();
           if (running === 0 && next >= tiers.length) {
             // A source that rested while the providers were asked may be asked now.
-            if (!httpIn && this.set.any(spec.rendition, env.now())) {
+            if (!httpIn && this.#http() && this.set.any(spec.rendition, env.now())) {
               httpIn = true;
               tiers.push(null);
               startNext();

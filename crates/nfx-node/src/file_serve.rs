@@ -20,8 +20,8 @@ use crate::store::ContentStore;
 
 /// A channel whose peer sends no `hello` this long after it opens is closed.
 pub(crate) const HELLO_TIMEOUT: Duration = Duration::from_millis(fc::HELLO_TIMEOUT_MS);
-/// A video-room connection is closed this long after the last request it answered (or after
-/// it opened, when it was asked nothing).
+/// A video-room connection is closed this long after its last answer had gone (or after it
+/// opened, when it was asked nothing).
 pub(crate) const VIDEO_ROOM_IDLE: Duration = Duration::from_secs(20);
 
 /// The verified hash lists of one video, by root: what its channels may serve.
@@ -160,9 +160,12 @@ pub(crate) struct FileChan {
     /// toward its two sends only once its first `data` has gone, so a `cancel` that drops it from
     /// `out` first costs nothing, and both sides count the same sends (NFX-10 §6.10).
     unsent: BTreeMap<u32, [u8; 32]>,
-    /// When the channel last had work: a request read, or an answer still being sent (see
-    /// [`FileChan::idle_for`]), or the opening. What a video-room connection idles from.
+    /// When the channel was last seen with work: a request read, open or being answered, an
+    /// answer's bytes not yet through the transport (see [`FileChan::idle_for`]), or the
+    /// opening. What a video-room connection idles from.
     pub last_answer: Instant,
+    /// Whether it had work when [`FileChan::idle_for`] last looked.
+    working: bool,
     /// Requests answered with a file.
     pub served: u64,
     /// The most file bytes in one `data` message: [`fc::MAX_DATA`], less for a peer whose
@@ -197,6 +200,7 @@ impl FileChan {
             out,
             unsent: BTreeMap::new(),
             last_answer: now,
+            working: false,
             served: 0,
             max_data: max_message.saturating_sub(5).clamp(1, fc::MAX_DATA),
         }
@@ -210,11 +214,12 @@ impl FileChan {
             .then(|| self.opened + HELLO_TIMEOUT)
     }
 
+    /// Queue the last answer to `req`. The request stays open until it is written
+    /// ([`FileChan::pop_sent`]).
     fn answer(&mut self, req: u32, m: &Message<'_>) {
         if let Ok(b) = m.encode() {
             self.out.push_back((Some(req), Bytes::from(b)));
         }
-        self.book.answered(req);
     }
 
     /// A message from the peer. `take` charges one request to the connection's budget (false:
@@ -229,6 +234,11 @@ impl FileChan {
         take: &mut dyn FnMut() -> bool,
         global: &mut dyn FnMut() -> bool,
     ) -> Verdict {
+        // No `hello` within 3 s of the opening (§6.10): the channel closes, even when the late
+        // one is read before the deadline is checked.
+        if self.hello_due().is_some_and(|due| now >= due) {
+            return Verdict::Close;
+        }
         let Ok(read) = self.book.read(msg) else {
             return Verdict::Close;
         };
@@ -285,40 +295,55 @@ impl FileChan {
         self.unsent.remove(&req);
     }
 
-    /// The front of `out` was written to the transport: take it off, and count a file toward its
-    /// two sends when that was its first `data`.
+    /// The front of `out` was written to the transport: take it off. A file counts toward its two
+    /// sends when that was its first `data`, and the request closes when that was its last answer
+    /// (`end`, `missing`, `busy` or `have`): a request is open for the server until it has sent
+    /// that (NFX-10 §6.10), so no second `get` of a file is admitted while an answer to the first
+    /// still waits here, its `data` not yet counted.
     pub(crate) fn pop_sent(&mut self) {
-        if let Some((Some(req), _)) = self.out.pop_front()
-            && let Some(sha) = self.unsent.remove(&req)
-        {
+        let Some((Some(req), msg)) = self.out.pop_front() else {
+            return;
+        };
+        if let Some(sha) = self.unsent.remove(&req) {
             self.book.begin(sha);
+        }
+        if is_last_answer(&msg) {
+            self.book.answered(req);
         }
     }
 
-    /// Move the next `data` messages into `out` while it and the transport (`buffered`) hold
-    /// less than [`fc::MAX_QUEUED`]. A file is read by `fetch` when its turn comes (`missing`
-    /// if it is gone by then), and ends with `end`.
-    pub(crate) fn refill(&mut self, buffered: usize, fetch: &mut dyn FnMut(&str) -> Option<Bytes>) {
+    /// Move the next `data` messages into `out` while each fits: `out` and the transport
+    /// (`buffered`) hold at most [`fc::MAX_QUEUED`], and `out` at most `room` (what the
+    /// connection's 16 MiB across both channels leaves it, NFX-10 §6.10). One that does not fit
+    /// waits for the transport to drain. A file is read by `fetch` when its turn comes, and ends
+    /// with `end` (an empty file is only that); it is `missing` if it is gone by then, or if
+    /// `files`, what the channel serves now, no longer names it (its room turned silent, or the
+    /// video was forgotten), so no byte of it goes out under a policy that no longer holds.
+    pub(crate) fn refill(
+        &mut self,
+        buffered: usize,
+        room: usize,
+        files: &VideoFiles,
+        fetch: &mut dyn FnMut(&str) -> Option<Bytes>,
+    ) {
         while buffered + self.queued() < fc::MAX_QUEUED {
             if self.sending.is_none() {
                 let Some((req, sha)) = self.todo.pop_front() else {
                     return;
                 };
-                match fetch(&sha) {
-                    Some(bytes) if !bytes.is_empty() => {
-                        // It counts toward the file's two sends once its first `data` is written.
-                        let mut raw = [0u8; 32];
-                        if hex::decode_to_slice(&sha, &mut raw).is_ok() {
-                            self.unsent.insert(req, raw);
-                        }
-                        self.sending = Some((req, bytes, 0));
-                    }
-                    _ => {
-                        self.answer(req, &Message::Missing { req });
-                        continue;
-                    }
+                let Some(bytes) = files.servable(&sha).then(|| fetch(&sha)).flatten() else {
+                    self.answer(req, &Message::Missing { req });
+                    continue;
+                };
+                // It counts toward the file's two sends once its first `data` is written (an
+                // empty file has none).
+                let mut raw = [0u8; 32];
+                if !bytes.is_empty() && hex::decode_to_slice(&sha, &mut raw).is_ok() {
+                    self.unsent.insert(req, raw);
                 }
+                self.sending = Some((req, bytes, 0));
             }
+            let queued = self.queued();
             let Some((req, bytes, at)) = &mut self.sending else {
                 return;
             };
@@ -330,6 +355,11 @@ impl FileChan {
                 continue;
             }
             let end = (*at + self.max_data).min(bytes.len());
+            // The next `data` message, its 5-byte header with this much of the file.
+            let size = 5 + (end - *at);
+            if buffered + queued + size > fc::MAX_QUEUED || queued + size > room {
+                return;
+            }
             let chunk = bytes.slice(*at..end);
             *at = end;
             let m = Message::Data { req, bytes: &chunk };
@@ -353,15 +383,29 @@ impl FileChan {
         self.sending.is_some() || !self.todo.is_empty()
     }
 
-    /// How long the channel has had no work. A video-room connection closes after
-    /// [`VIDEO_ROOM_IDLE`] of it (NFX-10 §6.9): counted from when the last answer was fully
-    /// handed to the transport, never while a request is open or an answer's messages wait.
-    pub(crate) fn idle_for(&mut self, now: Instant) -> Duration {
-        if self.busy() || !self.out.is_empty() {
+    /// How long the channel has had no work, `buffered` the bytes the transport still holds of
+    /// it. A video-room connection closes after [`VIDEO_ROOM_IDLE`] of it (NFX-10 §6.9): counted
+    /// from when its last answer had left both `out` and the transport, never while a request is
+    /// open, an answer's messages wait, or the transport still holds bytes of one. It looks at
+    /// every pump, not only at the idle check, so that moment is seen as it comes: the first look
+    /// without work restarts the count, which therefore never starts before the last byte left.
+    pub(crate) fn idle_for(&mut self, now: Instant, buffered: usize) -> Duration {
+        let working = self.book.requests().open_count() > 0
+            || self.busy()
+            || !self.out.is_empty()
+            || buffered > 0;
+        if working || self.working {
             self.last_answer = now;
         }
+        self.working = working;
         now.saturating_duration_since(self.last_answer)
     }
+}
+
+/// Whether `msg` is the last answer to its request: `end`, `missing`, `busy` or `have`.
+fn is_last_answer(msg: &[u8]) -> bool {
+    let name = msg.first().and_then(|&t| fc::TYPES.get(usize::from(t)));
+    matches!(name, Some(&("end" | "missing" | "busy" | "have")))
 }
 
 #[cfg(test)]
@@ -479,10 +523,12 @@ mod tests {
     }
 
     /// Every message the channel has ready, after refilling it with an empty transport.
-    fn drain(f: &mut FileChan, store: &dyn ContentStore) -> Vec<Vec<u8>> {
+    fn drain(f: &mut FileChan, files: &VideoFiles, store: &dyn ContentStore) -> Vec<Vec<u8>> {
         let mut got = Vec::new();
         loop {
-            f.refill(0, &mut |s| store.get(s).ok().map(Bytes::from));
+            f.refill(0, usize::MAX, files, &mut |s| {
+                store.get(s).ok().map(Bytes::from)
+            });
             if f.out.is_empty() {
                 return got;
             }
@@ -500,6 +546,9 @@ mod tests {
             .sdp_api()
             .add_channel("t".into())
     }
+
+    /// A full `data` message: its header and [`fc::MAX_DATA`] bytes of a file.
+    const FRAME: usize = 5 + fc::MAX_DATA;
 
     fn chan(now: Instant) -> FileChan {
         let mut f = FileChan::new(id(), now, 65_536, true);
@@ -559,7 +608,7 @@ mod tests {
             );
             assert_eq!(v, Verdict::Fine);
         }
-        let got = drain(&mut f, &x.store);
+        let got = drain(&mut f, &x.files, &x.store);
         assert!(got.len() > 2, "the file spans several messages");
         assert!(
             got.iter().all(|m| m.len() <= 4_096),
@@ -607,17 +656,65 @@ mod tests {
             assert_eq!(v, Verdict::Fine);
         }
         // The transport is full: the file is still being sent 25 s after it was asked for.
-        f.refill(fc::MAX_QUEUED, &mut |s| {
+        f.refill(fc::MAX_QUEUED, usize::MAX, &x.files, &mut |s| {
             x.store.get(s).ok().map(Bytes::from)
         });
         let later = t0 + Duration::from_secs(25);
-        assert_eq!(f.idle_for(later), Duration::ZERO, "mid-transfer");
-        drain(&mut f, &x.store);
+        assert_eq!(f.idle_for(later, 0), Duration::ZERO, "mid-transfer");
+        drain(&mut f, &x.files, &x.store);
+        // Every message is written, but the transport still holds bytes of them.
+        let s = Duration::from_secs;
         assert_eq!(
-            f.idle_for(later + Duration::from_secs(5)),
-            Duration::from_secs(5),
-            "idle from the end of the transfer, not from the request"
+            f.idle_for(later + s(1), 4_096),
+            Duration::ZERO,
+            "in the transport"
         );
+        assert_eq!(f.idle_for(later + s(30), 1), Duration::ZERO, "however long");
+        // It has drained: idle from when that is first seen (the next pump), never earlier.
+        assert_eq!(f.idle_for(later + s(31), 0), Duration::ZERO, "just drained");
+        assert_eq!(f.idle_for(later + s(36), 0), s(5));
+        assert_eq!(f.idle_for(later + s(52), 0), s(21), "idle past 20 s");
+    }
+
+    #[test]
+    fn idle_counts_from_the_last_answer_not_from_the_last_check() {
+        // An idle check sees a queued answer; a pump writes it later. Idle counts from that
+        // pump's look, so the connection is not closed 20 s after the earlier check.
+        let x = fixture();
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        let mut f = chan(t0);
+        let (mut yes, mut yes2) = (|| true, || true);
+        for m in [
+            Message::Hello {
+                version: fc::VERSION,
+                flags: 0,
+            },
+            Message::List {
+                req: 1,
+                root: sha(&x.root),
+            },
+        ] {
+            f.read(
+                &m.encode().unwrap(),
+                &x.files,
+                &x.store,
+                t0,
+                &mut yes,
+                &mut yes2,
+            );
+        }
+        assert_eq!(f.idle_for(t0 + s(1), 0), Duration::ZERO, "`have` queued");
+        // Written at 15 s, through the transport at 16 s.
+        drain(&mut f, &x.files, &x.store);
+        assert_eq!(f.idle_for(t0 + s(15), 200), Duration::ZERO);
+        assert_eq!(f.idle_for(t0 + s(16), 0), Duration::ZERO);
+        assert_eq!(
+            f.idle_for(t0 + s(22), 0),
+            s(6),
+            "not 21 s, from the check at 1 s"
+        );
+        assert_eq!(f.idle_for(t0 + s(37), 0), s(21));
     }
 
     #[test]
@@ -657,7 +754,7 @@ mod tests {
                     sha: sha(&x.init_a),
                 },
             );
-            f.refill(0, &mut |s| fetch(s));
+            f.refill(0, usize::MAX, &x.files, &mut |s| fetch(s));
             assert!(!f.out.is_empty(), "queued");
             read(&mut f, Message::Cancel { req });
             assert!(f.out.is_empty(), "dropped before it was written");
@@ -672,7 +769,7 @@ mod tests {
                     sha: sha(&x.init_a),
                 },
             );
-            for b in drain(&mut f, &x.store) {
+            for b in drain(&mut f, &x.files, &x.store) {
                 match Message::decode(&b).unwrap() {
                     Message::End { req } => ends.push(format!("end {req}")),
                     Message::Missing { req } => ends.push(format!("missing {req}")),
@@ -744,7 +841,7 @@ mod tests {
             Verdict::Fine
         );
         assert_eq!(read(&mut f, Message::Beacons { req: 6 }), Verdict::Fine);
-        let got = drain(&mut f, &x.store);
+        let got = drain(&mut f, &x.files, &x.store);
         let decoded: Vec<Message<'_>> = got.iter().map(|m| Message::decode(m).unwrap()).collect();
         // `missing` and `have` go at once; the files follow, one at a time, in order.
         assert_eq!(decoded[0], Message::Missing { req: 3 }, "a segment");
@@ -791,7 +888,7 @@ mod tests {
             Verdict::Drop
         );
         assert_eq!(
-            drain(&mut f, &x.store),
+            drain(&mut f, &x.files, &x.store),
             vec![Message::Busy { req: 1 }.encode().unwrap()]
         );
         // A file is sent at most twice on a channel, counted from its first `data`: a `get`
@@ -805,7 +902,7 @@ mod tests {
             &mut || true,
         );
         // One message of it goes, and the rest waits for the transport.
-        f.refill(fc::MAX_QUEUED - 1, &mut |s| {
+        f.refill(fc::MAX_QUEUED - FRAME, usize::MAX, &x.files, &mut |s| {
             x.store.get(s).ok().map(Bytes::from)
         });
         assert!(f.busy());
@@ -835,7 +932,7 @@ mod tests {
             &mut yes,
             &mut || true,
         );
-        drain(&mut f, &x.store);
+        drain(&mut f, &x.files, &x.store);
         for req in [3, 4] {
             f.read(
                 &get(req, &x.init_a),
@@ -845,7 +942,7 @@ mod tests {
                 &mut yes,
                 &mut || true,
             );
-            drain(&mut f, &x.store);
+            drain(&mut f, &x.files, &x.store);
         }
         f.read(
             &get(5, &x.init_a),
@@ -856,7 +953,7 @@ mod tests {
             &mut || true,
         );
         assert_eq!(
-            drain(&mut f, &x.store),
+            drain(&mut f, &x.files, &x.store),
             vec![Message::Missing { req: 5 }.encode().unwrap()]
         );
         // A full transport takes nothing more; a cancel drops what is left of the file.
@@ -868,14 +965,18 @@ mod tests {
             &mut yes,
             &mut || true,
         );
-        f.refill(fc::MAX_QUEUED, &mut |s| {
+        f.refill(fc::MAX_QUEUED, usize::MAX, &x.files, &mut |s| {
             x.store.get(s).ok().map(Bytes::from)
         });
         assert!(f.out.is_empty() && f.busy());
-        f.refill(fc::MAX_QUEUED - 1, &mut |s| {
+        f.refill(fc::MAX_QUEUED - FRAME + 1, usize::MAX, &x.files, &mut |s| {
             x.store.get(s).ok().map(Bytes::from)
         });
-        assert_eq!(f.out.len(), 1, "one message while under 256 KiB");
+        assert!(f.out.is_empty(), "no message that would pass 256 KiB");
+        f.refill(fc::MAX_QUEUED - FRAME, usize::MAX, &x.files, &mut |s| {
+            x.store.get(s).ok().map(Bytes::from)
+        });
+        assert_eq!(f.out.len(), 1, "one message, up to 256 KiB");
         f.read(
             &Message::Cancel { req: 6 }.encode().unwrap(),
             &x.files,
@@ -916,6 +1017,235 @@ mod tests {
                 &mut || true
             ),
             Verdict::Close
+        );
+    }
+
+    /// A video whose hash list names one file, a thumbnail, held in `store`; and that file's sha256.
+    fn one_file(store: &Mem, file: &[u8]) -> (VideoFiles, String) {
+        let sha = store.put(file).unwrap();
+        let list: HashList = serde_json::from_value(serde_json::json!({
+            "v": 1,
+            "video": "nfx:mainnet:1:salt-flats-dusk",
+            "files": [{"name": "t.jpg", "role": "thumb", "sha256": sha, "size": file.len()}],
+            "renditions": [],
+        }))
+        .unwrap();
+        let mut files = VideoFiles::default();
+        files.insert("00".repeat(32), Arc::new(list));
+        (files, sha)
+    }
+
+    /// A channel whose peer has sent its `hello` and the requests `asks`.
+    fn asked(
+        files: &VideoFiles,
+        store: &dyn ContentStore,
+        now: Instant,
+        asks: &[Message<'_>],
+    ) -> FileChan {
+        let mut f = chan(now);
+        let hello = Message::Hello {
+            version: fc::VERSION,
+            flags: 0,
+        };
+        for m in std::iter::once(&hello).chain(asks) {
+            let v = f.read(
+                &m.encode().unwrap(),
+                files,
+                store,
+                now,
+                &mut || true,
+                &mut || true,
+            );
+            assert_eq!(v, Verdict::Fine, "{m:?}");
+        }
+        f
+    }
+
+    #[test]
+    fn the_queue_never_passes_256_kib() {
+        // NFX-10 §6.10: at most 256 KiB of `data` ahead of the transport, what the transport
+        // holds included; a message that does not fit waits. And never more than the room the
+        // connection's 16 MiB across both channels leaves.
+        let store = Mem::default();
+        let big: Vec<u8> = (0..300 * 1024).map(|i| (i % 253) as u8).collect();
+        let (files, big_sha) = one_file(&store, &big);
+        let now = Instant::now();
+        let get = [Message::Get {
+            req: 1,
+            sha: sha(&big_sha),
+        }];
+        let fetch = |s: &str| store.get(s).ok().map(Bytes::from);
+        for buffered in [
+            0,
+            1,
+            8 * 1024,
+            FRAME - 1,
+            FRAME,
+            fc::MAX_QUEUED - FRAME,
+            fc::MAX_QUEUED - 1,
+        ] {
+            let mut f = asked(&files, &store, now, &get);
+            f.refill(buffered, usize::MAX, &files, &mut |s| fetch(s));
+            assert!(buffered + f.queued() <= fc::MAX_QUEUED, "{buffered}");
+            assert!(
+                buffered + f.queued() + FRAME > fc::MAX_QUEUED,
+                "{buffered}: as much as fits"
+            );
+            assert!(f.out.iter().all(|(_, m)| m.len() == FRAME));
+        }
+        let mut f = asked(&files, &store, now, &get);
+        f.refill(0, 3 * FRAME + 10, &files, &mut |s| fetch(s));
+        assert_eq!(f.out.len(), 3, "the connection's room");
+        f.refill(0, 0, &files, &mut |s| fetch(s));
+        assert_eq!(f.out.len(), 3, "none");
+    }
+
+    #[test]
+    fn a_request_is_open_until_its_last_answer_is_written() {
+        // NFX-10 §6.10: open for the server until it has sent its last answer, not merely queued
+        // it. So a second `get` of a file whose first answer still waits here (its `data` not yet
+        // written, so not yet counted toward the file's two sends) is two open requests for one
+        // file, never a way to a third send.
+        let x = fixture();
+        let now = Instant::now();
+        let get = |req| Message::Get {
+            req,
+            sha: sha(&x.init_a),
+        };
+        let mut f = asked(&x.files, &x.store, now, &[get(1)]);
+        drain(&mut f, &x.files, &x.store);
+        assert_eq!(f.book.requests().open_count(), 0, "written: closed");
+        let read = |f: &mut FileChan, m: Message<'_>| {
+            f.read(
+                &m.encode().unwrap(),
+                &x.files,
+                &x.store,
+                now,
+                &mut || true,
+                &mut || true,
+            )
+        };
+        assert_eq!(read(&mut f, get(2)), Verdict::Fine);
+        f.refill(0, usize::MAX, &x.files, &mut |s| {
+            x.store.get(s).ok().map(Bytes::from)
+        });
+        assert_eq!(f.out.len(), 2, "its `data` and `end`, queued");
+        assert_eq!(f.book.requests().open_count(), 1, "queued is not sent");
+        assert_eq!(read(&mut f, get(3)), Verdict::Close);
+        // `have`, `missing` and `busy` close their requests once written too.
+        let mut f = asked(
+            &x.files,
+            &x.store,
+            now,
+            &[
+                Message::List {
+                    req: 1,
+                    root: sha(&x.root),
+                },
+                Message::Get {
+                    req: 2,
+                    sha: sha(&x.seg_b1),
+                },
+            ],
+        );
+        assert_eq!(f.book.requests().open_count(), 2);
+        f.pop_sent();
+        assert_eq!(f.book.requests().open_count(), 1);
+        f.pop_sent();
+        assert_eq!(f.book.requests().open_count(), 0);
+    }
+
+    #[test]
+    fn an_empty_file_is_its_end_alone() {
+        // A hash list may list a file of 0 bytes: it is `end` with no `data`, and with no `data`
+        // it never counts toward the file's two sends.
+        let store = Mem::default();
+        let (files, empty) = one_file(&store, b"");
+        let now = Instant::now();
+        let mut f = asked(&files, &store, now, &[]);
+        for req in [1, 2, 3] {
+            let m = Message::Get {
+                req,
+                sha: sha(&empty),
+            };
+            let v = f.read(
+                &m.encode().unwrap(),
+                &files,
+                &store,
+                now,
+                &mut || true,
+                &mut || true,
+            );
+            assert_eq!(v, Verdict::Fine);
+            assert_eq!(
+                drain(&mut f, &files, &store),
+                [Message::End { req }.encode().unwrap()]
+            );
+        }
+        assert_eq!(f.served, 3);
+    }
+
+    #[test]
+    fn a_file_whose_turn_comes_once_its_room_is_silent_is_missing() {
+        // A second creator's video of the same id turns a stream room silent (NFX-10 §6.10):
+        // a file still waiting its turn is `missing` then, and no byte of it goes. One already
+        // begun goes on to its `end`: no answer ends a transfer after its `data`.
+        let x = fixture();
+        let now = Instant::now();
+        let mut f = asked(
+            &x.files,
+            &x.store,
+            now,
+            &[
+                Message::Get {
+                    req: 1,
+                    sha: sha(&x.big_sha),
+                },
+                Message::Get {
+                    req: 2,
+                    sha: sha(&x.init_a),
+                },
+            ],
+        );
+        f.refill(fc::MAX_QUEUED - FRAME, usize::MAX, &x.files, &mut |s| {
+            x.store.get(s).ok().map(Bytes::from)
+        });
+        assert_eq!(f.out.len(), 1, "the first file has begun");
+        let got = drain(&mut f, &VideoFiles::silent(), &x.store);
+        assert_eq!(got[..4], data_messages(1, &x.big).unwrap()[..]);
+        assert_eq!(got[4..], [Message::Missing { req: 2 }.encode().unwrap()]);
+        assert_eq!(f.served, 1);
+    }
+
+    #[test]
+    fn a_hello_read_3_s_after_the_opening_is_late() {
+        // Read in the same pump as the deadline, before it is checked: the channel still closes.
+        let x = fixture();
+        let t0 = Instant::now();
+        let hello = Message::Hello {
+            version: 1,
+            flags: 0,
+        }
+        .encode()
+        .unwrap();
+        let mut f = FileChan::new(id(), t0, 65_536, true);
+        let at = |f: &mut FileChan, m: &[u8], t: Instant| {
+            f.read(m, &x.files, &x.store, t, &mut || true, &mut || true)
+        };
+        assert_eq!(at(&mut f, &hello, t0 + HELLO_TIMEOUT), Verdict::Close);
+        let mut f = FileChan::new(id(), t0, 65_536, true);
+        let just = t0 + HELLO_TIMEOUT - Duration::from_millis(1);
+        assert_eq!(at(&mut f, &hello, just), Verdict::Fine);
+        let list = Message::List {
+            req: 1,
+            root: sha(&x.root),
+        }
+        .encode()
+        .unwrap();
+        assert_eq!(
+            at(&mut f, &list, t0 + Duration::from_secs(60)),
+            Verdict::Fine,
+            "once it came, no deadline"
         );
     }
 

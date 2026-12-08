@@ -1185,7 +1185,7 @@ async function tierChecks(): Promise<void> {
   const initPath = `${v.root}/${v.initSha}.mp4`;
   const ok = (b: Uint8Array): boolean => sha(b) === v.segShas[0];
   const okInit = (b: Uint8Array): boolean => sha(b) === v.initSha;
-  const setup = (providers: FileProvider[], origins: string[], clock: Clock, asked: string[]) => {
+  const setup = (providers: FileProvider[], origins: string[], clock: Clock, asked: string[], http?: () => boolean) => {
     const env: SourcesEnv = {
       fetch: async (url) => {
         asked.push(`${url}@${clock.t}`);
@@ -1196,7 +1196,7 @@ async function tierChecks(): Promise<void> {
       now: clock.now,
       sleep: clock.sleep,
     };
-    const src = new SessionSources(v.root, origins.map((url) => ({ url })), { providers, env });
+    const src = new SessionSources(v.root, origins.map((url) => ({ url })), { providers, env, ...(http ? { http } : {}) });
     src.learnFiles(v.files, v.masterSha);
     const delivered: string[] = [];
     src.bind({ delivered: (x) => delivered.push(x) });
@@ -1340,6 +1340,48 @@ async function tierChecks(): Promise<void> {
     const r = settle(src.get(initPath, okInit, undefined, true));
     await c.advance(REST_MS + 2_000);
     eq('tiers: an origin rested meanwhile is asked in the same round', [r.done()?.source, asked], ['https://o.test', [`https://o.test/${initPath}@${REST_MS + 1_000}`]]);
+  }
+  {
+    // HTTP off (NFX-10 §7.3 `peers-only`): no origin is asked, in any round; the last provider
+    // has no deadline. Switched back on, the origin may rescue the same file.
+    const c = new Clock();
+    const log: string[] = [];
+    const asked: string[] = [];
+    let http = false;
+    let turn = 0;
+    const fc: FileProvider = {
+      name: 'file-channel:',
+      deadlineMs: 500,
+      get: async (w) => {
+        log.push(`file-channel:@${c.t}${w.lastChance ? ' last' : ''}`);
+        turn += 1;
+        return null;
+      },
+    };
+    const { src } = setup([fc], ['https://o.test'], c, asked, () => http);
+    const r = settle(src.get(initPath, okInit));
+    await c.advance(ALL_FAILED_WAIT_MS * 3 + 500);
+    eq('tiers: HTTP off: the origin is never asked, round after round', [r.done(), asked, turn >= 3, log[0]], [undefined, [], true, 'file-channel:@0 last']);
+    http = true;
+    await c.advance(ALL_FAILED_WAIT_MS + 500);
+    eq('tiers: HTTP back on: the origin rescues the same file', [r.done()?.source, asked.length], ['https://o.test', 1]);
+  }
+  {
+    // HTTP off: a file no provider can be asked for is never fetched: a name the hash list lacks
+    // is refused at once, a role the providers decline waits. HTTP on, the latter is fetched.
+    const c = new Clock();
+    const asked: string[] = [];
+    const fc = provider('file-channel:', c, [], { answer: v.init, declines: (w) => w.role === 'segment' });
+    const off = setup([fc], ['https://o.test'], c, asked, () => false);
+    const unknown = settle(off.src.get(`${v.root}/${'0'.repeat(64)}.m4s`, ok, undefined, true));
+    const declined = settle(off.src.get(seg, ok));
+    await c.advance(ALL_FAILED_WAIT_MS * 2);
+    eq('tiers: HTTP off, a name the list lacks: refused, nothing fetched', [unknown.done(), String(unknown.err()).includes('no file over HTTPS'), asked], [undefined, true, []]);
+    eq('tiers: HTTP off, a declined role: waiting, nothing fetched', [declined.done(), declined.err(), asked], [undefined, undefined, []]);
+    const on = setup([fc], ['https://o.test'], c, asked, () => true);
+    const r2 = settle(on.src.get(seg, ok));
+    await c.advance(1_000);
+    eq('tiers: HTTP on, a declined role: fetched', [r2.done()?.source, asked.length], ['https://o.test', 1]);
   }
   {
     // An abort stops every tier.

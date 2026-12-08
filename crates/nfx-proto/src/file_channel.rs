@@ -21,6 +21,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde::de::{self, Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+
 use crate::event::Event;
 use crate::{Error, KIND_BEACON, Result};
 
@@ -279,36 +281,28 @@ impl Have {
             .all(|&i| usize::from(i) < renditions)
     }
 
-    /// Read a `have` body. Members other than `whole` and `part` are ignored.
+    /// Read a `have` body. Members other than `whole` and `part` are ignored: skipped, never
+    /// built, so no depth of nesting in them refuses a `have` that a browser takes.
     pub fn parse(json: &[u8]) -> Result<Self> {
-        let v: serde_json::Value =
-            serde_json::from_slice(json).map_err(|_| bad("`have` is not JSON"))?;
-        let obj = v
-            .as_object()
-            .ok_or_else(|| bad("`have` is not an object"))?;
-        let list = |key: &str| -> Result<Vec<u8>> {
-            obj.get(key)
-                .and_then(serde_json::Value::as_array)
+        let body: HaveBody =
+            serde_json::from_slice(json).map_err(|_| bad("`have` is not a JSON object"))?;
+        let list = |key: &str, member: Option<HaveMember>| -> Result<Vec<u8>> {
+            member
+                .and_then(|m| m.0)
                 .ok_or_else(|| bad(format!("`have` has no `{key}` array")))?
-                .iter()
+                .into_iter()
                 .map(|x| {
-                    // A number with an integer value 0 to 31, as JSON readers see it: `1.0`
-                    // is 1 (a JavaScript reader cannot tell them apart); `1.5`, `-1` and
-                    // strings are refused.
-                    x.as_f64()
-                        .filter(|v| v.fract() == 0.0 && (0.0..MAX_HAVE_IDS as f64).contains(v))
-                        .and_then(|v| u8::try_from(v as u64).ok())
-                        .ok_or_else(|| {
-                            bad(format!(
-                                "`have` `{key}` holds something other than an index below {MAX_HAVE_IDS}"
-                            ))
-                        })
+                    x.0.ok_or_else(|| {
+                        bad(format!(
+                            "`have` `{key}` holds something other than an index below {MAX_HAVE_IDS}"
+                        ))
+                    })
                 })
                 .collect()
         };
         let have = Self {
-            whole: list("whole")?,
-            part: list("part")?,
+            whole: list("whole", body.whole)?,
+            part: list("part", body.part)?,
         };
         have.check()?;
         Ok(have)
@@ -328,6 +322,154 @@ impl Have {
             return Err(bad(format!("`have` of {} bytes", s.len())));
         }
         Ok(s)
+    }
+}
+
+/// A `have` object as [`Have::parse`] reads it: `whole` and `part`, the last of each name as a
+/// JavaScript reader takes it; every other member skipped by [`IgnoredAny`], which never builds
+/// a value (so serde_json's limit on nesting never applies to them).
+struct HaveBody {
+    whole: Option<HaveMember>,
+    part: Option<HaveMember>,
+}
+
+/// A member of a `have` object: its elements when it is an array, `None` when it is anything
+/// else (skipped).
+struct HaveMember(Option<Vec<HaveIndex>>);
+
+/// An element of a `have` array: its index when it is a number with an integer value 0 to 31,
+/// as JSON readers see it (`1.0` is 1, which a JavaScript reader cannot tell apart; `1.5`, `-1`
+/// and strings are not); `None` for anything else (skipped).
+struct HaveIndex(Option<u8>);
+
+impl<'de> Deserialize<'de> for HaveBody {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> core::result::Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = HaveBody;
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("a `have` object")
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> core::result::Result<HaveBody, A::Error> {
+                let mut body = HaveBody {
+                    whole: None,
+                    part: None,
+                };
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "whole" => body.whole = Some(map.next_value()?),
+                        "part" => body.part = Some(map.next_value()?),
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(body)
+            }
+        }
+        d.deserialize_map(V)
+    }
+}
+
+impl<'de> Deserialize<'de> for HaveMember {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> core::result::Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = HaveMember;
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> core::result::Result<HaveMember, A::Error> {
+                let mut out = Vec::new();
+                while let Some(x) = seq.next_element::<HaveIndex>()? {
+                    out.push(x);
+                }
+                Ok(HaveMember(Some(out)))
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> core::result::Result<HaveMember, A::Error> {
+                IgnoredAny.visit_map(map).map(|_| HaveMember(None))
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> core::result::Result<HaveMember, E> {
+                Ok(HaveMember(None))
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> core::result::Result<HaveMember, E> {
+                Ok(HaveMember(None))
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> core::result::Result<HaveMember, E> {
+                Ok(HaveMember(None))
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> core::result::Result<HaveMember, E> {
+                Ok(HaveMember(None))
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> core::result::Result<HaveMember, E> {
+                Ok(HaveMember(None))
+            }
+            fn visit_unit<E: de::Error>(self) -> core::result::Result<HaveMember, E> {
+                Ok(HaveMember(None))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+impl<'de> Deserialize<'de> for HaveIndex {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> core::result::Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = HaveIndex;
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_u64<E: de::Error>(self, v: u64) -> core::result::Result<HaveIndex, E> {
+                Ok(HaveIndex(
+                    u8::try_from(v)
+                        .ok()
+                        .filter(|&i| usize::from(i) < MAX_HAVE_IDS),
+                ))
+            }
+            fn visit_i64<E: de::Error>(self, v: i64) -> core::result::Result<HaveIndex, E> {
+                Ok(HaveIndex(
+                    u8::try_from(v)
+                        .ok()
+                        .filter(|&i| usize::from(i) < MAX_HAVE_IDS),
+                ))
+            }
+            fn visit_f64<E: de::Error>(self, v: f64) -> core::result::Result<HaveIndex, E> {
+                let index = v.fract() == 0.0 && (0.0..MAX_HAVE_IDS as f64).contains(&v);
+                Ok(HaveIndex(index.then_some(v as u8)))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                seq: A,
+            ) -> core::result::Result<HaveIndex, A::Error> {
+                IgnoredAny.visit_seq(seq).map(|_| HaveIndex(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> core::result::Result<HaveIndex, A::Error> {
+                IgnoredAny.visit_map(map).map(|_| HaveIndex(None))
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> core::result::Result<HaveIndex, E> {
+                Ok(HaveIndex(None))
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> core::result::Result<HaveIndex, E> {
+                Ok(HaveIndex(None))
+            }
+            fn visit_unit<E: de::Error>(self) -> core::result::Result<HaveIndex, E> {
+                Ok(HaveIndex(None))
+            }
+        }
+        d.deserialize_any(V)
     }
 }
 
@@ -631,6 +773,39 @@ mod tests {
             [1],
             "1.0 is 1"
         );
+        // Other members are skipped, never built: nesting deeper than serde_json's limit (128)
+        // in one is no error, as for a browser's `JSON.parse`.
+        let deep = format!(
+            r#"{{"whole":[3],"part":[],"x":{}{}}}"#,
+            "[".repeat(256),
+            "]".repeat(256)
+        );
+        assert_eq!(Have::parse(deep.as_bytes()).unwrap().whole, [3]);
+        // The last member of a name is the one read, as `JSON.parse` reads it.
+        assert_eq!(
+            Have::parse(br#"{"whole":["x"],"part":[],"whole":[2]}"#)
+                .unwrap()
+                .whole,
+            [2]
+        );
+        let deep_index = format!(
+            r#"{{"whole":[{}{}],"part":[]}}"#,
+            "[".repeat(256),
+            "]".repeat(256)
+        );
+        for bad in [
+            deep_index.as_bytes(),
+            br#"{"whole":[[1]],"part":[]}"#,
+            br#"{"whole":{"0":1},"part":[]}"#,
+            br#"{"whole":[1e400],"part":[]}"#,
+            br#"{"whole":[256],"part":[]}"#,
+        ] {
+            assert!(
+                Have::parse(bad).is_err(),
+                "{}",
+                String::from_utf8_lossy(bad)
+            );
+        }
         for bad in [
             &br#"{"whole":[1],"part":[1]}"#[..],
             br#"{"whole":[2,2],"part":[]}"#,

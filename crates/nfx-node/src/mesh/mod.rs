@@ -1881,12 +1881,13 @@ impl State {
                 continue;
             }
             let late = !l.opened && now >= l.deadline;
+            // A video-room connection idles once its file channel has no request open and no
+            // byte of an answer queued, the transport's included (§6.9).
             let idle = l.opened
                 && if l.conn.files_only {
                     l.conn
-                        .files
-                        .as_mut()
-                        .is_none_or(|f| f.idle_for(now) > file_serve::VIDEO_ROOM_IDLE)
+                        .files_idle_for(now)
+                        .is_none_or(|d| d > file_serve::VIDEO_ROOM_IDLE)
                 } else {
                     now.duration_since(l.conn.active) > IDLE_TIMEOUT
                 };

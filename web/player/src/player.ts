@@ -317,7 +317,9 @@ async function startByAddress(a: string, relays: string[], hint: string | null):
   st.resolved = { a: m.a, title: m.title, root: m.root, video: m.video, segs: m.segs, created_at: m.created_at };
   log(`manifest "${m.title}" (${m.video}), revision ${m.created_at}, root ${m.root.slice(0, 12)}…`);
   if (noOrigin) {
-    // Nothing but the manifest: the video room finds the peers, and every file is theirs.
+    // Nothing but the manifest: the video room finds the peers, and every file is theirs. The
+    // video room is a Nostr room: without Nostr signaling there is nowhere to meet them.
+    if (nostrRelays.length === 0) throw new Error('noorigin=1 needs &signal=nostr and at least one valid ws:// or wss:// relay: peers are met in the video room, over Nostr');
     await play({ ...common, manifestJson: m.event, origins: [], renditions: urlRenditions, signaling: trackerSignaling([]) });
     return;
   }
@@ -404,8 +406,9 @@ async function startByAddress(a: string, relays: string[], hint: string | null):
           return;
         } catch (e) {
           log(e instanceof Error ? e.message : String(e));
-          // A refusal of the page's own options holds for every origin: give up.
-          if (e instanceof RangeError || e instanceof TypeError) throw e;
+          // A refusal of the page's own options holds for every origin: give up. So does any
+          // failure under peers-only, which asks no origin: another one changes nothing.
+          if (e instanceof RangeError || e instanceof TypeError || common.segmentSource === 'peers-only') throw e;
           continue;
         }
       }

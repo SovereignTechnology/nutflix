@@ -32,6 +32,35 @@ export const MAX_HASH_LIST = 16 * 1024 * 1024;
 /** The most `data` bytes a server queues per channel ahead of the transport (`bufferedAmount`). */
 export const MAX_QUEUED = 256 * 1024;
 export const HELLO_TIMEOUT_MS = 3_000;
+/** The reference library's budget for the requests a peer sends it, per connection (NFX-10 §6.10). */
+export const REQUEST_BURST = 30;
+export const REQUESTS_PER_SECOND = 10;
+
+/**
+ * The requests a peer may send on a channel (NFX-10 §6.10): `REQUEST_BURST` at once, then
+ * `REQUESTS_PER_SECOND`. Every request is charged, one answered `missing` included; a peer over
+ * it has its file channel closed.
+ */
+export class RequestBudget {
+  #tokens: number;
+  #at: number | null = null;
+
+  constructor(
+    readonly burst: number = REQUEST_BURST,
+    readonly perSecond: number = REQUESTS_PER_SECOND,
+  ) {
+    this.#tokens = burst;
+  }
+
+  /** Charge one request arriving at `now` (ms); false when the peer is over its budget. */
+  take(now: number): boolean {
+    if (this.#at !== null) this.#tokens = Math.min(this.burst, this.#tokens + (Math.max(0, now - this.#at) * this.perSecond) / 1000);
+    this.#at = now;
+    if (this.#tokens < 1) return false;
+    this.#tokens -= 1;
+    return true;
+  }
+}
 
 export const TYPES = ['get', 'data', 'end', 'missing', 'hello', 'cancel', 'busy', 'list', 'have', 'beacons'] as const;
 
@@ -243,6 +272,8 @@ export function compactEvent(e: NostrEvent): string {
 export function beaconsAnswer(beacons: readonly NostrEvent[]): Uint8Array {
   if (beacons.length === 0 || beacons.length > MAX_BEACONS) fail(`a \`beacons\` answer of ${beacons.length} events`);
   const parts = beacons.map((e) => {
+    // What `readBeaconsAnswer` refuses is never written: every member of its type first.
+    if (!isEventShape(e)) fail('a `beacons` answer holds a non-event');
     if (e.kind !== 20464) fail('a `beacons` answer holds an event that is not a beacon');
     const one = compactEvent(e);
     if (utf8.encode(one).length > MAX_BEACON_BYTES) fail(`a beacon of ${one.length} characters`);

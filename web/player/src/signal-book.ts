@@ -270,3 +270,114 @@ export function isServerReflexive(c: { readonly type?: string | null; readonly c
   if (c.type !== undefined && c.type !== null) return false;
   return / typ srflx(?: |$)/.test(c.candidate ?? '');
 }
+
+/** What `DroppedPeers` closes: a peer connection, as far as it needs one. */
+export interface Closable {
+  close(): void;
+  readonly connectionState?: string;
+}
+
+/**
+ * Peers dropped for the session (NFX-10 §6.10 "Receiver duties", NFX-05 §4): one that sent bytes
+ * that do not verify has every connection to its session key closed, in every room, and none is
+ * made with it again. It holds the session's open connections by peer, to close them then.
+ */
+export class DroppedPeers<C extends Closable = Closable> {
+  readonly #conns = new Map<string, Set<C>>();
+  readonly #dropped = new Set<string>();
+
+  /** A connection to `peer`: held, or closed at once (and false) when `peer` is dropped. */
+  track(peer: string, c: C): boolean {
+    if (this.#dropped.has(peer)) {
+      closeQuietly(c);
+      return false;
+    }
+    // Connections that have ended go first, so only live ones are held.
+    for (const [k, set] of this.#conns) {
+      for (const x of set) if (x.connectionState === 'closed' || x.connectionState === 'failed') set.delete(x);
+      if (set.size === 0) this.#conns.delete(k);
+    }
+    let set = this.#conns.get(peer);
+    if (set === undefined) this.#conns.set(peer, (set = new Set()));
+    set.add(c);
+    return true;
+  }
+
+  /** Drop `peer` for the session: close every connection to it now; none is made again. */
+  drop(peer: string): void {
+    this.#dropped.add(peer);
+    for (const c of this.#conns.get(peer) ?? []) closeQuietly(c);
+    this.#conns.delete(peer);
+  }
+
+  has(peer: string): boolean {
+    return this.#dropped.has(peer);
+  }
+
+  /** Forget every connection (the session ended; they are closed by their owners). */
+  clear(): void {
+    this.#conns.clear();
+  }
+}
+
+function closeQuietly(c: Closable): void {
+  try {
+    c.close();
+  } catch {
+    // closed already
+  }
+}
+
+/** The part of an `RTCPeerConnection` `closeConnection` closes. */
+export interface Connection {
+  close(): void;
+  dispatchEvent(e: Event): boolean;
+}
+
+/**
+ * Close `pc` and tell its watchers. The browser fires no `iceconnectionstatechange`,
+ * `connectionstatechange` or data channel `close` for a connection closed by the page, so the
+ * engine (which drops a peer on a terminal ICE state or a closed channel) and
+ * `endsWithConnection` would never learn of it: both state events are fired once it reads `closed`.
+ */
+export function closeConnection(pc: Connection): void {
+  try {
+    pc.close();
+  } catch {
+    // closed already
+  }
+  pc.dispatchEvent(new Event('iceconnectionstatechange'));
+  pc.dispatchEvent(new Event('connectionstatechange'));
+}
+
+/** The part of an `RTCPeerConnection` `endsWithConnection` watches. */
+export interface ConnectionLike {
+  readonly connectionState: string;
+  addEventListener(type: 'connectionstatechange', f: () => void): void;
+  removeEventListener(type: 'connectionstatechange', f: () => void): void;
+}
+
+/** The part of an `RTCDataChannel` `endsWithConnection` ends. */
+export interface ChannelLike {
+  readonly readyState: string;
+  close(): void;
+  dispatchEvent(e: Event): boolean;
+}
+
+/**
+ * Ends `channel` when its connection has failed for good (`failed`; a `disconnected` one may
+ * recover, and is left alone). WebRTC closes no data channel for that, so its readers would hold
+ * it, and the requests on it, open: it is closed, and its `close` listeners are told now, not
+ * when (or if) the browser fires the event.
+ */
+export function endsWithConnection(pc: ConnectionLike, channel: ChannelLike): void {
+  const onState = (): void => {
+    if (pc.connectionState !== 'failed' && pc.connectionState !== 'closed') return;
+    pc.removeEventListener('connectionstatechange', onState);
+    // Told even when the channel reads `closed` already: a peer connection closed under it (by
+    // the engine, on the same state) closes its channels without an event.
+    if (channel.readyState !== 'closed') closeQuietly(channel);
+    channel.dispatchEvent(new Event('close'));
+  };
+  pc.addEventListener('connectionstatechange', onState);
+}

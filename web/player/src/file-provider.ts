@@ -6,24 +6,30 @@
  *
  * - one peer at a time per file, the file built from that peer's bytes only; a second peer
  *   joins a request that has had no byte for 2 s, at most 3 at once; a peer that has sent no
- *   byte for 4 s is given up on for that file;
+ *   byte for 4 s, or (4 s after its first byte) whose channel has carried less than NFX-17
+ *   §4.3's floor over the last 4 s (its requests count together, as an HTTP host's do), is
+ *   given up on for that file;
  * - after `missing` it moves on; after `busy` too, asking that peer again no sooner than 5 s;
  * - first the peers that delivered a file that verified, then (for a rendition's playlist or
  *   init) the peers whose `have` names the rendition, then the rest at random;
  * - with no peer at all it waits for a first one until `firstPeerWaitMs` after the session
  *   began (`peerWaitMs`, §6.10 "Starting from a manifest"), and after that hands on at once
- *   (null), so a page whose origins rescue it pays that wait once, not per file;
+ *   (null), so a page whose origins rescue it pays that wait once, not per file; a peer whose
+ *   `hello` serves nothing does not end that wait;
  * - when every peer has failed a file, it asks for more peers (`morePeers`: the video room
  *   offers, §6.9) and waits for a new one or 10 s, then tries again; a tier that is not the
  *   last with a chance hands on (null) after one such wait;
- * - bytes that do not verify drop the peer for the session (NFX-05 §4): its file channel
- *   closes, `onMismatch` is told, and it is never asked again;
+ * - bytes that do not verify, or more than the file may have, drop the peer for the session
+ *   (NFX-05 §4): its file channel closes, `onMismatch` is told (to close every other connection
+ *   to it), and it is never asked again;
  * - every start-up file it delivered, or another tier did (`delivered`), is kept for the
  *   session (at most `CACHE_BYTES`), so hls.js loading a file the session already probed costs
  *   nothing (§6.10 "Starting from a manifest", step 5);
  * - a video-room connection closes 30 s after our last request on it, with none open (§6.9
  *   "Ending a connection"); a stream-room one lives as long as its connection. One file
  *   channel per peer: a stream-room one replaces a video-room one, which closes once idle.
+ *   What a channel said (its `have`) and when it last sent a byte are that channel's: a
+ *   replacement starts with neither.
  *
  * Segments are declined: they never travel on the file channel. So is every file while no
  * peer is ready and the session is in no video room (`findsPeers` false): its peers then
@@ -34,6 +40,7 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 import type { FileChannelStats } from './api';
+import { Meter, RATE_WINDOW_MS, floor } from './fetcher';
 import { haveFits, type Have } from './file-channel';
 import { type Answer, FilePeer } from './file-peer';
 
@@ -72,6 +79,11 @@ export interface FileChannelProviderOptions {
   morePeers?: () => void;
   /** Bytes from this peer did not verify: close every connection to it. */
   onMismatch?: (peer: string) => void;
+  /**
+   * Bytes received, for NFX-17 §4.3's floor and link rate: the session's (./session-sources.ts
+   * shares it), so file-channel and HTTP requests make one link rate.
+   */
+  meter?: Meter;
   log?: (m: string) => void;
   now?: () => number;
   random?: () => number;
@@ -102,8 +114,8 @@ export class FileChannelProvider {
   readonly deadlineMs = FILE_CHANNEL_DEADLINE_MS;
   readonly #o: Required<FileChannelProviderOptions>;
   readonly #firstPeerBy: number;
-  /** Peers whose `list` has been answered (`have` or not). */
-  readonly #listed = new Set<string>();
+  /** Channels whose `list` has been answered (`have` or not). */
+  readonly #listed = new WeakSet<FilePeer>();
   readonly #peers = new Map<string, FilePeer>();
   readonly #rooms = new Map<string, RoomKind>();
   readonly #cache = new Map<string, Uint8Array>();
@@ -114,14 +126,22 @@ export class FileChannelProvider {
   readonly stats: FileChannelStats = { peers: 0, files: 0, bytes: 0, videoRoom: false };
   readonly #delivered = new Set<string>();
   readonly #dropped = new Set<string>();
-  readonly #haves = new Map<string, Have>();
+  /** Each channel's `have`: what that channel claimed, never a replacement's. */
+  readonly #haves = new WeakMap<FilePeer, Have>();
   /** The hash list's rendition ids in its order, once it verified: what a `have`'s indices name. */
   #renditions: readonly string[] = [];
-  /** Peers whose `have` is ignored for the session: it named a rendition, then `missing` (not the two-send limit's). */
-  readonly #haveIgnored = new Set<string>();
+  /**
+   * Channels whose `have` is ignored: it named a rendition, then `missing` came there (not the
+   * two-send limit's). By channel: a `have` is the claim of the channel that sent it.
+   */
+  readonly #haveIgnored = new WeakSet<FilePeer>();
   readonly #busyUntil = new Map<string, number>();
-  /** When each peer last sent a byte of any file we asked it for (`now()`). */
-  readonly #lastByte = new Map<string, number>();
+  /** When each channel last sent a byte of any file we asked it for (`now()`). */
+  readonly #lastByte = new WeakMap<FilePeer, number>();
+  /** Each channel's name in the meter, as an HTTP request's host is there. */
+  readonly #hosts = new WeakMap<FilePeer, string>();
+  #channels = 0;
+  #asks = 0;
   /** The rendition of each media playlist, by sha256 (from the verified hash list). */
   #playlistRendition = new Map<string, string>();
   readonly #newPeer = new Set<() => void>();
@@ -132,6 +152,7 @@ export class FileChannelProvider {
       findsPeers: true,
       morePeers: () => {},
       onMismatch: () => {},
+      meter: new Meter(),
       log: () => {},
       now: () => Date.now(),
       random: Math.random,
@@ -139,6 +160,11 @@ export class FileChannelProvider {
       ...o,
     };
     this.#firstPeerBy = this.#o.now() + this.#o.firstPeerWaitMs;
+  }
+
+  /** The meter its requests are counted in (`FileChannelProviderOptions.meter`). */
+  get meter(): Meter {
+    return this.#o.meter;
   }
 
   /** A file channel of a connection with `peer` in a `room` (./signal-nostr.ts `onFileChannel`). */
@@ -171,9 +197,9 @@ export class FileChannelProvider {
         // A request goes only to a peer whose `hello` set its bit (§6.10).
         if (!serves(p)) return;
         void p.list(this.#o.root).then((a) => {
+          if (a.t === 'have') this.#haves.set(p, a.have);
+          this.#listed.add(p);
           if (this.#peers.get(peer) !== p) return;
-          if (a.t === 'have') this.#haves.set(peer, a.have);
-          this.#listed.add(peer);
           for (const f of [...this.#newPeer]) f();
         });
       },
@@ -212,16 +238,13 @@ export class FileChannelProvider {
   #forget(k: string): void {
     this.#peers.delete(k);
     this.#rooms.delete(k);
-    this.#haves.delete(k);
-    this.#listed.delete(k);
-    this.#lastByte.delete(k);
   }
 
   /** Resolves once every ready peer has answered `list`, or after `ms`, or when `signal` aborts. */
   async haveFromAll(ms: number, signal: AbortSignal): Promise<void> {
     const until = this.#o.now() + ms;
     for (;;) {
-      const waiting = [...this.#peers.keys()].some((k) => this.#live(k) && !this.#listed.has(k));
+      const waiting = [...this.#peers].some(([k, p]) => this.#live(k) && !this.#listed.has(p));
       const left = until - this.#o.now();
       if (!waiting || left <= 0 || signal.aborted) return;
       await this.#waitForPeer(Math.min(left, 250), signal);
@@ -243,13 +266,21 @@ export class FileChannelProvider {
 
   /**
    * Whether a peer is ready, waiting for a first one until the first-peer wait ends (none when
-   * the session finds no peers itself).
+   * the session finds no peers itself). Meanwhile the session wants files (it holds no level's
+   * playlist and init yet), so the video room offers (§6.9), to the peers present now too.
    */
   async firstPeer(signal: AbortSignal): Promise<boolean> {
-    while (this.ready === 0 && this.#o.findsPeers && !signal.aborted && !this.#destroyed) {
-      const left = this.#firstPeerBy - this.#o.now();
-      if (left <= 0) break;
-      await this.#waitForPeer(left, signal);
+    if (this.ready > 0 || !this.#o.findsPeers || signal.aborted || this.#destroyed) return this.ready > 0;
+    this.#inFlight += 1;
+    try {
+      this.#o.morePeers();
+      while (this.ready === 0 && !signal.aborted && !this.#destroyed) {
+        const left = this.#firstPeerBy - this.#o.now();
+        if (left <= 0) break;
+        await this.#waitForPeer(left, signal);
+      }
+    } finally {
+      this.#inFlight -= 1;
     }
     return this.ready > 0;
   }
@@ -260,6 +291,7 @@ export class FileChannelProvider {
    * closed idle since the start.
    */
   async lookForPeers(ms: number, signal: AbortSignal): Promise<void> {
+    if (signal.aborted) return;
     this.#inFlight += 1; // what is wanted now is who holds the renditions
     try {
       this.#o.morePeers();
@@ -292,7 +324,10 @@ export class FileChannelProvider {
   /** Every ready peer's `have` as rendition ids, not ignored ones: what "Which levels" reads. */
   haves(): Map<string, Named> {
     const out = new Map<string, Named>();
-    for (const [k, h] of this.#haves) if (!this.#haveIgnored.has(k) && this.#live(k)) out.set(k, this.#named(h));
+    for (const [k, p] of this.#peers) {
+      const h = this.#haves.get(p);
+      if (h !== undefined && !this.#haveIgnored.has(p) && this.#live(k)) out.set(k, this.#named(h));
+    }
     return out;
   }
 
@@ -344,8 +379,9 @@ export class FileChannelProvider {
     const now = this.#o.now();
     const rendition = want.rendition ?? (want.role === 'playlist' ? (this.#playlistRendition.get(want.sha256) ?? null) : null);
     const names = (k: string): boolean => {
-      if (rendition === null || this.#haveIgnored.has(k)) return false;
-      const h = this.#named(this.#haves.get(k));
+      const p = this.#peers.get(k);
+      if (rendition === null || p === undefined || this.#haveIgnored.has(p)) return false;
+      const h = this.#named(this.#haves.get(p));
       return h.whole.includes(rendition) || h.part.includes(rendition);
     };
     // A peer that has sent this file twice on its channel answers `missing` there from now on.
@@ -356,8 +392,9 @@ export class FileChannelProvider {
     return shuffled.map((s) => s.k);
   }
 
-  /** Resolves when a new peer is ready, after `ms`, or when `signal` aborts. */
+  /** Resolves when a new peer is ready, after `ms`, or when `signal` aborts (at once if it has). */
   #waitForPeer(ms: number, signal: AbortSignal): Promise<void> {
+    if (signal.aborted) return Promise.resolve();
     const ctl = new AbortController();
     const stop = (): void => ctl.abort();
     this.#newPeer.add(stop);
@@ -388,7 +425,7 @@ export class FileChannelProvider {
           if (left <= 0) return null;
           this.#o.morePeers();
           await this.#waitForPeer(left, signal);
-          if (this.ready === 0 && !want.lastChance) return null;
+          // A peer whose `hello` serves nothing wakes the wait too: what is left of it is waited.
           continue;
         }
         const got = await this.#round(want, verify, signal, tried);
@@ -465,24 +502,45 @@ export class FileChannelProvider {
     const ctl = new AbortController();
     const stop = (): void => ctl.abort();
     signal.addEventListener('abort', stop, { once: true });
-    let last = this.#o.now();
-    // Given up on after 4 s without a byte from this peer on the channel, of this file or of any
-    // other: it sends one file at a time, in the order asked, so a `get` queued behind another
-    // is waiting, not stalled (NFX-10 §6.10).
+    const meter = this.#o.meter;
+    const host = this.#hostOf(p);
+    const id = ++this.#asks;
+    const began = this.#o.now();
+    let last = began;
+    /** When this request's own first byte came. */
+    let own: number | null = null;
+    // Given up on after 4 s without a byte from this channel, of this file or of any other: it
+    // sends one file at a time, in the order asked, so a `get` queued behind another is waiting,
+    // not stalled (NFX-10 §6.10). And, as an HTTP request is (./fetcher.ts), once 4 s have
+    // passed since its own first byte, when the channel carried less than NFX-17 §4.3's floor
+    // over them: the channel's requests count together, as a host's do. A request queued
+    // behind a slow transfer waits for that one to be given up on, or to end.
     const watch = (async (): Promise<void> => {
       while (!ctl.signal.aborted) {
         await this.#o.sleep(1_000, ctl.signal);
-        if (!ctl.signal.aborted && this.#o.now() - Math.max(last, this.#lastByte.get(k) ?? 0) >= STALL_MS) {
+        if (ctl.signal.aborted) return;
+        const now = this.#o.now();
+        const heard = this.#lastByte.get(p) ?? 0;
+        // Its own rate over a full window is noted first, so the floor is judged against the
+        // link rate as known now (a request alone is never below a quarter of its own rate).
+        const full = own !== null && now - own >= RATE_WINDOW_MS;
+        if (full) meter.observe(meter.requestRate(id, now), now);
+        if (now - Math.max(last, heard) >= STALL_MS) {
           this.#o.log(`${this.name} ${want.path}: nothing from ${k.slice(0, 12)}… for 4 s`);
+          ctl.abort();
+        } else if (full && meter.hostRate(host, now) < floor(meter.link(now))) {
+          this.#o.log(`${this.name} ${want.path}: ${k.slice(0, 12)}… sends below the floor`);
           ctl.abort();
         }
       }
     })();
     let a: Answer;
     try {
-      a = await p.get(want.sha256, want.maxBytes, ctl.signal, () => {
+      a = await p.get(want.sha256, want.maxBytes, ctl.signal, (n) => {
         last = this.#o.now();
-        this.#lastByte.set(k, last);
+        own ??= last;
+        this.#lastByte.set(p, last);
+        meter.add(last, n, host, id);
         onByte();
       });
     } finally {
@@ -498,13 +556,18 @@ export class FileChannelProvider {
         }
         this.#delivered.add(k);
         return a.bytes;
+      case 'mismatch':
+        this.#drop(k, `${want.path}: more bytes than the file has`);
+        return null;
       case 'missing': {
         // Once it has sent the file twice on this channel, its `missing` is the limit's (NFX-10
-        // §6.10), which can cross our `cancel`, and says nothing of what the peer holds.
-        if (this.#peers.get(k)?.sentTwice(want.sha256) === true) return null;
+        // §6.10), which can cross our `cancel`, and says nothing of what the peer holds. Counted
+        // on the channel that answered, against the `have` that channel sent: a channel being
+        // replaced may still answer, and says nothing of its replacement's.
+        if (p.sentTwice(want.sha256)) return null;
         const rendition = want.role === 'playlist' ? (this.#playlistRendition.get(want.sha256) ?? null) : want.role === 'init' ? want.rendition : null;
-        const h = this.#named(this.#haves.get(k));
-        if (rendition !== null && (h.whole.includes(rendition) || h.part.includes(rendition))) this.#haveIgnored.add(k);
+        const h = this.#named(this.#haves.get(p));
+        if (rendition !== null && (h.whole.includes(rendition) || h.part.includes(rendition))) this.#haveIgnored.add(p);
         return null;
       }
       case 'busy':
@@ -513,6 +576,16 @@ export class FileChannelProvider {
       default:
         return null;
     }
+  }
+
+  /** The channel's name in the meter: its requests count together, as an HTTP host's do. */
+  #hostOf(p: FilePeer): string {
+    let h = this.#hosts.get(p);
+    if (h === undefined) {
+      h = `${this.name}${++this.#channels}`;
+      this.#hosts.set(p, h);
+    }
+    return h;
   }
 
   #drop(k: string, why: string): void {

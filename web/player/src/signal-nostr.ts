@@ -27,7 +27,13 @@
  * only while it wants start-up files, whatever the order of keys, only to present peers it is
  * not connected to, at most `VIDEO_PENDING_OFFERS` pending, picked at random; each offer
  * carries the file channel alone, which goes to `onFileChannel` (never to the engine). It
- * answers no offer there: a page that serves no start-up files does not.
+ * answers no offer there: a page that serves no start-up files does not. A file channel ends
+ * with its connection: a connection whose ICE has failed for good closes it (and a video-room
+ * connection is let go), while a `disconnected` one, which may recover, is waited for.
+ *
+ * A peer that sent bytes that do not verify is dropped for the session (`dropPeer`, NFX-10
+ * §6.10): every connection to its session key closes, in every room, the engine's included,
+ * and no offer or answer is exchanged with it again.
  *
  * Every event is built, signed, checked and decrypted by nfx-proto in WASM (MeshSession,
  * MeshRoom), the same code native peers use. Every event is signed when it is sent: stock
@@ -48,6 +54,8 @@ import { filterRemoteSdpCounted } from './remote-sdp';
 import type { StunFallbackBook } from './stun-fallback';
 import {
   ANSWER_NEWCOMERS_EVERY_MS,
+  type Closable,
+  DroppedPeers,
   LIMITS,
   OfferBackoff,
   PresenceBook,
@@ -55,6 +63,8 @@ import {
   PRESENCE_MIN_GAP_MS,
   SeenIds,
   SenderLimiter,
+  closeConnection,
+  endsWithConnection,
   eventHead,
   eventId,
   isServerReflexive,
@@ -379,6 +389,7 @@ export class NostrSignaler {
   readonly pool: RelayPool;
   readonly stats: SignalerStats = { sent: 0, received: 0, offers: 0, answers: 0 };
   readonly #rooms = new Set<RoomClient>();
+  readonly #dropped = new DroppedPeers<Closable>();
   #destroyed = false;
   /**
    * Given each file channel a connection of this session carries (NFX-10 §6.10), with the
@@ -441,10 +452,40 @@ export class NostrSignaler {
     return this.#destroyed;
   }
 
+  /**
+   * `peer` sent bytes that do not verify (NFX-10 §6.10, NFX-05 §4): close every connection to
+   * it, in every room (the engine's too: closing the peer connection ends its peer), and make
+   * none with it again this session.
+   */
+  dropPeer(peer: string): void {
+    this.#dropped.drop(peer);
+    for (const r of this.#rooms) r.dropPeer(peer);
+    this.log(`mesh: ${peer.slice(0, 12)}… dropped for the session`);
+  }
+
+  /** Whether `peer` was dropped for the session. */
+  isDropped(peer: string): boolean {
+    return this.#dropped.has(peer);
+  }
+
+  /**
+   * A connection to `peer` the session makes: held, to close (telling its watchers, the
+   * engine's included) if `peer` is dropped; false (closed) if it was.
+   */
+  track(peer: string, pc: RTCPeerConnection): boolean {
+    return this.#dropped.track(peer, {
+      get connectionState() {
+        return pc.connectionState;
+      },
+      close: () => closeConnection(pc),
+    });
+  }
+
   /** Close every room (sending their `disconnect`s first) and the relay sockets. */
   destroy(): void {
     if (this.#destroyed) return;
     this.#destroyed = true;
+    this.#dropped.clear();
     for (const r of [...this.#rooms]) r.destroy();
     this.pool.destroy();
     this.relayStun?.destroy();
@@ -675,6 +716,7 @@ export class RoomClient {
    */
   #maybeOffer(peer: string): void {
     const video = this.kind === 'video';
+    if (this.#s.isDropped(peer)) return;
     if (this.#negotiating.has(peer) || (!video && !offersTo(this.#me, peer))) return;
     if (video && this.#videoConns.has(peer)) return;
     if (this.#negotiating.size >= LIMITS.negotiationsPerRoom) return;
@@ -711,7 +753,7 @@ export class RoomClient {
 
   #onOffer(peer: string, offerId: string, content: string): void {
     // A page serves no start-up files, so it answers no video-room offer (NFX-10 §6.9).
-    if (this.kind === 'video') return;
+    if (this.kind === 'video' || this.#s.isDropped(peer)) return;
     const held = this.#negotiating.get(peer);
     if (held && (held.role === 'answerer' || offersTo(this.#me, peer))) return; // ours stands, or a repeat
     if (!held && this.#negotiating.size >= LIMITS.negotiationsPerRoom) return;
@@ -759,6 +801,11 @@ export class RoomClient {
       );
     } catch (e) {
       this.#release(peer, e);
+      return null;
+    }
+    // Held, to close if the peer is dropped for the session; closed now if it was meanwhile.
+    if (!this.#s.track(peer, pc)) {
+      this.#release(peer, new Error('dropped for the session'));
       return null;
     }
     if (extra.length > 0) this.#s.pool.log(`mesh: no STUN mapping: also asking ${extra.length} seeder STUN server(s) for one peer`);
@@ -993,10 +1040,13 @@ export class RoomClient {
     // A peer whose `max-message-size` is below the longest `have` with its header gets no
     // file channel (NFX-10 §6.10); the size is known once the SCTP transport is up.
     const tooSmall = (): boolean => (pc.sctp?.maxMessageSize ?? Infinity) < MIN_PEER_MESSAGE;
-    if (take === null || this.#destroyed || tooSmall()) {
+    if (take === null || this.#destroyed || this.#s.isDropped(peer) || tooSmall()) {
       channel.close();
       return;
     }
+    // ICE failed for good: the channel ends now, with its open requests (and a video-room
+    // connection with it, by its `close`), not whenever the browser gets round to it.
+    endsWithConnection(pc, channel);
     if (channel.readyState !== 'open') {
       channel.addEventListener('open', () => {
         if (tooSmall()) channel.close();
@@ -1007,6 +1057,23 @@ export class RoomClient {
     } catch (e) {
       globalThis.reportError?.(e);
       channel.close();
+    }
+  }
+
+  /**
+   * `peer` was dropped for the session (`NostrSignaler.dropPeer`): end a negotiation with it
+   * and its video-room connection. Its connections that opened are closed by the signaler.
+   */
+  dropPeer(peer: string): void {
+    const n = this.#negotiating.get(peer);
+    if (n !== undefined) {
+      n.abort.abort();
+      closeConnection(n.pc);
+    }
+    const v = this.#videoConns.get(peer);
+    if (v !== undefined) {
+      this.#videoConns.delete(peer);
+      closeConnection(v);
     }
   }
 

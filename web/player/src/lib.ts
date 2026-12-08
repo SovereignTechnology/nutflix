@@ -447,10 +447,20 @@ async function openWith(
   const nostr = signaling?.kind === 'nostr' ? newSignaler(signaling, iceServers, log) : undefined;
   let files: FileChannelProvider | null = null;
   let videoRoom: RoomClient | null = null;
+  // Where the session takes its files from now: `setSegmentSource` changes it while it plays.
+  const policy = { source: c.segmentSource };
   // The file channel is a start-up tier when peers come first, or when there is no origin
   // (decision 0112 point 8); under `https-first` with origins, start-up files stay on HTTPS.
   if (nostr !== undefined && c.segmentSource !== 'https-first') {
-    const f = new FileChannelProvider({ root, firstPeerWaitMs: peerWaitMs, findsPeers: manifestA !== undefined, morePeers: () => videoRoom?.offerMore(), log });
+    const f = new FileChannelProvider({
+      root,
+      firstPeerWaitMs: peerWaitMs,
+      findsPeers: manifestA !== undefined,
+      morePeers: () => videoRoom?.offerMore(),
+      // A mismatch drops the peer for the session: every connection to it, in every room (§6.10).
+      onMismatch: (peer) => nostr.dropPeer(peer),
+      log,
+    });
     files = f;
     nostr.onFileChannel = (peer, channel, room) => f.add(peer, channel, room);
     if (manifestA !== undefined) {
@@ -463,23 +473,31 @@ async function openWith(
       log(`files: in the video room of ${manifestA}${origins.length === 0 ? '; no origin: every start-up file comes from peers' : ''}`);
     }
   }
-  // With no origin, a browser whose WebRTC is blocked can never start: `open()` rejects as soon
-  // as the WebRTC check says so (decision 0112 point 6) instead of waiting for peers forever.
+  // With no origin, or under `peers-only` (which asks none), a browser whose WebRTC is blocked
+  // can never start: `open()` rejects as soon as the WebRTC check says so (decision 0112 point 6)
+  // instead of waiting for peers forever.
   const opening = new AbortController();
   const onAbort = (): void => opening.abort(c.signal?.reason);
   if (c.signal?.aborted) onAbort();
   c.signal?.addEventListener('abort', onAbort, { once: true });
   let settled = false;
-  if (files !== null && origins.length === 0) {
+  if (files !== null && c.segmentSource === 'peers-only') {
+    const none = origins.length === 0 ? 'no origin' : 'peers only (segmentSource peers-only asks no origin)';
     void probeWebRtc(iceServers, undefined, undefined, opening.signal).then((probe) => {
       if (settled || probe.ok) return;
-      log(`files: WebRTC check: ${probe.why}; with no origin nothing can be played`);
-      opening.abort(new Error(`nfx: no origin, and this browser's WebRTC is blocked (${probe.why})`));
+      log(`files: WebRTC check: ${probe.why}; with ${origins.length === 0 ? 'no origin' : 'peers only'} nothing can be played`);
+      opening.abort(new Error(`nfx: ${none}, and this browser's WebRTC is blocked (${probe.why})`));
     });
   }
+  // The session ends with the caller's signal too; once it has ended, the caller's signal holds
+  // no listener of it.
+  const ended = (): void => {
+    silence();
+    c.signal?.removeEventListener('abort', onAbort);
+  };
   try {
     // The session keeps `opening.signal` as its own: the caller's abort still reaches it.
-    const session = await openFrom(el, { ...c, signal: opening.signal }, keep, emit, log, silence, { nostr, files, videoRoom });
+    const session = await openFrom(el, { ...c, signal: opening.signal }, keep, emit, log, ended, { nostr, files, videoRoom, policy });
     settled = true;
     return session;
   } catch (e) {
@@ -497,6 +515,8 @@ interface Early {
   nostr: NostrSignaler | undefined;
   files: FileChannelProvider | null;
   videoRoom: RoomClient | null;
+  /** The session's source now (`setSegmentSource` changes it): whether HTTP may be asked. */
+  policy: { source: SegmentSource };
 }
 
 /** The Nostr signaler of a session, with its STUN fallback and its relays' STUN servers. */
@@ -522,6 +542,11 @@ async function openFrom(
   const { root, binding, origins, wanted, signaling, iceServers, autoplay, level, httpWindow, segmentSource, peerWaitMs, signal } = c;
   // The file-channel tier (`files` below is the hash list's files).
   const { files: tier } = early;
+  // A page that speaks the file channel asks no origin under `peers-only`, for no file (NFX-10
+  // §7.3, decision 0112 point 5): its origins are kept for a later switch. One without the file
+  // channel takes its start-up files over HTTPS whatever the source (§7.3 is for the former).
+  const httpOn = (): boolean => tier === null || early.policy.source !== 'peers-only';
+  const peersAlone = !httpOn();
   let anchor: Anchor | null = null;
   let renditions: string[] = [];
   // Levels picked again without the renditions set aside (§6.10), while peers alone deliver.
@@ -536,7 +561,7 @@ async function openFrom(
   const sources = new SessionSources(
     root,
     origins.map((o) => ({ url: o.url, tier: o.tier, renditions: o.renditions })),
-    { providers: [...(keep === null ? [] : [keep]), ...(tier === null ? [] : [tier])] },
+    { providers: [...(keep === null ? [] : [keep]), ...(tier === null ? [] : [tier])], http: httpOn, ...(tier === null ? {} : { meter: tier.meter }) },
   );
   sources.bind({ log, reject: (source, path) => skip(source, `${path} did not verify`) });
   const built: { list: Anchor | null } = { list: null };
@@ -559,7 +584,9 @@ async function openFrom(
     delivered = got.source;
   } catch (e) {
     if (signal?.aborted) throw abortError(signal);
-    throw new Error(`no ${origins.length === 0 ? 'peer' : 'origin'} served a hash list that verifies (${message(e)}${failures.length > 0 ? `; ${failures.join('; ')}` : ''})`);
+    // Peers only, and no video room to meet them in before the hash list: nothing could serve it.
+    const why = peersAlone && c.manifestA === undefined ? '; peers-only asks no origin, and a bare root names no video room to find peers in: pass manifestJson' : '';
+    throw new Error(`no ${peersAlone ? 'peer' : 'origin'} served a hash list that verifies (${message(e)}${failures.length > 0 ? `; ${failures.join('; ')}` : ''}${why})`);
   }
   const list = built.list;
   if (list === null) throw new Error('no origin served a hash list that verifies');
@@ -592,11 +619,11 @@ async function openFrom(
   }
   // Peers first (NFX-10 §6.10 "Which levels"): the renditions their `have` names, each once
   // its playlist and init have verified. The origins' only when no peer confirms one in the
-  // 8 s, or (with no origin) when peers come: until then the page waits for them.
-  if (tier !== null && (origins.length === 0 || (await tier.firstPeer(signal ?? new AbortController().signal)))) {
+  // 8 s; with peers alone (no origin, or `peers-only`) never: the page waits for peers.
+  if (tier !== null && (peersAlone || (await tier.firstPeer(signal ?? new AbortController().signal)))) {
     if (signal?.aborted) throw abortError(signal);
     const loaded = list.at(origins[0]?.url ?? PEER_ORIGIN);
-    const picked = await peerLevels(loaded, tier, sources, keep, wanted, origins.length === 0, log, signal);
+    const picked = await peerLevels(loaded, tier, sources, keep, wanted, peersAlone, log, signal);
     if (picked !== null) {
       anchor = loaded;
       renditions = picked;
@@ -613,7 +640,8 @@ async function openFrom(
     ranked.filter((o) => !sources.rejects(o.url)),
     fromHttp,
   );
-  for (const { url: origin, renditions: hint } of anchor === null ? order : []) {
+  // Never under `peers-only`: the probe would ask the origins.
+  for (const { url: origin, renditions: hint } of anchor === null && !peersAlone ? order : []) {
     const loaded = list.at(origin);
     let picked: Selection;
     // A rendition whose playlist and init the keep store holds is held here, whatever the origin answers.
@@ -659,9 +687,9 @@ async function openFrom(
  * those their `have` names in `whole` and then those it names only in `part` are probed, each
  * by its media playlist and init fetched through the session's tiers and verified, 6 at a time
  * and 8 s in all; the verified `whole` ones are offered, or the verified `part` ones when none
- * of those verified. Null when none is confirmed, unless `forever` (no origin), when it waits
- * for more peers and asks again until one is and the master playlist has verified too
- * (./peer-start.ts), or `signal` aborts.
+ * of those verified. Null when none is confirmed, unless `forever` (peers alone: no origin, or
+ * `peers-only`), when it waits for more peers and asks again until one is and the master
+ * playlist has verified too (./peer-start.ts), or `signal` aborts.
  */
 async function peerLevels(
   loaded: Anchor,
@@ -729,8 +757,9 @@ async function peerLevels(
     }
     return null;
   };
-  // With no origin, step 3 ends only once the master playlist has verified too (§6.10
-  // "Starting from a manifest"): hls.js loads it first, and no origin could rescue it.
+  // With peers alone, step 3 ends only once the master playlist has verified too (§6.10
+  // "Starting from a manifest"): hls.js loads it first, and no origin could rescue it. The file
+  // channel asks for it beside the probes, again on each new peer and every 10 s, until it comes.
   const masterUrl = `${base}master.m3u8`;
   const master = async (): Promise<boolean> => {
     try {
@@ -741,11 +770,21 @@ async function peerLevels(
       return false;
     }
   };
-  // Still wanting files: offer to more of the video room, and ask and probe again when a new
-  // peer is ready or 10 s have passed.
-  const more = async (): Promise<void> => {
+  // Still wanting files: offer to more of the video room, and probe again when a new peer is
+  // ready or 10 s have passed (or `wake` aborts: the master playlist came).
+  const more = async (wake: AbortSignal): Promise<void> => {
     log(`files: waiting for a peer that holds an allowed rendition and the master playlist (${files.ready} with a file channel)`);
-    await files.lookForPeers(NEW_PEER_WAIT_MS, stop);
+    const either = new AbortController();
+    const end = (): void => either.abort();
+    stop.addEventListener('abort', end, { once: true });
+    wake.addEventListener('abort', end, { once: true });
+    if (stop.aborted || wake.aborted) end();
+    try {
+      await files.lookForPeers(NEW_PEER_WAIT_MS, either.signal);
+    } finally {
+      stop.removeEventListener('abort', end);
+      wake.removeEventListener('abort', end);
+    }
   };
   return untilStartable({ pick, master, more, forever, check, log });
 }
@@ -824,6 +863,8 @@ interface StartOptions {
   files: FileChannelProvider | null;
   /** The video room (§6.9), when `open()` was given the manifest. */
   videoRoom: RoomClient | null;
+  /** The session's source now, which its start-up files follow too (`openWith`'s). */
+  policy: { source: SegmentSource };
 }
 
 function start(
@@ -982,6 +1023,8 @@ function start(
     applySource = (source) => {
       configure(source);
       meshStats.source = source;
+      // Start-up files follow it too, with the file channel (NFX-10 §7.3): no HTTPS under `peers-only`.
+      o.policy.source = source;
       log(`mesh: segments from ${source} from now on`);
     };
     void probeWebRtc(o.iceServers, undefined, undefined, probing.signal).then((probe) => {
@@ -1046,7 +1089,8 @@ function start(
    * the restore: pick the levels again without it, and play on from here; when no other
    * verifies, offer them all again. From then on: offer every allowed rendition a peer names,
    * whole or in part, and move playback to the one waited for least recently. A level the
-   * viewer pinned is waited for.
+   * viewer pinned is waited for. `stillStarved` says whether the wait that asked is still the
+   * one (checked after each pick, before anything is kept of it).
    */
   const setAside = async (stillStarved: () => boolean): Promise<void> => {
     const id = levels[hls.loadLevel]?.id;
@@ -1069,8 +1113,11 @@ function start(
     }
     const next = await o.repick(aside, true);
     if (dead) return;
+    // Nothing is recorded for a wait that ended meanwhile (it starts again by itself): the
+    // rotation counts only the waits that moved, or would have moved, playback.
+    if (!stillStarved() || !hls.autoLevelEnabled) return;
     const to = aside.next(id, next ?? [], performance.now());
-    if (next === null || to === undefined || !stillStarved() || !hls.autoLevelEnabled) return;
+    if (next === null || to === undefined) return;
     if (to === id && sameLevels(next)) return;
     log(`mesh: no peer gives segments of ${id}: playing ${to}, waited for least recently`);
     reload(next, to);
@@ -1084,11 +1131,24 @@ function start(
       const starved = meshStats.source !== 'https-first' && el.readyState < HAVE_FUTURE_DATA && !el.ended && intent.wanted;
       starvedSince = starved ? (starvedSince ?? performance.now()) : null;
       // Standing still on one segment (§6.10 "Which levels"); after the restore, a byte of it
-      // starts the wait again, as moving playback would restart a segment still coming.
+      // starts the wait again, as moving playback would restart a segment still coming. Only a
+      // wait under `peers-only` counts: every other sample starts it again.
+      const peersOnly = meshStats.source === 'peers-only';
       const need = starved ? neededSegment() : '';
-      if (meshStats.source === 'peers-only' && aside.stuck(starved, need, segmentBytes.of(need), performance.now()) && !repicking) {
+      const stuck = aside.stuck(starved && peersOnly, need, segmentBytes.of(need), performance.now());
+      if (stuck && peersOnly && !repicking) {
         repicking = true;
-        setAside(() => starvedSince !== null && meshStats.source === 'peers-only')
+        // The wait that asked for it must still be the one: the same stall, on the same segment,
+        // and after the restore with no byte of it since (a move would restart it).
+        const episode = starvedSince;
+        const bytes = segmentBytes.of(need);
+        const stillWaiting = (): boolean =>
+          starvedSince !== null &&
+          starvedSince === episode &&
+          meshStats.source === 'peers-only' &&
+          neededSegment() === need &&
+          (!aside.restored || segmentBytes.of(need) === bytes);
+        setAside(stillWaiting)
           .catch((e: unknown) => log(`mesh: could not pick the levels again: ${message(e)}`))
           .finally(() => {
             repicking = false;

@@ -412,7 +412,9 @@ impl Browser {
     }
 
     /// Drive `rtc` over the socket until the data channel is open, then ask for segment 0
-    /// and return its bytes once `Completed` arrives.
+    /// and return its bytes once `Completed` arrives. The segment channel is the first that
+    /// opens other than the file channel, which an endpoint that offers opens beside it
+    /// (NFX-10 §6.10): that one is left alone, and nothing read on it is taken as a segment's.
     async fn fetch_segment_0(&mut self, rtc: &mut Rtc) -> Vec<u8> {
         let deadline = Instant::now() + WAIT;
         let mut channel: Option<ChannelId> = None;
@@ -431,8 +433,12 @@ impl Browser {
                             self.socket.send_to(&t.contents, to).await.unwrap();
                         }
                     }
-                    Output::Event(RtcEvent::ChannelOpen(id, _)) => channel = Some(id),
-                    Output::Event(RtcEvent::ChannelData(d)) => {
+                    Output::Event(RtcEvent::ChannelOpen(id, label)) => {
+                        if label != fc::LABEL && channel.is_none() {
+                            channel = Some(id);
+                        }
+                    }
+                    Output::Event(RtcEvent::ChannelData(d)) if Some(d.id) == channel => {
                         if !p2pml::is_command_chunk(&d.data) {
                             data.extend_from_slice(&d.data);
                             continue;

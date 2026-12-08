@@ -111,13 +111,27 @@ pub fn count_kinds<I: IntoIterator<Item = String>>(kinds: I) -> String {
 }
 
 /// The largest message the peer whose SDP this is takes on its data channels (RFC 8841 §6):
-/// its `a=max-message-size`, 64 KiB when it names none, unbounded (`usize::MAX`) at 0.
+/// the `a=max-message-size` of its SCTP media section (a media-level attribute: one anywhere
+/// else is not the data channels', and str0m ignores it too), 64 KiB when it names none,
+/// unbounded (`usize::MAX`) at 0.
 #[must_use]
 pub fn max_message_size(sdp: &str) -> usize {
-    let named = sdp
-        .lines()
-        .filter_map(|l| l.trim_end().strip_prefix("a=max-message-size:"))
-        .find_map(|v| v.trim().parse::<u64>().ok());
+    let mut sctp = false;
+    let mut named = None;
+    for line in sdp.lines().map(str::trim_end) {
+        if let Some(media) = line.strip_prefix("m=") {
+            // `UDP/DTLS/SCTP`, `TCP/DTLS/SCTP` or the older `DTLS/SCTP`.
+            sctp = media
+                .split_whitespace()
+                .nth(2)
+                .is_some_and(|p| p.ends_with("SCTP"));
+        } else if sctp
+            && named.is_none()
+            && let Some(v) = line.strip_prefix("a=max-message-size:")
+        {
+            named = v.trim().parse::<u64>().ok();
+        }
+    }
     match named {
         None => 65_536,
         Some(0) => usize::MAX,
@@ -160,6 +174,26 @@ mod tests {
         assert_eq!(
             max_message_size(&format!("{m}a=max-message-size:1200\r\n")),
             1_200
+        );
+        // Only the SCTP media section's counts: not one at session level, nor another
+        // section's.
+        let session = "v=0\r\na=max-message-size:1200\r\n";
+        assert_eq!(
+            max_message_size(&format!("{session}{m}a=max-message-size:65536\r\n")),
+            65_536
+        );
+        assert_eq!(max_message_size(&format!("{session}{m}")), 65_536, "none");
+        let audio = "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=max-message-size:1200\r\n";
+        assert_eq!(
+            max_message_size(&format!("v=0\r\n{audio}{m}a=max-message-size:262144\r\n")),
+            262_144
+        );
+        assert_eq!(
+            max_message_size(
+                "v=0\r\nm=application 5000 DTLS/SCTP 5000\r\na=max-message-size:1200\r\n"
+            ),
+            1_200,
+            "the older proto"
         );
     }
 

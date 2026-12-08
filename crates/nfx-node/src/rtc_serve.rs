@@ -39,7 +39,8 @@ pub const MIN_FILES_MESSAGE: usize = 5 + fc::MAX_HAVE_JSON;
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Segment bytes per data-channel message.
 const CHUNK: usize = 16 * 1024;
-/// Bytes queued for one peer; beyond this it is dropped (it is not reading).
+/// Bytes queued for one peer, on both channels together (NFX-10 §6.10); beyond this it is
+/// dropped (it is not reading). The file channel takes only what this leaves it.
 pub const MAX_QUEUED: usize = 16 << 20;
 /// Verified segment bytes kept in memory, so repeated requests cost no re-read.
 const CACHE_BYTES: usize = 64 << 20;
@@ -252,6 +253,10 @@ pub(crate) struct Conn {
     pub files_asked: bool,
     /// The peer's `max-message-size` (RFC 8841 §6), from its SDP: no message we send is larger.
     pub max_message: usize,
+    /// The file channel writes first in the next pass: the channel that wrote last yields, so
+    /// when the transport has room for one message at a time the two take turns, and a segment
+    /// upload never holds a start-up file back for its whole length.
+    files_turn: bool,
 }
 
 impl Conn {
@@ -278,6 +283,7 @@ impl Conn {
             files: None,
             files_asked: false,
             max_message: 65_536,
+            files_turn: false,
         }
     }
 
@@ -292,6 +298,23 @@ impl Conn {
                 ..Default::default()
             });
         }
+    }
+
+    /// How long the file channel has had no work ([`FileChan::idle_for`]), the bytes its
+    /// transport still holds included; `None` without one. Looked at after every pump too, so
+    /// the moment its last answer drains is seen as it comes.
+    pub(crate) fn files_idle_for(&mut self, now: Instant) -> Option<Duration> {
+        let f = self.files.as_mut()?;
+        let buffered = self
+            .rtc
+            .channel(f.id)
+            .map_or(0, |mut c| c.buffered_amount());
+        Some(f.idle_for(now, buffered))
+    }
+
+    /// Bytes waiting in the file channel's queue.
+    fn files_queued(&self) -> usize {
+        self.files.as_ref().map_or(0, FileChan::queued)
     }
 
     /// Close the file channel: a protocol error, or no `hello`. A video-room connection, which
@@ -375,18 +398,33 @@ impl Uploader {
             if p.dead {
                 return;
             }
-            let main = self.write_main(p);
-            if p.dead {
-                return;
+            let mut wrote = false;
+            let order = if p.files_turn {
+                [true, false]
+            } else {
+                [false, true]
+            };
+            for files_now in order {
+                let one = if files_now {
+                    self.write_files(p, files)
+                } else {
+                    self.write_main(p)
+                };
+                if p.dead {
+                    return;
+                }
+                if one {
+                    p.files_turn = !files_now;
+                    wrote = true;
+                }
             }
-            let file = self.write_files(p);
-            if p.dead {
-                return;
-            }
-            if !main && !file {
+            if !wrote {
                 break;
             }
         }
+        // Seen at every pump: a video-room connection's idle time counts from when its last
+        // answer has drained (§6.9), not from the last idle check.
+        let _ = p.files_idle_for(now);
         if let Some(due) = p.files.as_ref().and_then(FileChan::hello_due) {
             if now >= due {
                 p.close_files();
@@ -417,17 +455,30 @@ impl Uploader {
     }
 
     /// Write the next message of the file channel, reading the next file's bytes in while the
-    /// channel holds less than 256 KiB. Whether one went.
-    fn write_files(&mut self, p: &mut Conn) -> bool {
-        let Conn { rtc, files, .. } = p;
-        let Some(f) = files else {
+    /// channel holds less than 256 KiB and the connection's queues less than [`MAX_QUEUED`].
+    /// `files` is what the channel serves now. Whether one went.
+    fn write_files(&mut self, p: &mut Conn, files: Option<&VideoFiles>) -> bool {
+        let Conn {
+            rtc,
+            files: chan,
+            queued,
+            ..
+        } = p;
+        let Some(f) = chan else {
             return false;
         };
         let Some(mut ch) = rtc.channel(f.id) else {
             return false;
         };
         let (cache, store) = (&mut self.cache, &*self.store);
-        f.refill(ch.buffered_amount(), &mut |sha| cache.get(sha, store));
+        let empty = VideoFiles::default();
+        let room = MAX_QUEUED.saturating_sub(*queued);
+        f.refill(
+            ch.buffered_amount(),
+            room,
+            files.unwrap_or(&empty),
+            &mut |sha| cache.get(sha, store),
+        );
         let Some((_, msg)) = f.out.front() else {
             return false;
         };
@@ -636,7 +687,8 @@ fn cancel(p: &mut Conn) {
 fn push(p: &mut Conn, tag: Option<u64>, m: Bytes) {
     p.queued += m.len();
     p.out.push_back((tag, m));
-    if p.queued > MAX_QUEUED {
+    // Both channels' queues together (NFX-10 §6.10).
+    if p.queued + p.files_queued() > MAX_QUEUED {
         p.dead = true;
     }
 }

@@ -74,6 +74,10 @@ def filechan_vectors(keypair, schnorr_id_pubkey, nostr_event, *, namespace, a_ta
     have = have_json([0], [])
     have_all = have_json(list(range(MAX_HAVE_IDS)), [])  # one list: a comma more than two
     assert len(have_all) == 107, "the largest `have`, written compactly"
+    # A member it ignores, nested deeper than some JSON readers' default limit (128): skipped
+    # unread, never a protocol error.
+    have_deep = b'{"whole":[0],"part":[],"x":' + b"[" * 256 + b"]" * 256 + b"}"
+    assert len(have_deep) <= MAX_HAVE_JSON
     messages = [
         {"name": "get", "req": 7, "sha256": init_sha.hex(), "hex": msg("get", 7, init_sha).hex()},
         {"name": "get-hash-list", "req": 1, "sha256": root, "hex": msg("get", 1, root_b).hex()},
@@ -95,6 +99,8 @@ def filechan_vectors(keypair, schnorr_id_pubkey, nostr_event, *, namespace, a_ta
          "read_only": True, "hex": msg("have", 2, b'{"part":[0],"whole":[],"v":2}').hex()},
         {"name": "have-index-written-1.0", "req": 2, "whole": [1], "part": [],
          "read_only": True, "hex": msg("have", 2, b'{"whole":[1.0],"part":[]}').hex()},
+        {"name": "have-with-a-deeply-nested-member", "req": 2, "whole": [0], "part": [],
+         "read_only": True, "hex": msg("have", 2, have_deep).hex()},
         {"name": "beacons", "req": 3, "hex": msg("beacons", 3).hex()},
         {"name": "end-req-max", "req": 0xFFFFFFFF, "hex": msg("end", 0xFFFFFFFF).hex()},
     ]
@@ -163,8 +169,8 @@ def filechan_vectors(keypair, schnorr_id_pubkey, nostr_event, *, namespace, a_ta
                        "little endian. 'messages' MUST be read as named, and a writer writes each byte "
                        "for byte, except those marked 'read_only' ('have' names renditions by their index in the "
                        "hash list, 0 to 31; its members other than whole "
-                       "and part are ignored; hello flag bits other than 0 and 1 are ignored, and sent "
-                       "as 0). 'transfers' are a requester's get, then the "
+                       "and part are ignored, however deeply nested; hello flag bits other than 0 "
+                       "and 1 are ignored, and sent as 0). 'transfers' are a requester's get, then the "
                        "server's data messages (at most 16,384 bytes each, file bytes in order) and "
                        "end; 'three_data_messages' pins a 32,858-byte file by its rule, and each "
                        "message by length, first 16 bytes and sha256. 'beacons_answer' is the bytes of "

@@ -10,6 +10,7 @@ import { createHash } from 'node:crypto';
 
 import * as fc from './src/file-channel';
 import { type DataChannelLike, FilePeer } from './src/file-peer';
+import { Meter } from './src/fetcher';
 import { FileChannelProvider, type WantLike } from './src/file-provider';
 import { untilStartable } from './src/peer-start';
 
@@ -134,6 +135,8 @@ class Server {
       if (mode === 'missing' || f === undefined || admit === 'missing') return answer([fc.encode({ t: 'missing', req })]);
       if (mode === 'corrupt') return answer(fc.dataMessages(req, f.map((x) => x ^ 1)));
       if (mode === 'oversize') return answer(fc.dataMessages(req, new Uint8Array(f.length + 1)));
+      // Cancelled meanwhile: nothing goes, and nothing counts.
+      if (!this.#reqs.has(req)) return;
       // Its first `data` goes: it counts toward the file's two sends (NFX-10 §6.10).
       this.book.begin(asked.sha);
       answer(fc.dataMessages(req, f));
@@ -199,15 +202,58 @@ class Server {
   eq('peer: then closes', p.closed, true);
 }
 {
-  // More bytes than asked for: the channel closes and onBroken is told.
+  // More bytes than asked for: a mismatch (§6.10 "Receiver duties"), not a plain close: the
+  // request settles `mismatch` for the caller to drop the peer, and the channel closes.
   const f = bytes(100, 1);
   const [page, srv] = pair();
   new Server(srv, new Map([[sha(f), f]]), { mode: 'oversize' });
   const why: string[] = [];
   const p = new FilePeer('c'.repeat(64), page, (w) => why.push(w));
   await p.ready;
-  eq('peer: more than maxBytes', (await p.get(sha(f), 100)).t, 'closed');
-  eq('peer: told why', why, ['more than 100 bytes for one file']);
+  eq('peer: more than maxBytes is a mismatch', (await p.get(sha(f), 100)).t, 'mismatch');
+  eq('peer: the channel closes, told why', [p.closed, why], [true, ['more than 100 bytes for one file']]);
+}
+{
+  // The request budget (§6.10): 30 at once, then 10 a second, per connection; past it the
+  // channel closes. Every request counts, one answered `missing` too.
+  const b = new fc.RequestBudget();
+  const burst = Array.from({ length: fc.REQUEST_BURST }, () => b.take(1_000)).every((x) => x);
+  eq('budget: a burst of 30, then none', [burst, b.take(1_000)], [true, false]);
+  eq('budget: 10 a second after', [b.take(1_100), b.take(1_100), b.take(1_200)], [true, false, true]);
+  eq('budget: never more than the burst saved', (() => {
+    const c = new fc.RequestBudget();
+    c.take(0);
+    let n = 0;
+    while (c.take(1_000_000)) n += 1;
+    return n;
+  })(), fc.REQUEST_BURST);
+  // A page asked 31 times at once closes the channel at the 31st, and answers the 30 `missing`.
+  const [page, peerEnd] = pair();
+  const why: string[] = [];
+  const p = new FilePeer('d'.repeat(64), page, (w) => why.push(w));
+  const answers: fc.Message[] = [];
+  peerEnd.addEventListener('message', (e) => answers.push(fc.decode(new Uint8Array(e.data as ArrayBuffer))));
+  peerEnd.send(fc.encode({ t: 'hello', version: 1, flags: 0 }));
+  await p.ready.catch(() => 0);
+  for (let req = 1; req <= fc.REQUEST_BURST; req++) peerEnd.send(fc.encode({ t: 'get', req, sha: String(req % 10).repeat(64) }));
+  await sleep(5);
+  eq('budget: 30 at once, each answered missing', [answers.filter((m) => m.t === 'missing').length, p.closed], [fc.REQUEST_BURST, false]);
+  // Then past it (a slow host may have earned one more by now: three more, so one is past it).
+  for (let req = fc.REQUEST_BURST + 1; req <= fc.REQUEST_BURST + 3; req++) peerEnd.send(fc.encode({ t: 'get', req, sha: '9'.repeat(64) }));
+  await sleep(5);
+  const missing = answers.filter((m) => m.t === 'missing').length;
+  eq('budget: past it, the channel closes', [missing >= fc.REQUEST_BURST && missing < fc.REQUEST_BURST + 3, p.closed, why.length === 1 && why[0]!.includes('request budget')], [true, true, true]);
+}
+{
+  // A `beacons` answer whose event is not an event (here `created_at` below zero) is refused.
+  const ev = { id: 'a'.repeat(64), pubkey: 'b'.repeat(64), created_at: -1, kind: 20464, tags: [], content: '', sig: 'c'.repeat(128) };
+  let threw = false;
+  try {
+    fc.beaconsAnswer([ev as never]);
+  } catch {
+    threw = true;
+  }
+  eq('beacons: an event with a negative created_at is refused', threw, true);
 }
 {
   // No hello: ready rejects, the channel closes.
@@ -346,6 +392,8 @@ const all = new Map([
   const asked = new Map<number, string>();
   let cancels = 0;
   let sending = false;
+  // When the file asked second gets its first byte.
+  let secondFirstByte = 0;
   const pump = async (): Promise<void> => {
     if (sending) return;
     sending = true;
@@ -355,6 +403,7 @@ const all = new Map([
       book.begin(asked.get(req) ?? '');
       for (const m of fc.dataMessages(req, f)) {
         if (!asked.has(req)) break;
+        if (f === init && secondFirstByte === 0) secondFirstByte = performance.now();
         srv.send(m);
         await sleep(1500 / SLOWER);
       }
@@ -380,10 +429,10 @@ const all = new Map([
   const first = prov.get(want(sha(long)), checks(sha(long)), new AbortController().signal);
   const second = prov.get(want(sha(init)), checks(sha(init)), new AbortController().signal);
   const [a, b] = await Promise.all([first, second]);
-  const fakeMs = (performance.now() - t0) * SLOWER;
+  const firstByteMs = (secondFirstByte - t0) * SLOWER;
   eq('provider: the file asked first', a === null ? null : sha(a), sha(long));
   eq('provider: the one queued behind it, never given up on', [b === null ? null : sha(b), cancels], [sha(init), 0]);
-  eq('provider: it waited past 4 s for its first byte', fakeMs >= 4500, true);
+  eq('provider: it waited past 4 s for its first byte', secondFirstByte > 0 && firstByteMs >= 4500, true);
   prov.destroy();
 }
 {
@@ -609,35 +658,237 @@ const all = new Map([
   prov.destroy();
 }
 
-// ---- step 3 with no origin (./src/peer-start.ts) --------------------------------------------
-{
-  // No origin: a verified level is not enough, the master playlist must verify too (§6.10
-  // "Starting from a manifest"); until then the page waits for more peers and tries again.
-  const calls: string[] = [];
-  let masters = 0;
-  const got = await untilStartable({
-    pick: async () => (calls.push('pick'), ['720p']),
-    master: async () => (calls.push('master'), (masters += 1) >= 3),
-    more: async () => void calls.push('more'),
-    forever: true,
-    check: () => {},
-    log: () => {},
+// ---- review fixes: drops, replacements, waits, the floor ------------------------------------
+/** A server that sends one `data` message every `everyMs` (fake ms), for each file asked, in turn. */
+function slowServer(prov: FileChannelProvider, key: string, files: Map<string, Uint8Array>, everyMs: number, room: 'stream' | 'video' = 'stream'): { cancels: () => number } {
+  const [page, srv] = pair();
+  srv.binaryType = 'arraybuffer';
+  const book = new fc.Channel();
+  let cancels = 0;
+  const open = new Set<number>();
+  srv.addEventListener('message', (e) => {
+    const r = book.read(new Uint8Array(e.data as ArrayBuffer));
+    if (r.t === 'cancelled') {
+      cancels += 1;
+      open.delete(r.req);
+    } else if (r.t === 'request' && r.asked.t === 'file') {
+      const req = r.req;
+      const sha256 = r.asked.sha;
+      const f = files.get(sha256);
+      open.add(req);
+      void (async () => {
+        if (f === undefined) return;
+        book.begin(sha256);
+        for (const m of fc.dataMessages(req, f)) {
+          if (!open.has(req) || srv.readyState !== 'open') return;
+          srv.send(m);
+          await sleep(everyMs / FAST);
+        }
+        book.answered(req);
+      })();
+    }
   });
-  eq('start: no origin waits for the master playlist', [got, calls], [['720p'], ['pick', 'master', 'more', 'pick', 'master', 'more', 'pick', 'master']]);
+  srv.send(fc.encode({ t: 'hello', version: 1, flags: fc.FLAG_FILES }));
+  prov.add(key, page, room);
+  return { cancels: () => cancels };
 }
 {
-  // No origin and no level yet: more peers, then a level and the master.
-  const calls: string[] = [];
+  // More bytes than the file may have is a mismatch: the peer is dropped for the session, the
+  // session told (to close every connection to it), and a new channel from it closed at once.
+  const dropped: string[] = [];
+  const prov = new FileChannelProvider({ root, ...fast, onMismatch: (k) => dropped.push(k) });
+  const s = serverFor(prov, 'big', all, { mode: 'oversize' });
+  await sleep(5);
+  const got = await prov.get({ ...want(sha(init)), maxBytes: init.length }, checks(sha(init)), new AbortController().signal);
+  eq('provider: oversize is a mismatch: dropped, told', [got, dropped, prov.has('big'), s.ch.readyState], [null, ['big'], false, 'closed']);
+  const [again] = pair();
+  prov.add('big', again, 'video');
+  eq('provider: a dropped peer gets no new channel', again.readyState, 'closed');
+  prov.destroy();
+}
+{
+  // A replacement channel starts with no `have`: none of the old channel's counts, and
+  // `haveFromAll` waits for the new one's `list`.
+  const prov = new FileChannelProvider({ root, ...fast });
+  serverFor(prov, 'k', all, { have: { whole: [1], part: [] } }, 'video');
+  await sleep(5);
+  await prov.haveFromAll(1000, new AbortController().signal);
+  prov.learnHashList(['720p', '480p'], new Map());
+  eq('provider: the video-room channel names 480p', prov.levels(['720p', '480p']), { whole: ['480p'], part: [] });
+  serverFor(prov, 'k', all, { mode: 'silent' }, 'stream');
+  await sleep(5);
+  eq('provider: its replacement inherits no have', prov.levels(['720p', '480p']), { whole: [], part: [] });
+  const t0 = performance.now();
+  await prov.haveFromAll(1000, new AbortController().signal);
+  eq('provider: haveFromAll waits for the replacement\'s list', (performance.now() - t0) * FAST >= 900, true);
+  prov.destroy();
+}
+{
+  // A retiring channel's `missing` answers its own `have`, not its replacement's.
+  const prov = new FileChannelProvider({ root, ...fast });
+  serverFor(prov, 'k', new Map(), { have: { whole: [1], part: [] }, mode: 'missing', delayMs: 20 }, 'video');
+  await sleep(5);
+  await prov.haveFromAll(10_000, new AbortController().signal);
+  prov.learnHashList(['720p', '480p'], new Map());
+  const asked = prov.get(want(sha(init), 'init', false, '480p'), checks(sha(init)), new AbortController().signal);
+  await sleep(5);
+  serverFor(prov, 'k', all, { have: { whole: [1], part: [] } }, 'stream');
+  await sleep(5);
+  await prov.haveFromAll(1000, new AbortController().signal);
+  const got = await asked;
+  eq('provider: the replacement delivers', got === null ? null : sha(got), sha(init));
+  eq('provider: the retiring channel\'s missing leaves the replacement\'s have', prov.levels(['720p', '480p']), { whole: ['480p'], part: [] });
+  prov.destroy();
+}
+{
+  // The first-peer wait wants files and offers to more of the video room (§6.9), as a file
+  // request would: a session whose hash list came from the keep store still finds peers.
+  let more = 0;
+  const prov = new FileChannelProvider({ root, ...fast, firstPeerWaitMs: 2000, morePeers: () => (more += 1) });
+  const waiting = prov.firstPeer(new AbortController().signal);
+  await sleep(1);
+  eq('provider: the first-peer wait wants files and offers', [prov.wanting, more], [true, 1]);
+  serverFor(prov, 'a', all);
+  eq('provider: a peer ends it', await waiting, true);
+  eq('provider: and wants nothing after', prov.wanting, false);
+  prov.destroy();
+}
+{
+  // An aborted look for peers returns at once, offering nothing.
+  let more = 0;
+  const prov = new FileChannelProvider({ root, ...fast, morePeers: () => (more += 1) });
+  const ctl = new AbortController();
+  ctl.abort();
+  const t0 = performance.now();
+  await prov.lookForPeers(10_000, ctl.signal);
+  eq('provider: an aborted look for peers: at once, no offer', [more, performance.now() - t0 < 50, prov.wanting], [0, true, false]);
+  prov.destroy();
+}
+{
+  // A peer whose `hello` serves nothing wakes the first-peer wait but does not end it: a peer
+  // that serves, arriving within it, is still asked first.
+  const prov = new FileChannelProvider({ root, ...fast, firstPeerWaitMs: 3000 });
+  const asked = prov.get(want(sha(init)), checks(sha(init)), new AbortController().signal);
+  await sleep(2);
+  serverFor(prov, 'nothing', all, { flags: 0 });
+  await sleep(5);
+  serverFor(prov, 'serving', all);
+  const got = await asked;
+  eq('provider: a hello serving nothing does not end the first-peer wait', got === null ? null : sha(got), sha(init));
+  prov.destroy();
+}
+{
+  // A channel sending below NFX-17 §4.3's floor (the link rate known, here 50 Mbit/s, so the
+  // floor is 1 Mbit/s) is given up on after 4 s, though bytes keep coming; the next peer delivers.
+  const meter = new Meter();
+  meter.observe(50_000_000, fast.now());
+  const prov = new FileChannelProvider({ root, ...fast, random: () => 0, meter });
+  const slowFile = bytes(10 * fc.MAX_DATA, 21);
+  const files = new Map([[sha(slowFile), slowFile]]);
+  // The slow one: one `data` message (about 16 kB) every 1.5 s, about 87 kbit/s.
+  const slow = slowServer(prov, 'slow', files, 1500);
+  serverFor(prov, 'quick', files);
+  await sleep(5);
+  const t0 = performance.now();
+  const got = await prov.get({ ...want(sha(slowFile), 'hashlist', false, null) }, checks(sha(slowFile)), new AbortController().signal);
+  const fakeMs = (performance.now() - t0) * FAST;
+  eq('provider: below the floor: given up on, the next peer delivers', [got === null ? null : sha(got), slow.cancels()], [sha(slowFile), 1]);
+  eq('provider: after the 4 s window, long before the slow one would end', fakeMs >= 4000 && fakeMs < 14_000, true);
+  prov.destroy();
+}
+
+{
+  // A channel's stall is its own: bytes a retiring video-room channel still sends (of a file
+  // asked of it before) do not keep a request on its silent replacement from being given up on.
+  const prov = new FileChannelProvider({ root, ...fast });
+  const long = bytes(20 * fc.MAX_DATA, 23);
+  slowServer(prov, 'k', new Map([[sha(long), long]]), 1000, 'video');
+  await sleep(5);
+  let longDone = false;
+  const first = prov.get(want(sha(long), 'hashlist', false, null), checks(sha(long)), new AbortController().signal).then((b) => {
+    longDone = true;
+    return b;
+  });
+  await sleep(5);
+  const silent = serverFor(prov, 'k', all, { mode: 'silent' }, 'stream');
+  await sleep(5);
+  const t0 = performance.now();
+  const second = prov.get(want(sha(init)), checks(sha(init)), new AbortController().signal);
+  while (silent.cancels === 0 && (performance.now() - t0) * FAST < 15_000) await sleep(2);
+  const fakeMs = (performance.now() - t0) * FAST;
+  eq('provider: the replacement is given up on after its own 4 s, the retiring channel still sending', [silent.cancels, fakeMs < 9_000, longDone], [1, true, false]);
+  prov.destroy();
+  await Promise.all([first, second]);
+}
+
+// ---- step 3 with peers alone (./src/peer-start.ts) ------------------------------------------
+/** A wait of `ms` that `wake` ends early. */
+const wakeable = (ms: number, wake: AbortSignal): Promise<void> =>
+  new Promise<void>((r) => {
+    const t = setTimeout(r, ms);
+    wake.addEventListener('abort', () => (clearTimeout(t), r()), { once: true });
+  });
+{
+  // Peers alone: a verified level is not enough, the master playlist must verify too (§6.10
+  // "Starting from a manifest"). It is asked beside the probes, once at a time, and its slow
+  // answer holds no probe back: the levels are probed again on each new peer meanwhile, and
+  // once more when it comes, so the levels offered are those peers name then.
+  let release: ((ok: boolean) => void) | null = null;
+  let masters = 0;
   let picks = 0;
+  let mores = 0;
+  const began = Date.now();
   const got = await untilStartable({
-    pick: async () => (calls.push('pick'), (picks += 1) >= 2 ? ['480p'] : null),
-    master: async () => (calls.push('master'), true),
-    more: async () => void calls.push('more'),
+    pick: async () => ((picks += 1) < 3 ? ['720p'] : ['480p']),
+    master: () => {
+      masters += 1;
+      return new Promise<boolean>((r) => (release = r));
+    },
+    more: async (wake) => {
+      mores += 1;
+      if (mores < 3) return wakeable(5, wake);
+      // The third wait would last 5 s: the master playlist coming ends it.
+      release?.(true);
+      await wakeable(5_000, wake);
+    },
     forever: true,
     check: () => {},
     log: () => {},
   });
-  eq('start: no origin, no level, then both', [got, calls], [['480p'], ['pick', 'more', 'pick', 'master']]);
+  eq('start: peers alone: the levels picked once the master playlist came', got, ['480p']);
+  eq('start: peers alone: probes go on while the master playlist is slow, asked once', [masters, picks, mores], [1, 4, 3]);
+  eq('start: peers alone: the master playlist coming ends the wait', Date.now() - began < 2_000, true);
+}
+{
+  // Peers alone, and a master playlist not yet anywhere (no peer had it): asked again on the next
+  // round; a level held meanwhile waits for it.
+  let masters = 0;
+  const calls: string[] = [];
+  const got = await untilStartable({
+    pick: async () => (calls.push('pick'), ['720p']),
+    master: async () => (masters += 1) >= 2,
+    more: async (wake) => (calls.push('more'), wakeable(5, wake)),
+    forever: true,
+    check: () => {},
+    log: () => {},
+  });
+  eq('start: peers alone: a failed master playlist is asked again', [got, masters, calls], [['720p'], 2, ['pick', 'more', 'pick']]);
+}
+{
+  // Peers alone and no level yet: more peers until one verifies; the master playlist, asked at
+  // once, is not asked again once it has verified.
+  let picks = 0;
+  let masters = 0;
+  const calls: string[] = [];
+  const got = await untilStartable({
+    pick: async () => (calls.push('pick'), (picks += 1) >= 3 ? ['480p'] : null),
+    master: async () => ((masters += 1), true),
+    more: async (wake) => (calls.push('more'), wakeable(5, wake)),
+    forever: true,
+    check: () => {},
+    log: () => {},
+  });
+  eq('start: peers alone, no level, then one', [got, masters, calls], [['480p'], 1, ['pick', 'more', 'pick', 'more', 'pick']]);
 }
 {
   // With an origin the master is not asked here (hls.js loads it, and HTTPS can rescue it), and
