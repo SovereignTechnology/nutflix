@@ -19,7 +19,8 @@ use tokio::net::UdpSocket;
 use super::book::{OfferBackoff, PENDING_OFFERS_PER_ROOM, PresenceBook, SeenIds, SenderLimiter};
 use super::{
     Control, FAILURES_KEPT, FailStage, LinkFailure, MAX_NAMED, MAX_PEERS_PER_ROOM, MeshStatus,
-    NAMED_PER_KEY, NostrStun, RoomKind, RoomState, State, Stun, StunFallback, stream_room_files,
+    NAMED_PER_KEY, NostrStun, PRESENCE_MIN_GAP, RoomKind, RoomSpec, RoomState, State, Stun,
+    StunFallback, stream_room_files,
 };
 use crate::file_serve::VideoFiles;
 use crate::nostr::to_nostr;
@@ -56,6 +57,8 @@ async fn state(max_peers: usize) -> State {
         waiting: Vec::new(),
         files: HashMap::new(),
         subs: Vec::new(),
+        replaced_on: std::collections::HashSet::new(),
+        left_connects: HashMap::new(),
         sub_seq: 0,
         next_sub_check: later,
         next_refresh: later,
@@ -81,7 +84,8 @@ async fn state(max_peers: usize) -> State {
             seen: SeenIds::default(),
             limiter: SenderLimiter::default(),
             backoff: OfferBackoff::default(),
-            reannounce_at: now,
+            last_connect: None,
+            presence_due: None,
             video: "nfx:mainnet:1:salt-flats-dusk".into(),
             kind: RoomKind::Stream,
             files: VideoFiles::default(),
@@ -139,6 +143,32 @@ fn offer_from(peer: &Session, at: u64, nonce: u8) -> Event {
 }
 
 #[tokio::test]
+async fn presence_keeps_10_s_apart_and_one_due_sooner_waits() {
+    let mut s = state(16).await;
+    let r = s.rooms.get_mut(room().pubkey()).unwrap();
+    let t0 = Instant::now();
+    assert!(r.presence_now(t0), "the first goes at once");
+    assert!(
+        !r.presence_now(t0 + Duration::from_secs(4)),
+        "4 s later it waits"
+    );
+    assert_eq!(r.presence_due, Some(t0 + PRESENCE_MIN_GAP));
+    assert!(
+        !r.presence_now(t0 + Duration::from_secs(7)),
+        "one deferred serves the next"
+    );
+    assert_eq!(
+        r.presence_due,
+        Some(t0 + PRESENCE_MIN_GAP),
+        "and is not pushed back"
+    );
+    assert!(r.presence_now(t0 + PRESENCE_MIN_GAP), "at the gap it goes");
+    assert_eq!(r.presence_due, None);
+    assert_eq!(r.last_connect, Some(t0 + PRESENCE_MIN_GAP));
+    assert!(PRESENCE_MIN_GAP >= Duration::from_secs(10), "NFX-04 §2");
+}
+
+#[tokio::test]
 async fn the_lower_key_offers_and_its_offer_stands() {
     let mut s = state(16).await;
     let (hi, lo) = peers();
@@ -162,7 +192,16 @@ async fn the_lower_key_offers_and_its_offer_stands() {
     assert_eq!(s.sent.len(), sent + 1);
     assert_eq!(tag(s.sent.last().unwrap(), "t"), Some("connect"));
     feed(&mut s, &lo[1].connect(&room(), now).unwrap());
-    assert_eq!(s.sent.len(), sent + 1, "at most once per 5 s");
+    assert_eq!(
+        s.sent.len(),
+        sent + 1,
+        "never two presences within 10 s (NFX-04 §2)"
+    );
+    let r = s.rooms.get(room().pubkey()).unwrap();
+    let (Some(last), Some(due)) = (r.last_connect, r.presence_due) else {
+        panic!("the second newcomer's presence is deferred, not dropped")
+    };
+    assert_eq!(due, last + PRESENCE_MIN_GAP);
 
     // Glare: the higher key offers while ours is pending. Ours (the lower key's) stands.
     feed(&mut s, &offer_from(&hi[0], now, 1));
@@ -378,6 +417,54 @@ async fn leaving_a_room_says_so_and_drops_its_connections() {
     s.pump_all();
     assert!(s.links.is_empty());
     assert_eq!(s.counts.failed, 0, "leaving is no failure");
+}
+
+#[tokio::test]
+async fn a_room_served_again_within_10_s_of_its_connect_waits_out_the_gap() {
+    let mut s = state(16).await;
+    let video = "nfx:mainnet:1:salt-flats-dusk";
+    let t0 = Instant::now();
+    assert!(s.rooms.get_mut(room().pubkey()).unwrap().presence_now(t0));
+    s.control(Control::Forget(
+        vec![room().pubkey().to_owned()],
+        video.into(),
+    ))
+    .await;
+    assert_eq!(tag(s.sent.last().unwrap(), "t"), Some("disconnect"));
+    let sent = s.sent.len();
+    s.control(Control::Serve(vec![RoomSpec {
+        room: room(),
+        segments: vec![],
+        video: video.into(),
+        kind: RoomKind::Stream,
+    }]))
+    .await;
+    assert_eq!(s.sent.len(), sent, "no connect inside the gap");
+    let r = &s.rooms[room().pubkey()];
+    assert_eq!(r.last_connect, Some(t0));
+    assert_eq!(
+        r.presence_due,
+        Some(t0 + PRESENCE_MIN_GAP),
+        "it is deferred"
+    );
+    assert!(s.left_connects.is_empty());
+
+    // Left and served again after the gap: the connect goes at once.
+    s.rooms.get_mut(room().pubkey()).unwrap().last_connect = Some(t0 - PRESENCE_MIN_GAP);
+    s.control(Control::Forget(
+        vec![room().pubkey().to_owned()],
+        video.into(),
+    ))
+    .await;
+    assert!(s.left_connects.is_empty(), "an old connect is not kept");
+    s.control(Control::Serve(vec![RoomSpec {
+        room: room(),
+        segments: vec![],
+        video: video.into(),
+        kind: RoomKind::Stream,
+    }]))
+    .await;
+    assert_eq!(tag(s.sent.last().unwrap(), "t"), Some("connect"));
 }
 
 #[tokio::test]
