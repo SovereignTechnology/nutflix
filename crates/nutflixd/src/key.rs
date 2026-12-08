@@ -11,11 +11,13 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read as _, Write as _};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use nostr_sdk::prelude::{Keys, PublicKey, ToBech32 as _};
-use rustix::fs::{Mode, OFlags};
+use rustix::fs::{AtFlags, FlockOperation, Mode, OFlags};
 
 use crate::{Error, Result};
 
@@ -28,22 +30,40 @@ const MAX_KEY_FILE: u64 = 4096;
 /// Generate a key and write it to `path`, which must not exist yet.
 pub fn create(path: &Path) -> Result<Keys> {
     let keys = Keys::generate();
-    let mut file = OpenOptions::new()
+    let file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(path)?;
+    write_key(file, &keys)?;
+    Ok(keys)
+}
+
+fn write_key(mut file: File, keys: &Keys) -> Result<()> {
     file.write_all(keys.secret_key().to_secret_hex().as_bytes())?;
     file.write_all(b"\n")?;
     file.sync_all()?;
-    Ok(keys)
+    Ok(())
+}
+
+fn io(e: rustix::io::Errno) -> Error {
+    Error::Io(e.into())
 }
 
 /// Load the key at `path`.
 ///
-/// The mode is read from the open file, so the file checked is the file read.
+/// The mode is read from the open file, so the file checked is the file read. A symlink
+/// is followed: the operator named this path.
 pub fn load(path: &Path) -> Result<Keys> {
-    let file = File::open(path)?;
+    // NONBLOCK: a FIFO at the path opens at once and is refused below as not a regular
+    // file, instead of waiting for a writer. It has no effect on a regular file.
+    let fd = rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(io)?;
+    let file = File::from(fd);
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(Error::Config(format!(
@@ -117,9 +137,15 @@ pub fn npub_only(v: &str) -> core::result::Result<PublicKey, &'static str> {
 /// A key is named by its npub. [`KeyDir::load`] refuses a file that is a symlink, is not
 /// a regular file, belongs to another user, is open to group or others, or does not hold
 /// the key its name says.
+///
+/// The directory checked at [`KeyDir::open`] is held open, and every later list, create
+/// and load works relative to it, so a directory put at the same path afterwards is never
+/// used. Clones share it.
 #[derive(Debug, Clone)]
 pub struct KeyDir {
+    /// For messages only; nothing is opened by this path after [`KeyDir::open`].
     dir: PathBuf,
+    fd: Arc<OwnedFd>,
 }
 
 impl KeyDir {
@@ -132,12 +158,23 @@ impl KeyDir {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e.into()),
         }
-        // `symlink_metadata`: a symlink here is refused, not followed.
-        let meta = std::fs::symlink_metadata(dir)?;
         let refuse = |why: &str| Error::Config(format!("{}: key directory {why}", dir.display()));
-        if !meta.is_dir() {
-            return Err(refuse("is not a directory (a symlink is refused)"));
-        }
+        // NOFOLLOW: a symlink at `dir` is refused, not followed. DIRECTORY: so is anything
+        // else that is not a directory. The checks below read the directory opened.
+        let fd = rustix::fs::open(
+            dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| {
+            if e == rustix::io::Errno::LOOP || e == rustix::io::Errno::NOTDIR {
+                refuse("is not a directory (a symlink is refused)")
+            } else {
+                io(e)
+            }
+        })?;
+        let file = File::from(fd);
+        let meta = file.metadata()?;
         if meta.uid() != rustix::process::geteuid().as_raw() {
             return Err(refuse("belongs to another user"));
         }
@@ -146,6 +183,7 @@ impl KeyDir {
         }
         Ok(Self {
             dir: dir.to_path_buf(),
+            fd: Arc::new(file.into()),
         })
     }
 
@@ -153,9 +191,14 @@ impl KeyDir {
     /// A file whose name is not `<npub>.key` is not a key of this directory.
     pub fn list(&self) -> Result<Vec<String>> {
         let mut npubs = Vec::new();
-        for entry in std::fs::read_dir(&self.dir)? {
-            let name = entry?.file_name();
-            let Some(npub) = name.to_str().and_then(|n| n.strip_suffix(".key")) else {
+        for entry in rustix::fs::Dir::read_from(&*self.fd).map_err(io)? {
+            let entry = entry.map_err(io)?;
+            let Some(npub) = entry
+                .file_name()
+                .to_str()
+                .ok()
+                .and_then(|n| n.strip_suffix(".key"))
+            else {
                 continue;
             };
             // Only a name that is exactly the npub of the key it parses to.
@@ -169,27 +212,51 @@ impl KeyDir {
 
     /// Make a key here and return its npub. Refused at [`MAX_KEYS`].
     pub fn create(&self) -> Result<String> {
+        self.place(Keys::generate())
+    }
+
+    fn place(&self, keys: Keys) -> Result<String> {
+        // An exclusive lock on the directory from the count to the rename, so two creates
+        // never both pass the count: in this process or another, through this handle or
+        // another. It is taken on a fresh open of the directory because a flock belongs
+        // to an open file, and two threads sharing one would both get in.
+        let lock = rustix::fs::openat(
+            &*self.fd,
+            ".",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(io)?;
+        rustix::fs::flock(&lock, FlockOperation::LockExclusive).map_err(io)?;
         if self.list()?.len() >= MAX_KEYS {
             return Err(Error::Config(format!(
                 "the key directory already holds {MAX_KEYS} keys"
             )));
         }
-        let keys = Keys::generate();
         let npub = keys
             .public_key()
             .to_bech32()
             .map_err(|_| Error::Config("could not name the new key".into()))?;
-        let path = self.path_of(&npub);
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)?;
-        file.write_all(keys.secret_key().to_secret_hex().as_bytes())?;
-        file.write_all(b"\n")?;
-        file.sync_all()?;
+        // Written under a name `list` does not count, and renamed to `<npub>.key` only
+        // once it is whole: a failed write leaves no key file to take a slot.
+        let part = format!(".{npub}.part");
+        let fd = rustix::fs::openat(
+            &*self.fd,
+            part.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(io)?;
+        let placed = write_key(File::from(fd), &keys).and_then(|()| {
+            rustix::fs::renameat(&*self.fd, part.as_str(), &*self.fd, format!("{npub}.key"))
+                .map_err(io)
+        });
+        if let Err(e) = placed {
+            let _ = rustix::fs::unlinkat(&*self.fd, part.as_str(), AtFlags::empty());
+            return Err(e);
+        }
         // The directory entry too, so the key survives a power cut once it is announced.
-        File::open(&self.dir)?.sync_all()?;
+        rustix::fs::fsync(&*self.fd).map_err(io)?;
         Ok(npub)
     }
 
@@ -203,8 +270,9 @@ impl KeyDir {
         // NOFOLLOW: a symlink at the name is refused, so the file opened is in this
         // directory. NONBLOCK: a FIFO planted at the name returns at once instead of
         // blocking the node; it has no effect on a regular file.
-        let fd = rustix::fs::open(
-            &path,
+        let fd = rustix::fs::openat(
+            &*self.fd,
+            format!("{npub}.key"),
             OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
             Mode::empty(),
         )
@@ -315,6 +383,26 @@ mod tests {
             // The refusal names the file, never what is in it.
             assert!(!text.contains("hello") && !text.contains("ffff"), "{text}");
         }
+    }
+
+    fn fifo(path: &Path) {
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            path,
+            rustix::fs::FileType::Fifo,
+            Mode::from_raw_mode(0o644),
+            0,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn load_refuses_a_fifo_without_waiting_for_a_writer() {
+        let d = scratch("fifo");
+        let path = d.join("node.key");
+        fifo(&path);
+        // No writer ever comes: a blocking open would hang here.
+        assert!(refusal(load(&path)).contains("not a regular file"));
     }
 
     #[test]
@@ -435,10 +523,89 @@ mod tests {
         // It is still listed by name: listing opens nothing.
         assert_eq!(keys.list().unwrap(), [other_npub.as_str()]);
 
+        // A FIFO at the name, open to others so a blocking open would be the first check.
+        std::fs::remove_file(&planted).unwrap();
+        fifo(&planted);
+        assert!(refusal(keys.load(&other_npub)).contains("not a regular file"));
+
         // A directory at the name.
         std::fs::remove_file(&planted).unwrap();
         std::fs::create_dir(planted).unwrap();
         assert!(keys.load(&other_npub).is_err());
+    }
+
+    #[test]
+    fn a_key_directory_keeps_the_directory_it_checked() {
+        let d = scratch("dir-swap");
+        let dir = d.join("creator-keys");
+        let keys = KeyDir::open(&dir).unwrap();
+        let a = keys.create().unwrap();
+
+        // The checked directory moves away and a symlink to another one takes its path.
+        let moved = d.join("moved");
+        std::fs::rename(&dir, &moved).unwrap();
+        let elsewhere = d.join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        chmod(&elsewhere, 0o700);
+        std::os::unix::fs::symlink(&elsewhere, &dir).unwrap();
+
+        // Every operation still works in the directory that was checked.
+        assert_eq!(keys.list().unwrap(), [a.as_str()]);
+        assert!(keys.load(&a).is_ok());
+        let b = keys.create().unwrap();
+        assert!(moved.join(format!("{b}.key")).is_file());
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn creates_racing_at_the_limit_never_pass_it() {
+        let d = scratch("dir-race");
+        let dir = d.join("creator-keys");
+        let shared = KeyDir::open(&dir).unwrap();
+        for _ in 1..MAX_KEYS {
+            shared.create().unwrap();
+        }
+        // One slot left. Half the racers share a handle, half open their own.
+        let racers = 8;
+        let start = Arc::new(std::sync::Barrier::new(racers));
+        let threads: Vec<_> = (0..racers)
+            .map(|i| {
+                let keys = if i % 2 == 0 {
+                    shared.clone()
+                } else {
+                    KeyDir::open(&dir).unwrap()
+                };
+                let start = Arc::clone(&start);
+                std::thread::spawn(move || {
+                    start.wait();
+                    keys.create().is_ok()
+                })
+            })
+            .collect();
+        let made = threads
+            .into_iter()
+            .map(|t| t.join().ok() == Some(true))
+            .filter(|&made| made)
+            .count();
+        assert_eq!(made, 1);
+        assert_eq!(shared.list().unwrap().len(), MAX_KEYS);
+    }
+
+    #[test]
+    fn a_create_that_fails_leaves_nothing_behind() {
+        let d = scratch("dir-fail");
+        let dir = d.join("creator-keys");
+        let keys = KeyDir::open(&dir).unwrap();
+        // A directory at the new key's name makes the last step, the rename, fail.
+        let new = Keys::generate();
+        let npub = new.public_key().to_bech32().unwrap();
+        std::fs::create_dir(dir.join(format!("{npub}.key"))).unwrap();
+        assert!(keys.place(new).is_err());
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(left, [format!("{npub}.key")]);
     }
 
     #[test]
