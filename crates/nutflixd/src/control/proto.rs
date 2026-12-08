@@ -308,8 +308,9 @@ fn typed<T: DeserializeOwned>(value: Value) -> Result<T, &'static str> {
     serde_json::from_value(value).map_err(|_| "not this record")
 }
 
-/// An optional request field: left out it is `None`, and given it must be a value of its
-/// type. serde would read `null` as left out too; the wire has one spelling of "not given".
+/// An optional field, in a request or a reply: left out it is `None`, and given it must be
+/// a value of its type. serde would read `null` as left out too; the wire has one spelling
+/// of "not given".
 fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     d: D,
 ) -> Result<Option<T>, D::Error> {
@@ -365,11 +366,16 @@ impl<'de> Deserialize<'de> for Reply {
 }
 
 impl Reply {
-    /// A reply carrying `result`. A result that does not write as an object is never sent
-    /// (the far end refuses it): the reply is [`ErrorCode::Internal`] instead.
+    /// A reply carrying `result`. A result that does not write as an object, or that names
+    /// a member twice at any depth, is never sent (the far end refuses it): the reply is
+    /// [`ErrorCode::Internal`] instead. The written bytes are read back strictly, since
+    /// turning a result straight into a [`Value`] would keep only the last of two members.
     pub fn ok<T: Serialize>(id: u32, result: &T) -> Self {
-        match serde_json::to_value(result) {
-            Ok(v @ Value::Object(_)) => Self {
+        let written = serde_json::to_vec(result)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Strict>(&bytes).ok());
+        match written {
+            Some(Strict(v @ Value::Object(_))) => Self {
                 id,
                 result: Some(v),
                 error: None,
@@ -404,9 +410,32 @@ impl Reply {
     }
 }
 
+/// `Serialize` and `Deserialize` for a wire enum of names, derived with
+/// `#[serde(remote = "Self")]` (so the derived code is the type's own `serialize` and
+/// `deserialize` functions): written as its name, and read from a JSON string only. serde's
+/// derived reader alone also takes `{"<name>": null}` for a name; the wire has one spelling.
+/// A name this end does not know still reads as the enum's `#[serde(other)]` variant.
+macro_rules! by_name {
+    ($t:ty) => {
+        impl Serialize for $t {
+            fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                <$t>::serialize(self, s)
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $t {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                let name: serde::de::value::StringDeserializer<D::Error> =
+                    serde::de::IntoDeserializer::into_deserializer(String::deserialize(d)?);
+                <$t>::deserialize(name)
+            }
+        }
+    };
+}
+
 /// Why a request failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(remote = "Self", rename_all = "snake_case")]
 pub enum ErrorCode {
     BadRequest,
     UnknownMethod,
@@ -425,6 +454,8 @@ pub enum ErrorCode {
     #[serde(other)]
     Unknown,
 }
+
+by_name!(ErrorCode);
 
 impl ErrorCode {
     /// The fixed text of a code. No text of an error ever repeats what the client sent.
@@ -455,10 +486,18 @@ pub struct ErrorBody {
     #[serde(default)]
     pub message: String,
     /// The field or setting the error is about, where there is one. A name, never a value.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub field: Option<String>,
     /// With `unsupported_version`: the version the node speaks.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub proto: Option<u32>,
 }
 
@@ -749,7 +788,11 @@ pub struct HelloOk {
     pub version: String,
     /// The node's public key in hex, the one its beacons are signed with. Absent on a node
     /// started without a key.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub node: Option<String>,
     /// What the node offers ([`cap`]).
     #[serde(default)]
@@ -817,9 +860,17 @@ pub struct ListOk {
     pub rev: u64,
     #[serde(default, skip_serializing_if = "is_false")]
     pub unchanged: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub held_bytes: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub cap_bytes: Option<u64>,
     #[serde(
         default,
@@ -828,7 +879,11 @@ pub struct ListOk {
     )]
     pub videos: Option<Vec<Video>>,
     /// The cursor of the next page; absent on the last.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub next: Option<String>,
     /// The node holds more than [`MAX_LISTED`] videos and reported the newest (on the last
     /// page).
@@ -851,7 +906,11 @@ pub struct Video {
     pub title: String,
     pub state: State,
     /// Why, for a state that has a reason. Capped by the node.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub detail: Option<String>,
     /// Paused by the user; `state` is then the last one it had.
     #[serde(default)]
@@ -878,7 +937,7 @@ pub struct Video {
 
 /// What the node is doing with a video.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(remote = "Self", rename_all = "snake_case")]
 pub enum State {
     Resolving,
     Fetching,
@@ -893,9 +952,11 @@ pub enum State {
     Unknown,
 }
 
+by_name!(State);
+
 /// Why a node keeps a video (NFX-18 §1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(remote = "Self", rename_all = "snake_case")]
 pub enum Reason {
     Watched,
     Downloaded,
@@ -903,6 +964,8 @@ pub enum Reason {
     #[serde(other)]
     Unknown,
 }
+
+by_name!(Reason);
 
 /// The one parameter of the methods that name a video.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -961,21 +1024,31 @@ pub struct Route {
     pub peer: String,
     pub path: PathKind,
     /// `ip:port` for a direct path, a host name for a relay.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub addr: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub rtt_ms: Option<u32>,
 }
 
 /// The kind of path to a peer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(remote = "Self", rename_all = "snake_case")]
 pub enum PathKind {
     Direct,
     Relay,
     #[serde(other)]
     Unknown,
 }
+
+by_name!(PathKind);
 
 /// The settings the socket reports.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1100,7 +1173,11 @@ pub struct LookupOk {
     #[serde(default, deserialize_with = "objects")]
     pub videos: Vec<Found>,
     /// The cursor of the next page; absent on the last.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub next: Option<String>,
 }
 
@@ -1202,8 +1279,7 @@ impl Publish {
 pub struct PublishOk {
     /// The new video's address.
     pub a: String,
-    /// How many relays took the manifest.
-    #[serde(default)]
+    /// How many relays took the manifest. Always given: a count left out is not read as 0.
     pub relays: u32,
 }
 
@@ -1216,52 +1292,76 @@ pub struct PublishStatus {
 
 /// What `publish.status` answers, in one of three forms: still running (nothing else), or
 /// what that `publish` answered, its result (`a` and `relays`) or its error (`error`, and
-/// `field` where there is one). Any other mix is not read: a client could not tell a
-/// success from a failure.
+/// `field` where there is one). Any other mix is neither written nor read: a client could
+/// not tell a success from a failure.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "PublishStatusWire")]
+#[serde(remote = "Self")]
 pub struct PublishStatusOk {
     pub running: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub a: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub relays: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub error: Option<ErrorCode>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub field: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct PublishStatusWire {
-    running: bool,
-    #[serde(default, deserialize_with = "present")]
-    a: Option<String>,
-    #[serde(default, deserialize_with = "present")]
-    relays: Option<u32>,
-    #[serde(default, deserialize_with = "present")]
-    error: Option<ErrorCode>,
-    #[serde(default, deserialize_with = "present")]
-    field: Option<String>,
-}
-
-impl TryFrom<PublishStatusWire> for PublishStatusOk {
-    type Error = &'static str;
-
-    fn try_from(w: PublishStatusWire) -> Result<Self, Self::Error> {
-        let running = w.running && w.a.is_none() && w.relays.is_none() && w.error.is_none();
-        let published = !w.running && w.a.is_some() && w.relays.is_some() && w.error.is_none();
-        let refused = !w.running && w.a.is_none() && w.relays.is_none() && w.error.is_some();
-        if !(running || published || refused) || (w.field.is_some() && !refused) {
+impl PublishStatusOk {
+    /// Whether this is one of the three forms.
+    fn form(&self) -> Result<(), &'static str> {
+        let outcome = (
+            self.a.is_some(),
+            self.relays.is_some(),
+            self.error.is_some(),
+        );
+        let running = self.running && outcome == (false, false, false);
+        let published = !self.running && outcome == (true, true, false);
+        let refused = !self.running && outcome == (false, false, true);
+        if !(running || published || refused) || (self.field.is_some() && !refused) {
             return Err("not a publish status");
         }
-        Ok(Self {
-            running: w.running,
-            a: w.a,
-            relays: w.relays,
-            error: w.error,
-            field: w.field,
-        })
+        Ok(())
+    }
+}
+
+impl Serialize for PublishStatusOk {
+    /// Only one of the three forms: any other fails to write, so [`Reply::ok`] answers
+    /// [`ErrorCode::Internal`] rather than send what the far end refuses.
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.form().map_err(serde::ser::Error::custom)?;
+        Self::serialize(self, s)
+    }
+}
+
+impl<'de> Deserialize<'de> for PublishStatusOk {
+    /// From an object only, as [`object`] reads one, and only in one of the three forms.
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let Strict(value) = Strict::deserialize(d)?;
+        if !value.is_object() {
+            return Err(D::Error::custom("not an object"));
+        }
+        let status = Self::deserialize(value).map_err(D::Error::custom)?;
+        status.form().map_err(D::Error::custom)?;
+        Ok(status)
     }
 }
 
@@ -1646,6 +1746,79 @@ mod tests {
         assert_eq!(encode(&Twice), Err(FrameError::Json));
         assert_eq!(encode(&Outer { x: Twice }), Err(FrameError::Json));
         assert!(encode(&serde_json::json!({"a": 1, "b": {"a": 2}})).is_ok());
+        // A result is checked as written, before a `Value` keeps only the last `a`.
+        for reply in [Reply::ok(1, &Twice), Reply::ok(1, &Outer { x: Twice })] {
+            assert_eq!(reply.error.map(|e| e.code), Some(ErrorCode::Internal));
+        }
+        let fine = Reply::ok(1, &serde_json::json!({"a": 1, "b": {"a": 2}}));
+        assert!(fine.result.is_some() && fine.error.is_none());
+    }
+
+    #[test]
+    fn a_reply_field_is_given_or_left_out_and_never_null() {
+        fn refused<T: DeserializeOwned>(v: Value) -> bool {
+            serde_json::from_value::<T>(v).is_err()
+        }
+        assert!(refused::<LookupOk>(
+            serde_json::json!({"videos": [], "next": null})
+        ));
+        assert!(refused::<ListOk>(
+            serde_json::json!({"rev": 1, "held_bytes": null})
+        ));
+        assert!(refused::<ListOk>(
+            serde_json::json!({"rev": 1, "cap_bytes": null})
+        ));
+        assert!(refused::<ListOk>(
+            serde_json::json!({"rev": 1, "videos": [], "next": null})
+        ));
+        assert!(refused::<HelloOk>(
+            serde_json::json!({"proto": 1, "node": null})
+        ));
+        assert!(refused::<RoutesOk>(
+            serde_json::json!({"routes": [{"peer": "p", "path": "direct", "addr": null}]})
+        ));
+        assert!(refused::<ErrorBody>(
+            serde_json::json!({"code": "invalid", "field": null})
+        ));
+        // Left out, each is `None`, as before: the same records without the `null` are read.
+        let page: LookupOk = serde_json::from_value(serde_json::json!({"videos": []})).unwrap();
+        assert_eq!(page.next, None);
+        let list: ListOk = serde_json::from_value(serde_json::json!({"rev": 1})).unwrap();
+        assert_eq!(
+            (list.held_bytes, list.cap_bytes, list.next),
+            (None, None, None)
+        );
+        assert!(!refused::<HelloOk>(serde_json::json!({"proto": 1})));
+        assert!(!refused::<RoutesOk>(
+            serde_json::json!({"routes": [{"peer": "p", "path": "direct"}]})
+        ));
+        assert!(!refused::<ErrorBody>(
+            serde_json::json!({"code": "invalid"})
+        ));
+
+        // A publish result always says how many relays took it.
+        let no_count = Reply {
+            id: 1,
+            result: Some(serde_json::json!({"a": "38504:x"})),
+            error: None,
+        };
+        let e = no_count.into_result::<PublishOk>().unwrap_err();
+        assert_eq!(e.code, ErrorCode::Internal);
+
+        // A name is a JSON string and nothing else; an unknown one still reads as unknown.
+        assert!(refused::<ErrorCode>(serde_json::json!({"invalid": null})));
+        assert!(refused::<State>(serde_json::json!({"seeding": null})));
+        assert!(refused::<Reason>(serde_json::json!({"watched": null})));
+        assert!(refused::<PathKind>(serde_json::json!({"direct": null})));
+        assert!(refused::<ErrorCode>(serde_json::json!(["invalid"])));
+        let code: ErrorCode = serde_json::from_value(serde_json::json!("invalid")).unwrap();
+        assert_eq!(code, ErrorCode::Invalid);
+        let later: ErrorCode = serde_json::from_value(serde_json::json!("later")).unwrap();
+        assert_eq!(later, ErrorCode::Unknown);
+        assert_eq!(serde_json::to_value(State::Seeding).unwrap(), "seeding");
+        assert!(refused::<PublishStatusOk>(
+            serde_json::json!({"running": false, "error": {"invalid": null}})
+        ));
     }
 
     #[test]
@@ -1713,8 +1886,42 @@ mod tests {
             serde_json::json!({"running": true, "error": "invalid"}),
             serde_json::json!({"running": false, "error": null}),
             serde_json::json!({"a": "38504:x", "relays": 3}),
+            // Read directly, a list is still not a record.
+            serde_json::json!([true]),
+            serde_json::json!([false, "38504:x", 3]),
         ] {
             assert!(read(bad.clone()).is_err(), "{bad}");
+        }
+
+        // Nor is any other mix written: the node answers `internal` instead.
+        let status =
+            |running, a: Option<&str>, relays, error, field: Option<&str>| PublishStatusOk {
+                running,
+                a: a.map(Into::into),
+                relays,
+                error,
+                field: field.map(Into::into),
+            };
+        for good in [
+            status(true, None, None, None, None),
+            status(false, Some("38504:x"), Some(3), None, None),
+            status(false, None, None, Some(ErrorCode::Invalid), Some("package")),
+        ] {
+            let reply = Reply::ok(1, &good);
+            assert_eq!(reply.into_result::<PublishStatusOk>(), Ok(good));
+        }
+        for bad in [
+            status(false, None, None, None, None),
+            status(true, Some("38504:x"), Some(3), None, None),
+            status(false, Some("38504:x"), None, None, None),
+            status(false, Some("38504:x"), Some(3), None, Some("package")),
+        ] {
+            let reply = Reply::ok(1, &bad);
+            assert_eq!(
+                reply.error.map(|e| e.code),
+                Some(ErrorCode::Internal),
+                "{bad:?}"
+            );
         }
     }
 
