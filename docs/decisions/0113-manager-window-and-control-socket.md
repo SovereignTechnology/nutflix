@@ -100,22 +100,23 @@ local to one machine and is not an NFX protocol document. Tracking issue: #135.
     the window again. The window shows which of these the kernel gave it. Wherever the
     kernel has Landlock, a compromised window can neither read nor write a key or the seed
     itself, wherever `--key` points, short of naming the X authority file or the window's
-    settings file, or a hard link to one of them, as the key. Having another program of
-    the user read the key is closed only under Wayland, on kernel 7.1 or later, in the
-    default build, and with a compositor that lets no ordinary client type into other
-    windows. Elsewhere it stays open: on X11 any client of the display can send keys to
-    another window (XTEST); before 7.1, or in the `a11y` build, the window can reach the
-    session bus and have the user's service manager start an unsandboxed program. A
-    sandboxed window cannot start a program, so when no node is running the window comes
-    up unsandboxed with nothing but the offer to start one: it attaches to no node and
-    reads nothing from any network. Once the user starts a node, the window starts itself
-    again, and the new window finds that node and sandboxes itself before it connects to
-    the display. A node that stops while the window is open is started by opening the
-    window again. Landlock carries over to every process a sandboxed one starts, and a
-    node or window started under it would be crippled, so the tray helper, which starts
-    the window, takes only not-dumpable and `no_new_privs`. A ruleset would buy it little:
-    it holds a D-Bus session, through which the user's service manager starts any program.
-    The node marks itself not dumpable too.
+    settings file, or a hard link to one of them, as the key. Before Landlock ABI 3
+    (kernel 6.2) it can still empty a key its user may write, with `truncate(2)`, which
+    Landlock there does not control. Having another program of the user read the key is
+    closed only under Wayland, on kernel 7.1 or later, in the default build, and with a
+    compositor that lets no ordinary client type into other windows. Elsewhere it stays
+    open: on X11 any client of the display can send keys to another window (XTEST); before
+    7.1, or in the `a11y` build, the window can reach the session bus and have the user's
+    service manager start an unsandboxed program. A sandboxed window cannot start a
+    program, so when no node is running the window comes up unsandboxed with nothing but
+    the offer to start one: it attaches to no node and reads nothing from any network.
+    Once the user starts a node, the window starts itself again, and the new window finds
+    that node and sandboxes itself before it connects to the display. A node that stops
+    while the window is open is started by opening the window again. Landlock carries over
+    to every process a sandboxed one starts, and a node or window started under it would
+    be crippled, so the tray helper, which starts the window, takes only not-dumpable and
+    `no_new_privs`. A ruleset would buy it little: it holds a D-Bus session, through which
+    the user's service manager starts any program. The node marks itself not dumpable too.
 11. **The wallet is reserved, not built.** When it exists it lives in the node, in the
     locked money crate, and the window sends intents under a `wallet` capability. The
     window may show balances and what was earned and spent, take a deposit, and cash out
@@ -138,7 +139,7 @@ local to one machine and is not an NFX protocol document. Tracking issue: #135.
 |---|---|---|
 | Hostile titles, relays and peers | Forgery (signatures, sha256), markup and links, a video larger than the cap | A relay that withholds events, or learns the node's IP address and what it asks for |
 | Another user of the machine | Everything: the directory, the socket's mode, the uid check | |
-| A compromised window | Opening a key or the seed file itself (where the kernel has Landlock; on X11, unless the key is the X authority file or a hard link to it); having another program of the user read a key, under Wayland on kernel 7.1 or later, in the default build, with a compositor that lets no ordinary client type into other windows (decision 10); sending money anywhere but the preset target; changing a mint or a limit; pointing the node's Nostr relays at a `ws://` URL or a private address; deleting what the node published; overwriting or removing a key (unless the key is the window's settings file or a hard link to it); sending UDP, on kernel 7.2 or later | Every request the window may make: add, pause, remove, publish under a creator key the node holds. An iroh relay name that moves to a private address after it was checked. Having another program read a key everywhere else: through the display on X11, through the session bus before 7.1 or in the `a11y` build. Sending UDP before kernel 7.2 |
+| A compromised window | Opening a key or the seed file itself (where the kernel has Landlock, unless the key is the X authority file on X11 or the window's settings file, or a hard link to one of them); having another program of the user read a key, under Wayland on kernel 7.1 or later, in the default build, with a compositor that lets no ordinary client type into other windows (decision 10); sending money anywhere but the preset target; changing a mint or a limit; pointing the node's Nostr relays at a `ws://` URL or a private address; deleting what the node published; overwriting, emptying or removing a key (with the same exception for the settings file; emptying from Landlock ABI 3, kernel 6.2); sending UDP, on kernel 7.2 or later | Every request the window may make: add, pause, remove, publish under a creator key the node holds. An iroh relay name that moves to a private address after it was checked. Having another program read a key everywhere else: through the display on X11, through the session bus before 7.1 or in the `a11y` build. Emptying a key its user may write, with `truncate(2)`, before Landlock ABI 3 (kernel 6.2). Sending UDP before kernel 7.2 |
 | A compromised node on another machine | Reaching the window's machine: the client caps frames, cleans every string and ignores `wallet` on any node it did not start | Lying about its own state. Once its user turns `wallet` on for that socket: keeping an ecash token pasted in the window instead of swapping it |
 | A program running as the same user | Reading the node's memory | Reading the node's key file (mode 0600, same owner) and using the socket. Out of scope |
 | Supply chain | The window holds no secret, but for an ecash token its user pastes, until it hands it to the node; its own lock file and `deny.toml`; the smallest feature set | The egui and winit tree, and zbus in the tray helper, are trusted code |
