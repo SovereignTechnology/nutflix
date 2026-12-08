@@ -53,7 +53,8 @@ pub mod limit {
     pub const CLIENT: usize = 64;
     /// A video address, in bytes: `38504:<64 hex>:<namespace>:<video-id>`.
     pub const ADDRESS: usize = 512;
-    pub const NPUB: usize = 128;
+    /// An npub, exactly: `npub1` and 58 more characters.
+    pub const NPUB: usize = 63;
     pub const NAMESPACE: usize = 64;
     pub const CURSOR: usize = 256;
     pub const URL: usize = 255;
@@ -127,19 +128,20 @@ pub fn frame_len(header: [u8; 4]) -> Result<usize, FrameError> {
     }
 }
 
-/// `msg` as one frame: the header, then its JSON. Only an object is a message.
+/// `msg` as one frame: the header, then its JSON. Only what [`decode`] takes is framed: one
+/// object that names no member twice, at any depth.
 pub fn encode<T: Serialize>(msg: &T) -> Result<Vec<u8>, FrameError> {
     let body = serde_json::to_vec(msg).map_err(|_| FrameError::Json)?;
     if body.is_empty() {
         return Err(FrameError::Empty);
     }
-    // serde_json writes no space before a value, and an object, and nothing else, opens
-    // with `{`.
-    if body[0] != b'{' {
-        return Err(FrameError::Json);
-    }
     if body.len() > MAX_FRAME {
         return Err(FrameError::TooLarge);
+    }
+    // A `Serialize` impl can write a member twice; read the bytes back as the far end will.
+    match serde_json::from_slice(&body) {
+        Ok(Strict(Value::Object(_))) => {}
+        _ => return Err(FrameError::Json),
     }
     let len = u32::try_from(body.len()).map_err(|_| FrameError::TooLarge)?;
     let mut frame = Vec::with_capacity(4 + body.len());
@@ -270,12 +272,40 @@ fn empty_params() -> Value {
     Value::Object(serde_json::Map::new())
 }
 
-/// Read a struct from a JSON object and nothing else. serde's derived impls also read a
-/// list as the fields in order; the wire has no such form, and a strict reader takes one
-/// spelling of each message.
+/// Read a struct from a JSON object and nothing else, one that names no member twice at
+/// any depth. serde's derived impls also read a list as the fields in order; the wire has
+/// no such form, and a strict reader takes one spelling of each message.
 fn object<'de, D: serde::Deserializer<'de>, T: DeserializeOwned>(d: D) -> Result<T, D::Error> {
-    let map = serde_json::Map::<String, Value>::deserialize(d)?;
-    serde_json::from_value(Value::Object(map)).map_err(serde::de::Error::custom)
+    let Strict(value) = Strict::deserialize(d)?;
+    typed(value).map_err(serde::de::Error::custom)
+}
+
+/// A list of structs, each read as by [`object`].
+fn objects<'de, D: serde::Deserializer<'de>, T: DeserializeOwned>(
+    d: D,
+) -> Result<Vec<T>, D::Error> {
+    let Strict(Value::Array(items)) = Strict::deserialize(d)? else {
+        return Err(serde::de::Error::custom("not a list"));
+    };
+    items
+        .into_iter()
+        .map(|v| typed(v).map_err(serde::de::Error::custom))
+        .collect()
+}
+
+/// [`objects`] for a list a reply may leave out.
+fn some_objects<'de, D: serde::Deserializer<'de>, T: DeserializeOwned>(
+    d: D,
+) -> Result<Option<Vec<T>>, D::Error> {
+    objects(d).map(Some)
+}
+
+/// `value` as a struct, if it is an object.
+fn typed<T: DeserializeOwned>(value: Value) -> Result<T, &'static str> {
+    if !value.is_object() {
+        return Err("not an object");
+    }
+    serde_json::from_value(value).map_err(|_| "not this record")
 }
 
 /// An optional request field: left out it is `None`, and given it must be a value of its
@@ -308,10 +338,10 @@ pub struct Reply {
 }
 
 impl<'de> Deserialize<'de> for Reply {
-    /// Only from an object that names no member twice, as [`decode`] reads a frame. A
-    /// `result` or `error` given as `null` is not this protocol: neither is ever `null`, so
-    /// `{"result": {}, "error": null}` is refused, not read as a result. Other members a
-    /// newer node adds are skipped.
+    /// Only from an object that names no member twice, as [`decode`] reads a frame.
+    /// `result` and `error` are each an object or left out: `null` or a list is not this
+    /// protocol, so `{"result": {}, "error": null}` is refused, not read as a result. Other
+    /// members a newer node adds are skipped.
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         use serde::de::Error;
         let Strict(Value::Object(mut map)) = Strict::deserialize(d)? else {
@@ -322,12 +352,12 @@ impl<'de> Deserialize<'de> for Reply {
             .ok_or_else(|| D::Error::missing_field("id"))?;
         let id = u32::deserialize(id).map_err(D::Error::custom)?;
         let result = match map.remove("result") {
-            Some(Value::Null) => return Err(D::Error::custom("a result is never null")),
-            r => r,
+            Some(r @ Value::Object(_)) => Some(r),
+            Some(_) => return Err(D::Error::custom("a result is an object")),
+            None => None,
         };
         let error = match map.remove("error") {
-            // Not an error body, `null` among them: not this protocol.
-            Some(e) => Some(ErrorBody::deserialize(e).map_err(D::Error::custom)?),
+            Some(e) => Some(typed::<ErrorBody>(e).map_err(D::Error::custom)?),
             None => None,
         };
         Ok(Self { id, result, error })
@@ -335,11 +365,11 @@ impl<'de> Deserialize<'de> for Reply {
 }
 
 impl Reply {
-    /// A reply carrying `result`. A result that writes as `null` is never sent (the far
-    /// end refuses it): the reply is [`ErrorCode::Internal`] instead.
+    /// A reply carrying `result`. A result that does not write as an object is never sent
+    /// (the far end refuses it): the reply is [`ErrorCode::Internal`] instead.
     pub fn ok<T: Serialize>(id: u32, result: &T) -> Self {
         match serde_json::to_value(result) {
-            Ok(v) if !v.is_null() => Self {
+            Ok(v @ Value::Object(_)) => Self {
                 id,
                 result: Some(v),
                 error: None,
@@ -367,9 +397,7 @@ impl Reply {
     /// not speaking this protocol.
     pub fn into_result<T: DeserializeOwned>(self) -> Result<T, ErrorBody> {
         match (self.result, self.error) {
-            (Some(v), None) => {
-                serde_json::from_value(v).map_err(|_| ErrorBody::new(ErrorCode::Internal))
-            }
+            (Some(v), None) => typed(v).map_err(|_| ErrorBody::new(ErrorCode::Internal)),
             (None, Some(e)) => Err(e),
             _ => Err(ErrorBody::new(ErrorCode::Internal)),
         }
@@ -503,10 +531,7 @@ struct NoParams {}
 fn params_of<T: DeserializeOwned>(params: Value) -> Result<T, ErrorBody> {
     // No `params` at all was read as `{}` (see [`Request`]); anything else, `null` among
     // them, must be an object (see [`object`]).
-    if !params.is_object() {
-        return Err(ErrorBody::new(ErrorCode::BadRequest));
-    }
-    serde_json::from_value(params).map_err(|_| ErrorBody::new(ErrorCode::BadRequest))
+    typed(params).map_err(|_| ErrorBody::new(ErrorCode::BadRequest))
 }
 
 fn value_of<T: Serialize>(params: &T) -> Value {
@@ -644,7 +669,7 @@ impl Call {
             | Self::Resume(p) => p.check(),
             Self::Remove(p) => bytes("a", &p.a, limit::ADDRESS),
             Self::Lookup(p) => {
-                chars("npub", &p.npub, 1, limit::NPUB)?;
+                npub("npub", &p.npub)?;
                 chars("namespace", &p.namespace, 1, limit::NAMESPACE)?;
                 match &p.cursor {
                     Some(c) => chars("cursor", c, 1, limit::CURSOR),
@@ -671,6 +696,18 @@ fn attempt(a: &str) -> Result<(), ErrorBody> {
         return Err(ErrorBody::about(ErrorCode::Invalid, "attempt"));
     }
     Ok(())
+}
+
+/// An npub as a node writes one: `npub1`, then 58 characters of the bech32 alphabet. Hex is
+/// refused: a secret key in hex looks the same as a public one, and `lookup` sends its key
+/// to relays as a filter. An nsec is refused by its prefix. The node checks the checksum
+/// when it decodes the key.
+fn npub(field: &'static str, s: &str) -> Result<(), ErrorBody> {
+    const BECH32: &[u8] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+    match s.strip_prefix("npub1") {
+        Some(rest) if s.len() == limit::NPUB && rest.bytes().all(|b| BECH32.contains(&b)) => Ok(()),
+        _ => Err(ErrorBody::about(ErrorCode::Invalid, field)),
+    }
 }
 
 fn chars(field: &'static str, s: &str, min: usize, max: usize) -> Result<(), ErrorBody> {
@@ -784,7 +821,11 @@ pub struct ListOk {
     pub held_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cap_bytes: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some_objects",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub videos: Option<Vec<Video>>,
     /// The cursor of the next page; absent on the last.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -889,7 +930,7 @@ pub struct Done {}
 /// What `sources` answers: who the bytes came from.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct SourcesOk {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "objects")]
     pub peers: Vec<Peer>,
 }
 
@@ -910,7 +951,7 @@ pub struct Peer {
 /// the addresses switch on, never keeps the answer and never logs it.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct RoutesOk {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "objects")]
     pub routes: Vec<Route>,
 }
 
@@ -952,6 +993,7 @@ pub struct Settings {
 /// What `settings.get` answers.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct SettingsGetOk {
+    #[serde(deserialize_with = "object")]
     pub settings: Settings,
     #[serde(default)]
     pub pinned: Vec<String>,
@@ -1055,7 +1097,7 @@ pub struct Lookup {
 /// What `lookup` answers.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct LookupOk {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "objects")]
     pub videos: Vec<Found>,
     /// The cursor of the next page; absent on the last.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1137,7 +1179,7 @@ impl Publish {
     fn check(&self) -> Result<(), ErrorBody> {
         attempt(&self.attempt)?;
         bytes("package", &self.package, limit::PATH)?;
-        chars("key", &self.key, 1, limit::NPUB)?;
+        npub("key", &self.key)?;
         chars("title", &self.title, 1, limit::TITLE)?;
         if let Some(d) = &self.description {
             chars("description", d, 0, limit::DESCRIPTION)?;
@@ -1172,24 +1214,63 @@ pub struct PublishStatus {
     pub attempt: String,
 }
 
-/// What `publish.status` answers: still running, or what that `publish` answered, its
-/// result (`a`, `relays`) or its error (`error`, `field`).
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+/// What `publish.status` answers, in one of three forms: still running (nothing else), or
+/// what that `publish` answered, its result (`a` and `relays`) or its error (`error`, and
+/// `field` where there is one). Any other mix is not read: a client could not tell a
+/// success from a failure.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "PublishStatusWire")]
 pub struct PublishStatusOk {
     pub running: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub a: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub relays: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<ErrorCode>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub field: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PublishStatusWire {
+    running: bool,
+    #[serde(default, deserialize_with = "present")]
+    a: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    relays: Option<u32>,
+    #[serde(default, deserialize_with = "present")]
+    error: Option<ErrorCode>,
+    #[serde(default, deserialize_with = "present")]
+    field: Option<String>,
+}
+
+impl TryFrom<PublishStatusWire> for PublishStatusOk {
+    type Error = &'static str;
+
+    fn try_from(w: PublishStatusWire) -> Result<Self, Self::Error> {
+        let running = w.running && w.a.is_none() && w.relays.is_none() && w.error.is_none();
+        let published = !w.running && w.a.is_some() && w.relays.is_some() && w.error.is_none();
+        let refused = !w.running && w.a.is_none() && w.relays.is_none() && w.error.is_some();
+        if !(running || published || refused) || (w.field.is_some() && !refused) {
+            return Err("not a publish status");
+        }
+        Ok(Self {
+            running: w.running,
+            a: w.a,
+            relays: w.relays,
+            error: w.error,
+            field: w.field,
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A public key of 32 bytes of one value, as an npub: test material, not a key.
+    const NPUB: &str = "npub14w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w4scf6zts";
 
     /// The largest entry the length limits allow: every string at its limit, in a character
     /// JSON writes as six bytes.
@@ -1488,6 +1569,156 @@ mod tests {
     }
 
     #[test]
+    fn a_record_is_only_ever_read_from_an_object() {
+        // serde reads a list as a struct's fields in order; this protocol has no such form.
+        for text in [
+            r#"{"id":1,"result":["resolving"]}"#,
+            r#"{"id":1,"result":[]}"#,
+            r#"{"id":1,"result":7}"#,
+            r#"{"id":1,"error":["not_found","x"]}"#,
+            r#"{"id":1,"error":"not_found"}"#,
+        ] {
+            assert!(serde_json::from_str::<Reply>(text).is_err(), "{text}");
+        }
+        // Nor inside a result: each record in it is an object too.
+        let read = |result: Value| Reply::ok(1, &result).into_result::<Value>().map(|_| ());
+        assert!(read(serde_json::json!({"rev": 1})).is_ok());
+        let list = |videos: Value| {
+            Reply::ok(1, &serde_json::json!({"rev": 1, "videos": videos})).into_result::<ListOk>()
+        };
+        assert!(list(serde_json::json!([{"a": "x", "state": "seeding"}])).is_ok());
+        assert!(list(serde_json::json!([["x", "", "seeding"]])).is_err());
+        assert!(list(Value::Null).is_err());
+        for (result, of) in [
+            (serde_json::json!({"peers": [["9f2c41aa", 1]]}), "sources"),
+            (
+                serde_json::json!({"routes": [["9f2c41aa", "direct"]]}),
+                "routes",
+            ),
+            (serde_json::json!({"videos": [["x"]]}), "lookup"),
+            (
+                serde_json::json!({"settings": [[], [], 1, true]}),
+                "settings.get",
+            ),
+        ] {
+            let reply = Reply::ok(1, &result);
+            let got = match of {
+                "sources" => reply.into_result::<SourcesOk>().map(|_| ()),
+                "routes" => reply.into_result::<RoutesOk>().map(|_| ()),
+                "lookup" => reply.into_result::<LookupOk>().map(|_| ()),
+                _ => reply.into_result::<SettingsGetOk>().map(|_| ()),
+            };
+            assert_eq!(got.unwrap_err().code, ErrorCode::Internal, "{of}");
+        }
+        // A result that does not write as an object is never sent.
+        assert_eq!(
+            Reply::ok(1, &vec![1]).error.map(|e| e.code),
+            Some(ErrorCode::Internal)
+        );
+        // A request read without `decode`: one object, no member named twice, at any depth.
+        for text in [
+            r#"{"id":1,"id":2,"method":"status"}"#,
+            r#"{"id":1,"method":"add","params":{"a":"x","a":"y"}}"#,
+            r#"[1,"status"]"#,
+        ] {
+            assert!(serde_json::from_str::<Request>(text).is_err(), "{text}");
+        }
+        assert!(serde_json::from_str::<Request>(r#"{"id":1,"method":"status"}"#).is_ok());
+    }
+
+    #[test]
+    fn encode_frames_only_what_decode_takes() {
+        // A `Serialize` impl that writes one member twice.
+        struct Twice;
+        impl Serialize for Twice {
+            fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                use serde::ser::SerializeMap as _;
+                let mut m = s.serialize_map(Some(2))?;
+                m.serialize_entry("a", &1)?;
+                m.serialize_entry("a", &2)?;
+                m.end()
+            }
+        }
+        #[derive(Serialize)]
+        struct Outer {
+            x: Twice,
+        }
+        assert_eq!(encode(&Twice), Err(FrameError::Json));
+        assert_eq!(encode(&Outer { x: Twice }), Err(FrameError::Json));
+        assert!(encode(&serde_json::json!({"a": 1, "b": {"a": 2}})).is_ok());
+    }
+
+    #[test]
+    fn a_key_is_named_by_npub_and_nothing_else() {
+        let lookup = |npub: &str| {
+            Call::Lookup(Lookup {
+                npub: npub.into(),
+                namespace: "nfx:testnet:1".into(),
+                cursor: None,
+            })
+            .check()
+        };
+        assert!(lookup(NPUB).is_ok());
+        // Hex is refused, whatever key it is: it may be a secret key pasted by mistake.
+        for bad in [
+            "ab".repeat(32),
+            String::new(),
+            "npub1".into(),
+            "npub1x".into(),
+            NPUB.to_uppercase(),
+            format!("{NPUB}q"),
+            format!("nostr:{NPUB}"),
+            NPUB.replace('4', "b"),
+        ] {
+            let e = lookup(&bad).unwrap_err();
+            assert_eq!(
+                (e.code, e.field.as_deref()),
+                (ErrorCode::Invalid, Some("npub")),
+                "{bad}"
+            );
+        }
+        let publish = Call::Publish(Publish {
+            attempt: "0".repeat(ATTEMPT_HEX),
+            package: "/p".into(),
+            key: "ab".repeat(32),
+            title: "t".into(),
+            description: None,
+            alt: None,
+            tags: vec![],
+        });
+        assert_eq!(publish.check().unwrap_err().field.as_deref(), Some("key"));
+    }
+
+    #[test]
+    fn a_publish_status_is_one_of_its_three_forms() {
+        let read = |v: Value| serde_json::from_value::<PublishStatusOk>(v);
+        for good in [
+            serde_json::json!({"running": true}),
+            serde_json::json!({"running": false, "a": "38504:x", "relays": 3}),
+            serde_json::json!({"running": false, "error": "invalid", "field": "package"}),
+            serde_json::json!({"running": false, "error": "unavailable"}),
+            // A newer node's extra member is skipped, as in every reply.
+            serde_json::json!({"running": true, "eta": 4}),
+        ] {
+            assert!(read(good.clone()).is_ok(), "{good}");
+        }
+        for bad in [
+            serde_json::json!({"running": false}),
+            serde_json::json!({"running": false, "a": "38504:x"}),
+            serde_json::json!({"running": false, "relays": 3}),
+            serde_json::json!({"running": false, "a": "38504:x", "relays": 3, "error": "invalid"}),
+            serde_json::json!({"running": false, "a": "38504:x", "relays": 3, "field": "package"}),
+            serde_json::json!({"running": false, "field": "package"}),
+            serde_json::json!({"running": true, "a": "38504:x", "relays": 3}),
+            serde_json::json!({"running": true, "error": "invalid"}),
+            serde_json::json!({"running": false, "error": null}),
+            serde_json::json!({"a": "38504:x", "relays": 3}),
+        ] {
+            assert!(read(bad.clone()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn frames_are_bounded_before_the_body_is_read() {
         assert_eq!(frame_len([0, 0, 0, 0]), Err(FrameError::Empty));
         assert_eq!(frame_len([0, 0, 0, 1]), Ok(1));
@@ -1502,7 +1733,7 @@ mod tests {
         assert_eq!(Call::parse(back).unwrap(), Call::Status);
 
         // A message whose JSON passes the limit is never framed.
-        let huge = Reply::ok(1, &"x".repeat(MAX_FRAME));
+        let huge = Reply::ok(1, &serde_json::json!({"x": "x".repeat(MAX_FRAME)}));
         assert_eq!(encode(&huge), Err(FrameError::TooLarge));
         assert_eq!(decode::<Request>(b""), Err(FrameError::Empty));
         assert_eq!(decode::<Request>(b"[1,2]"), Err(FrameError::Json));
@@ -1548,7 +1779,7 @@ mod tests {
             Call::Publish(Publish {
                 attempt: "0".repeat(ATTEMPT_HEX),
                 package: "/p".into(),
-                key: "npub1x".into(),
+                key: NPUB.into(),
                 title: s,
                 description: None,
                 alt: None,
@@ -1581,9 +1812,9 @@ mod tests {
             serde_json::json!({"id": 1, "method": "lookup",
                 "params": {"npub": secret.repeat(40), "namespace": "nfx:testnet:1"}}),
             serde_json::json!({"id": 1, "method": "publish", "params": {"attempt": "0".repeat(ATTEMPT_HEX),
-                "package": "/p", "key": "npub1x", "title": secret.repeat(40)}}),
+                "package": "/p", "key": NPUB, "title": secret.repeat(40)}}),
             serde_json::json!({"id": 1, "method": "publish", "params": {"attempt": secret,
-                "package": "/p", "key": "npub1x", "title": "t"}}),
+                "package": "/p", "key": NPUB, "title": "t"}}),
             serde_json::json!({"id": 1, "method": "publish.status", "params": {"attempt": secret}}),
         ];
         for json in cases {
