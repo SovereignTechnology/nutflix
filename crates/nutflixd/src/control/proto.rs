@@ -171,12 +171,18 @@ impl<'de> Deserialize<'de> for Request {
         struct Wire {
             id: u32,
             method: String,
-            #[serde(default)]
+            // Only a missing `params` reads as `{}`; an explicit `null` stays null and is
+            // refused by [`params_of`].
+            #[serde(default = "empty_params")]
             params: Value,
         }
         let Wire { id, method, params } = object(d)?;
         Ok(Self { id, method, params })
     }
+}
+
+fn empty_params() -> Value {
+    Value::Object(serde_json::Map::new())
 }
 
 /// Read a struct from a JSON object and nothing else. serde's derived impls also read a
@@ -373,12 +379,11 @@ pub enum Call {
 struct NoParams {}
 
 fn params_of<T: DeserializeOwned>(params: Value) -> Result<T, ErrorBody> {
-    // No `params` at all reads as `{}`; anything else must be an object (see [`object`]).
-    let params = match params {
-        Value::Null => Value::Object(serde_json::Map::new()),
-        Value::Object(_) => params,
-        _ => return Err(ErrorBody::new(ErrorCode::BadRequest)),
-    };
+    // No `params` at all was read as `{}` (see [`Request`]); anything else, `null` among
+    // them, must be an object (see [`object`]).
+    if !params.is_object() {
+        return Err(ErrorBody::new(ErrorCode::BadRequest));
+    }
     serde_json::from_value(params).map_err(|_| ErrorBody::new(ErrorCode::BadRequest))
 }
 
@@ -1145,7 +1150,17 @@ mod tests {
             match r.of.as_str() {
                 "hello" => round_trip::<HelloOk>(n, result),
                 "status" => round_trip::<StatusOk>(n, result),
-                "list" => round_trip::<ListOk>(n, result),
+                "list" => {
+                    // A page with more after it holds at least LIST_PAGE_MIN videos.
+                    if result.get("next").is_some() {
+                        let videos = result["videos"].as_array().map_or(0, Vec::len);
+                        assert!(
+                            (LIST_PAGE_MIN..=LIST_PAGE).contains(&videos),
+                            "{n}: {videos}"
+                        );
+                    }
+                    round_trip::<ListOk>(n, result)
+                }
                 "sources" => round_trip::<SourcesOk>(n, result),
                 "routes" => round_trip::<RoutesOk>(n, result),
                 "settings.get" => round_trip::<SettingsGetOk>(n, result),
