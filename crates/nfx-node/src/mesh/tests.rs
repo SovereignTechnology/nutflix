@@ -54,6 +54,7 @@ async fn state(max_peers: usize) -> State {
         rooms: HashMap::new(),
         waiting: Vec::new(),
         subs: Vec::new(),
+        replaced_on: std::collections::HashSet::new(),
         sub_seq: 0,
         next_sub_check: later,
         next_refresh: later,

@@ -72,7 +72,7 @@ pub mod book;
 pub mod sdp;
 pub mod stun;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroU16;
 use std::pin::Pin;
@@ -516,6 +516,7 @@ impl Mesh {
             rooms: HashMap::new(),
             waiting: Vec::new(),
             subs: Vec::new(),
+            replaced_on: HashSet::new(),
             sub_seq: 0,
             next_sub_check: now,
             next_refresh: now + REFRESH_EVERY,
@@ -866,6 +867,10 @@ struct State {
     waiting: Vec<RoomSpec>,
     /// Our subscriptions, each with its filter.
     subs: Vec<(ns::SubscriptionId, ns::Filter)>,
+    /// Relays that held every subscription when [`State::resubscribe`] replaced them: they lack
+    /// the new ones only because they are new, so they get them without a presence (NFX-10 §6.6
+    /// exempts only a relay just connected from the 10 s spacing).
+    replaced_on: HashSet<ns::RelayUrl>,
     sub_seq: u64,
     next_sub_check: Instant,
     next_refresh: Instant,
@@ -1205,6 +1210,22 @@ impl State {
 
     /// Replace the subscriptions with ones for the rooms joined now, on every relay.
     async fn resubscribe(&mut self) {
+        self.replaced_on.clear();
+        for (url, relay) in self.client.relays().await {
+            if !relay.status().is_connected() {
+                continue;
+            }
+            let mut held = true;
+            for (id, _) in &self.subs {
+                if relay.subscription(id).await.is_none() {
+                    held = false;
+                    break;
+                }
+            }
+            if held {
+                self.replaced_on.insert(url);
+            }
+        }
         for (id, _) in std::mem::take(&mut self.subs) {
             let _ = self.client.unsubscribe(&id).await;
         }
@@ -1258,13 +1279,15 @@ impl State {
     }
 
     /// Every connected relay holds every subscription; one that lacked some (it connected
-    /// late, reconnected, or closed one) gets them, and this node's presence in every room.
+    /// late, reconnected, or closed one) gets them, and this node's presence in every room,
+    /// unless it lacked only those [`State::resubscribe`] just put in place of ones it held.
     async fn check_subscriptions(&mut self) {
         let now = Instant::now();
         if now < self.next_sub_check {
             return;
         }
         self.next_sub_check = now + SUB_CHECK;
+        let replaced = std::mem::take(&mut self.replaced_on);
         let stun_subs: Vec<(ns::SubscriptionId, ns::Filter)> = self
             .nostr_stun
             .as_ref()
@@ -1294,7 +1317,7 @@ impl State {
                         .await;
                 }
             }
-            if fresh {
+            if fresh && !replaced.contains(&url) {
                 let created_at = unix_now();
                 let events: Vec<ns::Event> = self
                     .rooms

@@ -100,11 +100,14 @@ export const ANSWER_NEWCOMERS_EVERY_MS = 30_000;
  * When a session's `connect` may next go out in one room (NFX-10 §6.6). No two go closer than
  * `gapMs` (NFX-04 §2 admits one presence per 10 s per key, room and type): one due sooner
  * waits, and is not dropped. Newcomers are answered out of turn at most once per
- * `answerEveryMs`. Times are milliseconds.
+ * `answerEveryMs`, counted from when an answer goes out, not from when it was decided (it may
+ * wait for the gap). Times are milliseconds.
  */
 export class PresenceClock {
   #last = Number.NEGATIVE_INFINITY;
   #lastAnswer = Number.NEGATIVE_INFINITY;
+  /** An answer decided and not sent yet: the `connect` it waits for serves every newcomer. */
+  #answering = false;
   constructor(
     readonly gapMs: number,
     readonly answerEveryMs: number,
@@ -115,15 +118,23 @@ export class PresenceClock {
     return Math.max(0, this.#last + this.gapMs - now);
   }
 
-  /** A `connect` went to every relay at `now`. */
+  /** A `connect` went to every relay at `now`; an answer waiting for it counts from now. */
   sent(now: number): void {
     this.#last = now;
+    if (this.#answering) {
+      this.#answering = false;
+      this.#lastAnswer = now;
+    }
   }
 
-  /** Whether a newcomer seen at `now` gets our presence out of turn; true counts as that answer. */
+  /**
+   * Whether a newcomer seen at `now` gets our presence out of turn: not while an answer waits
+   * to go (that one serves it), nor within `answerEveryMs` of the last one sent. True makes it
+   * the answer waiting: the caller sends a `connect`, now or once `wait` allows.
+   */
   answer(now: number): boolean {
-    if (now - this.#lastAnswer < this.answerEveryMs) return false;
-    this.#lastAnswer = now;
+    if (this.#answering || now - this.#lastAnswer < this.answerEveryMs) return false;
+    this.#answering = true;
     return true;
   }
 }
