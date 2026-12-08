@@ -166,7 +166,7 @@
         "id": 1,
         "method": "lookup",
         "params": {
-          "npub": "npub1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq",
+          "npub": "npub14w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w4scf6zts",
           "namespace": "nfx:testnet:1"
         }
       }
@@ -179,7 +179,7 @@
         "id": 1,
         "method": "lookup",
         "params": {
-          "npub": "npub1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq",
+          "npub": "npub14w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w4scf6zts",
           "namespace": "nfx:testnet:1",
           "cursor": "1795700000:sintel"
         }
@@ -274,8 +274,9 @@
         "id": 1,
         "method": "publish",
         "params": {
+          "attempt": "00112233445566778899aabbccddeeff",
           "package": "/home/me/videos/bunny.pkg",
-          "key": "npub1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq",
+          "key": "npub14w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w4scf6zts",
           "title": "Big Buck Bunny"
         }
       }
@@ -288,8 +289,9 @@
         "id": 1,
         "method": "publish",
         "params": {
+          "attempt": "00112233445566778899aabbccddeeff",
           "package": "/home/me/videos/bunny.pkg",
-          "key": "npub1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq",
+          "key": "npub14w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w4scf6zts",
           "title": "Big Buck Bunny",
           "description": "A large rabbit deals with three bullies.",
           "alt": "A rabbit in a meadow",
@@ -297,6 +299,18 @@
             "animation",
             "blender"
           ]
+        }
+      }
+    },
+    {
+      "name": "publish.status",
+      "class": "read",
+      "cap": "publish",
+      "json": {
+        "id": 1,
+        "method": "publish.status",
+        "params": {
+          "attempt": "00112233445566778899aabbccddeeff"
         }
       }
     },
@@ -1169,7 +1183,7 @@
         "id": 1,
         "result": {
           "keys": [
-            "npub1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq"
+            "npub14w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w4scf6zts"
           ]
         }
       }
@@ -1180,7 +1194,7 @@
       "json": {
         "id": 1,
         "result": {
-          "npub": "npub1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq"
+          "npub": "npub14w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w4scf6zts"
         }
       }
     },
@@ -1192,6 +1206,40 @@
         "result": {
           "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:big-buck-bunny",
           "relays": 3
+        }
+      }
+    },
+    {
+      "name": "publish.status, running",
+      "of": "publish.status",
+      "json": {
+        "id": 1,
+        "result": {
+          "running": true
+        }
+      }
+    },
+    {
+      "name": "publish.status, published",
+      "of": "publish.status",
+      "json": {
+        "id": 1,
+        "result": {
+          "running": false,
+          "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:big-buck-bunny",
+          "relays": 3
+        }
+      }
+    },
+    {
+      "name": "publish.status, refused",
+      "of": "publish.status",
+      "json": {
+        "id": 1,
+        "result": {
+          "running": false,
+          "error": "invalid",
+          "field": "package"
         }
       }
     },
@@ -1793,7 +1841,7 @@
         "id": 1,
         "method": "lookup",
         "params": {
-          "npub": "npub1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq",
+          "npub": "npub14w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w4scf6zts",
           "namespace": ""
         }
       }
@@ -1818,7 +1866,7 @@
         "id": 1,
         "method": "lookup",
         "params": {
-          "npub": "npub1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq",
+          "npub": "npub14w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w4scf6zts",
           "namespace": "nfx:testnet:1",
           "cursor": ""
         }
@@ -1832,8 +1880,9 @@
         "id": 1,
         "method": "publish",
         "params": {
+          "attempt": "00112233445566778899aabbccddeeff",
           "package": "/p",
-          "key": "npub1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq",
+          "key": "npub14w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w4scf6zts",
           "title": ""
         }
       }
@@ -1846,8 +1895,9 @@
         "id": 1,
         "method": "publish",
         "params": {
+          "attempt": "00112233445566778899aabbccddeeff",
           "package": "/p",
-          "key": "npub1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq",
+          "key": "npub14w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w4scf6zts",
           "title": "ttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt"
         }
       }
@@ -1860,8 +1910,9 @@
         "id": 1,
         "method": "publish",
         "params": {
+          "attempt": "00112233445566778899aabbccddeeff",
           "package": "/p",
-          "key": "npub1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq",
+          "key": "npub14w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w4scf6zts",
           "title": "t",
           "tags": [
             "t0",
@@ -1893,8 +1944,9 @@
         "id": 1,
         "method": "publish",
         "params": {
+          "attempt": "00112233445566778899aabbccddeeff",
           "package": "/p",
-          "key": "npub1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq",
+          "key": "npub14w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w4scf6zts",
           "title": "t",
           "tags": [
             ""
@@ -1910,9 +1962,133 @@
         "id": 1,
         "method": "publish",
         "params": {
+          "attempt": "00112233445566778899aabbccddeeff",
           "package": "",
-          "key": "npub1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq",
+          "key": "npub14w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w4scf6zts",
           "title": "t"
+        }
+      }
+    },
+    {
+      "name": "publish without an attempt",
+      "code": "bad_request",
+      "field": null,
+      "json": {
+        "id": 1,
+        "method": "publish",
+        "params": {
+          "package": "/p",
+          "key": "npub14w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w4scf6zts",
+          "title": "t"
+        }
+      }
+    },
+    {
+      "name": "an attempt that is short",
+      "code": "invalid",
+      "field": "attempt",
+      "json": {
+        "id": 1,
+        "method": "publish",
+        "params": {
+          "attempt": "00112233445566778899aabbccddeef",
+          "package": "/p",
+          "key": "npub14w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w4scf6zts",
+          "title": "t"
+        }
+      }
+    },
+    {
+      "name": "an attempt in capitals",
+      "code": "invalid",
+      "field": "attempt",
+      "json": {
+        "id": 1,
+        "method": "publish",
+        "params": {
+          "attempt": "00112233445566778899AABBCCDDEEFF",
+          "package": "/p",
+          "key": "npub14w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w4scf6zts",
+          "title": "t"
+        }
+      }
+    },
+    {
+      "name": "an attempt that is not hex",
+      "code": "invalid",
+      "field": "attempt",
+      "json": {
+        "id": 1,
+        "method": "publish.status",
+        "params": {
+          "attempt": "gggggggggggggggggggggggggggggggg"
+        }
+      }
+    },
+    {
+      "name": "publish.status without an attempt",
+      "code": "bad_request",
+      "field": null,
+      "json": {
+        "id": 1,
+        "method": "publish.status",
+        "params": {}
+      }
+    },
+    {
+      "name": "a description that is null",
+      "code": "bad_request",
+      "field": null,
+      "json": {
+        "id": 1,
+        "method": "publish",
+        "params": {
+          "attempt": "00112233445566778899aabbccddeeff",
+          "package": "/p",
+          "key": "npub14w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w4scf6zts",
+          "title": "t",
+          "description": null
+        }
+      }
+    },
+    {
+      "name": "a setting that is null",
+      "code": "bad_request",
+      "field": null,
+      "json": {
+        "id": 1,
+        "method": "settings.set",
+        "params": {
+          "settings": {
+            "seeding": null,
+            "cap_bytes": 1073741824
+          }
+        }
+      }
+    },
+    {
+      "name": "a list cursor that is null",
+      "code": "bad_request",
+      "field": null,
+      "json": {
+        "id": 1,
+        "method": "list",
+        "params": {
+          "cursor": null
+        }
+      }
+    },
+    {
+      "name": "a lookup cursor that is null",
+      "code": "bad_request",
+      "field": null,
+      "json": {
+        "id": 1,
+        "method": "lookup",
+        "params": {
+          "npub": "npub14w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w4scf6zts",
+          "namespace": "nfx:testnet:1",
+          "cursor": null
         }
       }
     }
