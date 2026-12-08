@@ -19,7 +19,7 @@ use tokio::net::UdpSocket;
 use super::book::{OfferBackoff, PENDING_OFFERS_PER_ROOM, PresenceBook, SeenIds, SenderLimiter};
 use super::{
     Control, FAILURES_KEPT, FailStage, LinkFailure, MAX_NAMED, MAX_PEERS_PER_ROOM, MeshStatus,
-    NAMED_PER_KEY, NostrStun, PRESENCE_MIN_GAP, RoomState, State, Stun, StunFallback,
+    NAMED_PER_KEY, NostrStun, PRESENCE_MIN_GAP, RoomSpec, RoomState, State, Stun, StunFallback,
 };
 use crate::nostr::to_nostr;
 use crate::rtc_serve::{Swarm, Uploader};
@@ -55,6 +55,7 @@ async fn state(max_peers: usize) -> State {
         waiting: Vec::new(),
         subs: Vec::new(),
         replaced_on: std::collections::HashSet::new(),
+        left_connects: HashMap::new(),
         sub_seq: 0,
         next_sub_check: later,
         next_refresh: later,
@@ -411,6 +412,52 @@ async fn leaving_a_room_says_so_and_drops_its_connections() {
     s.pump_all();
     assert!(s.links.is_empty());
     assert_eq!(s.counts.failed, 0, "leaving is no failure");
+}
+
+#[tokio::test]
+async fn a_room_served_again_within_10_s_of_its_connect_waits_out_the_gap() {
+    let mut s = state(16).await;
+    let video = "nfx:mainnet:1:salt-flats-dusk";
+    let t0 = Instant::now();
+    assert!(s.rooms.get_mut(room().pubkey()).unwrap().presence_now(t0));
+    s.control(Control::Forget(
+        vec![room().pubkey().to_owned()],
+        video.into(),
+    ))
+    .await;
+    assert_eq!(tag(s.sent.last().unwrap(), "t"), Some("disconnect"));
+    let sent = s.sent.len();
+    s.control(Control::Serve(vec![RoomSpec {
+        room: room(),
+        segments: vec![],
+        video: video.into(),
+    }]))
+    .await;
+    assert_eq!(s.sent.len(), sent, "no connect inside the gap");
+    let r = &s.rooms[room().pubkey()];
+    assert_eq!(r.last_connect, Some(t0));
+    assert_eq!(
+        r.presence_due,
+        Some(t0 + PRESENCE_MIN_GAP),
+        "it is deferred"
+    );
+    assert!(s.left_connects.is_empty());
+
+    // Left and served again after the gap: the connect goes at once.
+    s.rooms.get_mut(room().pubkey()).unwrap().last_connect = Some(t0 - PRESENCE_MIN_GAP);
+    s.control(Control::Forget(
+        vec![room().pubkey().to_owned()],
+        video.into(),
+    ))
+    .await;
+    assert!(s.left_connects.is_empty(), "an old connect is not kept");
+    s.control(Control::Serve(vec![RoomSpec {
+        room: room(),
+        segments: vec![],
+        video: video.into(),
+    }]))
+    .await;
+    assert_eq!(tag(s.sent.last().unwrap(), "t"), Some("connect"));
 }
 
 #[tokio::test]

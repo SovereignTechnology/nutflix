@@ -517,6 +517,7 @@ impl Mesh {
             waiting: Vec::new(),
             subs: Vec::new(),
             replaced_on: HashSet::new(),
+            left_connects: HashMap::new(),
             sub_seq: 0,
             next_sub_check: now,
             next_refresh: now + REFRESH_EVERY,
@@ -871,6 +872,9 @@ struct State {
     /// the new ones only because they are new, so they get them without a presence (NFX-10 §6.6
     /// exempts only a relay just connected from the 10 s spacing).
     replaced_on: HashSet<ns::RelayUrl>,
+    /// When a forgotten room's `connect` last went out, kept for [`PRESENCE_MIN_GAP`]: the
+    /// same session serving it again sooner waits out the gap (NFX-10 §6.6).
+    left_connects: HashMap<String, Instant>,
     sub_seq: u64,
     next_sub_check: Instant,
     next_refresh: Instant,
@@ -1126,9 +1130,15 @@ impl State {
                 self.waiting
                     .retain(|s| !keys.iter().any(|k| k == s.room.pubkey()));
                 let mut changed = false;
+                let now = Instant::now();
+                self.left_connects
+                    .retain(|_, t| now < *t + PRESENCE_MIN_GAP);
                 for k in &keys {
                     if let Some(r) = self.rooms.remove(k) {
                         changed = true;
+                        if let Some(t) = r.last_connect.filter(|t| now < *t + PRESENCE_MIN_GAP) {
+                            self.left_connects.insert(k.clone(), t);
+                        }
                         if let Ok(ev) = self.session.disconnect(&r.room, unix_now()) {
                             self.publish(&ev);
                         }
@@ -1158,6 +1168,8 @@ impl State {
                 continue;
             }
             let loaded = self.uploader.loaded(&spec.segments);
+            // A room left less than PRESENCE_MIN_GAP ago keeps its last `connect`'s time.
+            let left = self.left_connects.remove(&key);
             // A video served again (a re-seed) keeps its room's books.
             let r = self.rooms.entry(key.clone()).or_insert_with(|| RoomState {
                 room: spec.room,
@@ -1169,7 +1181,7 @@ impl State {
                 seen: SeenIds::default(),
                 limiter: SenderLimiter::default(),
                 backoff: OfferBackoff::default(),
-                last_connect: None,
+                last_connect: left,
                 presence_due: None,
                 video: spec.video.clone(),
             });
