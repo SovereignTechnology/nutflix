@@ -326,7 +326,7 @@ mod tests {
             ),
             (
                 "shape",
-                |r| proto::encode(&Reply::ok(r.id, &"not a hello")).unwrap(),
+                |r| proto::encode(&Reply::ok(r.id, &serde_json::json!({"proto": "x"}))).unwrap(),
                 "another shape",
             ),
             (
