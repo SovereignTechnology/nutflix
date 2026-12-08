@@ -284,7 +284,8 @@ impl State {
             | Call::Lookup(_)
             | Call::Keys
             | Call::KeyCreate
-            | Call::Publish(_) => {}
+            | Call::Publish(_)
+            | Call::PublishStatus(_) => {}
         }
     }
 
@@ -350,6 +351,7 @@ pub fn action(call: &Call) -> &'static str {
         Call::Keys => "Reading the creator keys",
         Call::KeyCreate => "Making a creator key",
         Call::Publish(_) => "Publishing",
+        Call::PublishStatus(_) => "Reading how a publish went",
         Call::Shutdown => "Stopping the node",
     }
 }

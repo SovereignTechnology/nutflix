@@ -317,6 +317,8 @@ impl Fake {
                     relays: 1,
                 })
             }
+            // The fake answers each publish at once and keeps no outcome to read later.
+            Call::PublishStatus(_) => Err(ErrorBody::new(ErrorCode::NotFound)),
             Call::Shutdown => {
                 self.away = true;
                 json(&Done {})
