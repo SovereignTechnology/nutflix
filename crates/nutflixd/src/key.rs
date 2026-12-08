@@ -256,7 +256,11 @@ impl KeyDir {
             return Err(e);
         }
         // The directory entry too, so the key survives a power cut once it is announced.
-        rustix::fs::fsync(&*self.fd).map_err(io)?;
+        // If that fails the key is taken back: an error always means no key was made.
+        if let Err(e) = rustix::fs::fsync(&*self.fd) {
+            let _ = rustix::fs::unlinkat(&*self.fd, format!("{npub}.key"), AtFlags::empty());
+            return Err(io(e));
+        }
         Ok(npub)
     }
 
