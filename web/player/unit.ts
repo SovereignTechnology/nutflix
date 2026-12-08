@@ -107,6 +107,8 @@ import {
   LIMITS,
   OfferBackoff,
   PresenceBook,
+  PRESENCE_MIN_GAP_MS,
+  PresenceClock,
   SeenIds,
   SenderLimiter,
   eventHead,
@@ -917,6 +919,27 @@ throws('nine relays', () => checkRelays(Array.from({ length: 9 }, (_, i) => `wss
   const hi = '0'.repeat(63) + 'b';
   eq('the lower key offers', [offersTo(lo, hi), offersTo(hi, lo)], [true, false]);
   eq('not to itself', offersTo(lo, lo), false);
+}
+{
+  // NFX-10 §6.6: no two connects of a room closer than 10 s (NFX-04 §2), one due sooner waits;
+  // newcomers answered out of turn at most once per 30 s.
+  const c = new PresenceClock(10_000, 30_000);
+  eq('the first connect goes at once', c.wait(1_000), 0);
+  c.sent(1_000);
+  eq('one wanted 4 s later waits the other 6 s', c.wait(5_000), 6_000);
+  eq('at the gap it may go', c.wait(11_000), 0);
+  // A newcomer 1 s after the round: answered, its connect deferred to the gap.
+  eq('the first newcomer is answered', c.answer(2_000), true);
+  eq('its connect waits 9 s', c.wait(2_000), 9_000);
+  eq('another meanwhile is served by the same connect', c.answer(5_000), false);
+  c.sent(11_000);
+  // The 30 s count from when the answer went (11 s), not from when it was decided (2 s).
+  eq('a newcomer 30 s after the decision, 21 s after the send, is not answered', c.answer(32_000), false);
+  eq('one 30 s after the send is', c.answer(41_000), true);
+  c.sent(41_000);
+  eq('a round 2 s after an out-of-turn connect waits 8 s', c.wait(43_000), 8_000);
+  eq('and the next newcomer counts from that send', [c.answer(70_000), c.answer(71_000)], [false, true]);
+  eq('NFX-04 §2: the gap is at least 10 s', PRESENCE_MIN_GAP_MS >= 10_000, true);
 }
 {
   // Presence: newest by created_at wins; a disconnect wins a same-second tie; expiry; bound.
