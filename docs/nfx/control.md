@@ -45,7 +45,7 @@ OpenSSH sets the socket's mode, not the directory's.
 ## 2. Framing
 
 - A frame is a 4-byte big-endian length followed by that many bytes: one JSON object,
-  UTF-8.
+  UTF-8, that names no member twice at any depth. Anything else is not a message.
 - The length is 1 to 262144 (256 KiB). Both ends enforce it before they read the body. A
   frame outside it ends the connection; the node first answers `too_large` with id 0.
 - Requests on a connection are answered one at a time, in the order they arrive. A client
@@ -70,7 +70,8 @@ OpenSSH sets the socket's mode, not the directory's.
 - `params` is an object. A method with no parameters takes `{}` or no `params` at all.
 - A reply has exactly one of `result` and `error`.
 - **The node is strict:** an unknown method is `unknown_method`, and an unknown or
-  missing field, or a value of the wrong type, is `bad_request`.
+  missing field, or a value of the wrong type, is `bad_request`. `null` is never a value
+  of a field: a field is given or left out.
 - **A client is lenient:** it ignores reply fields it does not know, and shows a state it
   does not know as "unknown". This is what lets an older window manage a newer node.
 - The first request on a connection must be `hello`. Anything else: `bad_request`.

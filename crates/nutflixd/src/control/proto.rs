@@ -43,6 +43,10 @@ pub const MAX_LIST_PAGES: usize = MAX_LISTED / LIST_PAGE_MIN;
 pub const LOOKUP_PAGE: usize = 100;
 /// Creator keys a node holds.
 pub const MAX_KEYS: usize = 16;
+/// A `publish` attempt is 16 random bytes, written as this many lowercase hex characters.
+pub const ATTEMPT_HEX: usize = 32;
+/// `publish` outcomes a node keeps for `publish.status`: those of its latest attempts.
+pub const KEPT_ATTEMPTS: usize = 16;
 
 /// Length limits, in characters unless said otherwise.
 pub mod limit {
@@ -123,11 +127,16 @@ pub fn frame_len(header: [u8; 4]) -> Result<usize, FrameError> {
     }
 }
 
-/// `msg` as one frame: the header, then its JSON.
+/// `msg` as one frame: the header, then its JSON. Only an object is a message.
 pub fn encode<T: Serialize>(msg: &T) -> Result<Vec<u8>, FrameError> {
     let body = serde_json::to_vec(msg).map_err(|_| FrameError::Json)?;
     if body.is_empty() {
         return Err(FrameError::Empty);
+    }
+    // serde_json writes no space before a value, and an object, and nothing else, opens
+    // with `{`.
+    if body[0] != b'{' {
+        return Err(FrameError::Json);
     }
     if body.len() > MAX_FRAME {
         return Err(FrameError::TooLarge);
@@ -139,7 +148,8 @@ pub fn encode<T: Serialize>(msg: &T) -> Result<Vec<u8>, FrameError> {
     Ok(frame)
 }
 
-/// A frame's body as a message.
+/// A frame's body as a message: one JSON object that names no member twice, at any depth.
+/// Its shape is checked before `T` reads it, whatever `T` is.
 pub fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T, FrameError> {
     if body.is_empty() {
         return Err(FrameError::Empty);
@@ -147,7 +157,82 @@ pub fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T, FrameError> {
     if body.len() > MAX_FRAME {
         return Err(FrameError::TooLarge);
     }
-    serde_json::from_slice(body).map_err(|_| FrameError::Json)
+    let Strict(value) = serde_json::from_slice(body).map_err(|_| FrameError::Json)?;
+    if !value.is_object() {
+        return Err(FrameError::Json);
+    }
+    serde_json::from_value(value).map_err(|_| FrameError::Json)
+}
+
+/// A JSON value read with every member name checked: serde_json keeps the last of two
+/// members of one name, so `{"id": 1, "id": 2}` would otherwise read as `{"id": 2}`, and
+/// two readers of one frame could each take another value.
+struct Strict(Value);
+
+impl<'de> Deserialize<'de> for Strict {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(StrictVisitor).map(Strict)
+    }
+}
+
+struct StrictVisitor;
+
+impl<'de> serde::de::Visitor<'de> for StrictVisitor {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_bool<E>(self, b: bool) -> Result<Value, E> {
+        Ok(Value::Bool(b))
+    }
+
+    fn visit_i64<E>(self, n: i64) -> Result<Value, E> {
+        Ok(Value::Number(n.into()))
+    }
+
+    fn visit_u64<E>(self, n: u64) -> Result<Value, E> {
+        Ok(Value::Number(n.into()))
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, n: f64) -> Result<Value, E> {
+        serde_json::Number::from_f64(n)
+            .map(Value::Number)
+            .ok_or_else(|| E::custom("not a JSON number"))
+    }
+
+    fn visit_str<E>(self, s: &str) -> Result<Value, E> {
+        Ok(Value::String(s.to_owned()))
+    }
+
+    fn visit_string<E>(self, s: String) -> Result<Value, E> {
+        Ok(Value::String(s))
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let mut items = Vec::new();
+        while let Some(Strict(v)) = seq.next_element()? {
+            items.push(v);
+        }
+        Ok(Value::Array(items))
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let mut members = serde_json::Map::new();
+        while let Some(name) = map.next_key::<String>()? {
+            if members.contains_key(&name) {
+                return Err(serde::de::Error::custom("a member named twice"));
+            }
+            let Strict(v) = map.next_value()?;
+            members.insert(name, v);
+        }
+        Ok(Value::Object(members))
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -193,6 +278,14 @@ fn object<'de, D: serde::Deserializer<'de>, T: DeserializeOwned>(d: D) -> Result
     serde_json::from_value(Value::Object(map)).map_err(serde::de::Error::custom)
 }
 
+/// An optional request field: left out it is `None`, and given it must be a value of its
+/// type. serde would read `null` as left out too; the wire has one spelling of "not given".
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
 impl Request {
     /// The request that makes `call`.
     pub fn new(id: u32, call: &Call) -> Self {
@@ -205,13 +298,33 @@ impl Request {
 }
 
 /// A reply as it travels: exactly one of `result` and `error`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Reply {
     pub id: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<ErrorBody>,
+}
+
+impl<'de> Deserialize<'de> for Reply {
+    /// A member given as `null` is still there: `{"result": {}, "error": null}` has both,
+    /// and [`Reply::into_result`] refuses it. Other members a newer node adds are skipped.
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let mut map = serde_json::Map::<String, Value>::deserialize(d)?;
+        let id = map
+            .remove("id")
+            .ok_or_else(|| D::Error::missing_field("id"))?;
+        let id = u32::deserialize(id).map_err(D::Error::custom)?;
+        let result = map.remove("result");
+        let error = match map.remove("error") {
+            // Not an error body, `null` among them: not this protocol.
+            Some(e) => Some(ErrorBody::deserialize(e).map_err(D::Error::custom)?),
+            None => None,
+        };
+        Ok(Self { id, result, error })
+    }
 }
 
 impl Reply {
@@ -370,6 +483,7 @@ pub enum Call {
     Keys,
     KeyCreate,
     Publish(Publish),
+    PublishStatus(PublishStatus),
     Shutdown,
 }
 
@@ -410,6 +524,7 @@ impl Call {
             Self::Keys => "keys",
             Self::KeyCreate => "key.create",
             Self::Publish(_) => "publish",
+            Self::PublishStatus(_) => "publish.status",
             Self::Shutdown => "shutdown",
         }
     }
@@ -424,7 +539,8 @@ impl Call {
             | Self::Routes(_)
             | Self::SettingsGet
             | Self::Lookup(_)
-            | Self::Keys => Class::Read,
+            | Self::Keys
+            | Self::PublishStatus(_) => Class::Read,
             Self::SettingsSet(_)
             | Self::Add(_)
             | Self::Pause(_)
@@ -448,7 +564,9 @@ impl Call {
             | Self::Resume(_)
             | Self::Remove(_) => Some(cap::LIBRARY),
             Self::Lookup(_) => Some(cap::LOOKUP),
-            Self::Keys | Self::KeyCreate | Self::Publish(_) => Some(cap::PUBLISH),
+            Self::Keys | Self::KeyCreate | Self::Publish(_) | Self::PublishStatus(_) => {
+                Some(cap::PUBLISH)
+            }
             Self::SettingsGet | Self::SettingsSet(_) => Some(cap::SETTINGS),
             Self::Shutdown => Some(cap::SHUTDOWN),
         }
@@ -468,6 +586,7 @@ impl Call {
             Self::Lookup(p) => value_of(p),
             Self::Remove(p) => value_of(p),
             Self::Publish(p) => value_of(p),
+            Self::PublishStatus(p) => value_of(p),
             Self::Status | Self::SettingsGet | Self::Keys | Self::KeyCreate | Self::Shutdown => {
                 value_of(&NoParams {})
             }
@@ -494,6 +613,7 @@ impl Call {
             "keys" => Self::no_params(p, Self::Keys)?,
             "key.create" => Self::no_params(p, Self::KeyCreate)?,
             "publish" => Self::Publish(params_of(p)?),
+            "publish.status" => Self::PublishStatus(params_of(p)?),
             "shutdown" => Self::no_params(p, Self::Shutdown)?,
             _ => return Err(ErrorBody::new(ErrorCode::UnknownMethod)),
         };
@@ -529,11 +649,20 @@ impl Call {
             },
             Self::SettingsSet(p) => p.settings.check(),
             Self::Publish(p) => p.check(),
+            Self::PublishStatus(p) => attempt(&p.attempt),
             Self::Status | Self::SettingsGet | Self::Keys | Self::KeyCreate | Self::Shutdown => {
                 Ok(())
             }
         }
     }
+}
+
+/// A `publish` attempt: 16 bytes in lowercase hex, one spelling of each.
+fn attempt(a: &str) -> Result<(), ErrorBody> {
+    if a.len() != ATTEMPT_HEX || !a.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(ErrorBody::about(ErrorCode::Invalid, "attempt"));
+    }
+    Ok(())
 }
 
 fn chars(field: &'static str, s: &str, min: usize, max: usize) -> Result<(), ErrorBody> {
@@ -623,9 +752,17 @@ pub struct StatusOk {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct List {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub rev: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub cursor: Option<String>,
 }
 
@@ -820,17 +957,33 @@ pub struct SettingsSet {
     pub settings: SettingsPatch,
 }
 
-/// The fields `settings.set` may carry.
+/// The fields `settings.set` may carry. One given as `null` is refused, not left out.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SettingsPatch {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub relays: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub iroh_relays: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub cap_bytes: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub seeding: Option<bool>,
 }
 
@@ -883,7 +1036,11 @@ pub struct SettingsSetOk {
 pub struct Lookup {
     pub npub: String,
     pub namespace: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub cursor: Option<String>,
 }
 
@@ -944,14 +1101,25 @@ pub struct KeyCreateOk {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Publish {
+    /// 16 bytes the client drew at random for this publish, in hex ([`ATTEMPT_HEX`]): the
+    /// name `publish.status` reads its outcome by.
+    pub attempt: String,
     /// The package directory's absolute path.
     pub package: String,
     /// The creator key, by npub.
     pub key: String,
     pub title: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub description: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub alt: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
@@ -959,6 +1127,7 @@ pub struct Publish {
 
 impl Publish {
     fn check(&self) -> Result<(), ErrorBody> {
+        attempt(&self.attempt)?;
         bytes("package", &self.package, limit::PATH)?;
         chars("key", &self.key, 1, limit::NPUB)?;
         chars("title", &self.title, 1, limit::TITLE)?;
@@ -986,6 +1155,28 @@ pub struct PublishOk {
     /// How many relays took the manifest.
     #[serde(default)]
     pub relays: u32,
+}
+
+/// `publish.status`: the outcome of the `publish` sent with this attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublishStatus {
+    pub attempt: String,
+}
+
+/// What `publish.status` answers: still running, or what that `publish` answered, its
+/// result (`a`, `relays`) or its error (`error`, `field`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PublishStatusOk {
+    pub running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub a: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relays: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ErrorCode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
 }
 
 #[cfg(test)]
@@ -1116,6 +1307,7 @@ mod tests {
             "keys",
             "key.create",
             "publish",
+            "publish.status",
             "shutdown",
         ];
         for m in all {
@@ -1172,6 +1364,7 @@ mod tests {
                 "keys" => round_trip::<KeysOk>(n, result),
                 "key.create" => round_trip::<KeyCreateOk>(n, result),
                 "publish" => round_trip::<PublishOk>(n, result),
+                "publish.status" => round_trip::<PublishStatusOk>(n, result),
                 other => panic!("{n}: a reply vector of unknown method {other}"),
             }
         }
@@ -1191,6 +1384,7 @@ mod tests {
             "keys",
             "key.create",
             "publish",
+            "publish.status",
             "shutdown",
             "error",
         ] {
@@ -1254,6 +1448,19 @@ mod tests {
                 ErrorCode::Internal
             );
         }
+        // A member given as `null` is there all the same.
+        for json in [
+            serde_json::json!({"id": 1, "result": {}, "error": null}),
+            serde_json::json!({"id": 1, "error": null}),
+        ] {
+            assert!(serde_json::from_value::<Reply>(json).is_err());
+        }
+        let reply: Reply =
+            serde_json::from_value(serde_json::json!({"id": 1, "result": null})).unwrap();
+        assert_eq!(
+            reply.into_result::<Done>().unwrap_err().code,
+            ErrorCode::Internal
+        );
         // A result of another shape too.
         let reply = Reply::ok(1, &serde_json::json!({"keys": 7}));
         assert_eq!(
@@ -1283,6 +1490,34 @@ mod tests {
         assert_eq!(decode::<Request>(b"[1,2]"), Err(FrameError::Json));
         assert_eq!(decode::<Request>(b"[1,\"status\"]"), Err(FrameError::Json));
         assert_eq!(decode::<Request>(b"{\"id\":1}"), Err(FrameError::Json));
+        // Only an object is a message, whatever type reads it.
+        for body in [&b"[]"[..], b"7", b"\"x\"", b"null"] {
+            assert_eq!(decode::<Value>(body), Err(FrameError::Json));
+        }
+        assert_eq!(decode::<Value>(b" \n{}"), Ok(serde_json::json!({})));
+        for msg in [
+            serde_json::json!([]),
+            serde_json::json!(7),
+            serde_json::json!("x"),
+            Value::Null,
+        ] {
+            assert_eq!(encode(&msg), Err(FrameError::Json));
+        }
+        // A member named twice is refused at any depth, not read as the last one.
+        for body in [
+            &br#"{"id":"wrong","id":7,"method":"status"}"#[..],
+            br#"{"id":7,"method":"add","params":{"a":"x","a":"y"}}"#,
+            br#"{"id":7,"method":"settings.set","params":{"settings":{"seeding":true,"seeding":false}}}"#,
+            br#"{"id":7,"method":"add","params":{"a":"x","list":[{"k":1,"k":2}]}}"#,
+        ] {
+            assert_eq!(decode::<Request>(body), Err(FrameError::Json));
+            assert_eq!(decode::<Value>(body), Err(FrameError::Json));
+        }
+        let strict: Request = decode(br#"{"id":7,"method":"add","params":{"a":"x"}}"#).unwrap();
+        assert_eq!(
+            Call::parse(strict).unwrap(),
+            Call::Add(VideoRef { a: "x".into() })
+        );
         assert_eq!(
             decode::<Request>(&vec![b' '; MAX_FRAME + 1]),
             Err(FrameError::TooLarge)
@@ -1293,6 +1528,7 @@ mod tests {
     fn lengths_count_characters_and_never_walk_a_huge_value() {
         let title = |s: String| {
             Call::Publish(Publish {
+                attempt: "0".repeat(ATTEMPT_HEX),
                 package: "/p".into(),
                 key: "npub1x".into(),
                 title: s,
@@ -1325,8 +1561,11 @@ mod tests {
             serde_json::json!({"id": 1, "method": "add", "params": {"a": secret, "x": secret}}),
             serde_json::json!({"id": 1, "method": "lookup",
                 "params": {"npub": secret.repeat(40), "namespace": "nfx:testnet:1"}}),
-            serde_json::json!({"id": 1, "method": "publish", "params": {"package": "/p",
-                "key": "npub1x", "title": secret.repeat(40)}}),
+            serde_json::json!({"id": 1, "method": "publish", "params": {"attempt": "0".repeat(ATTEMPT_HEX),
+                "package": "/p", "key": "npub1x", "title": secret.repeat(40)}}),
+            serde_json::json!({"id": 1, "method": "publish", "params": {"attempt": secret,
+                "package": "/p", "key": "npub1x", "title": "t"}}),
+            serde_json::json!({"id": 1, "method": "publish.status", "params": {"attempt": secret}}),
         ];
         for json in cases {
             let request: Request = serde_json::from_value(json).unwrap();
