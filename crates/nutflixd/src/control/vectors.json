@@ -181,7 +181,7 @@
         "params": {
           "npub": "npub14w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w4scf6zts",
           "namespace": "nfx:testnet:1",
-          "cursor": "1795700000:sintel"
+          "cursor": "1795700000:sintel-film"
         }
       }
     },
@@ -407,21 +407,7 @@
           "cap_bytes": 107374182400,
           "videos": [
             {
-              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:big-buck-bunny",
-              "title": "Big Buck Bunny",
-              "state": "seeding",
-              "paused": false,
-              "reasons": [
-                "downloaded"
-              ],
-              "size": 276134947,
-              "held": 276134947,
-              "received": 276134947,
-              "seeders": 3,
-              "added_at": 1795800000
-            },
-            {
-              "a": "38504:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd:nfx:testnet:1:sintel",
+              "a": "38504:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd:nfx:testnet:1:sintel-film",
               "title": "",
               "state": "failed",
               "detail": "no seeder answered in time",
@@ -435,13 +421,27 @@
               "received": 0,
               "seeders": 0,
               "added_at": 1795800100
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:big-buck-bunny",
+              "title": "Big Buck Bunny",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800000
             }
           ]
         }
       }
     },
     {
-      "name": "list, a page with more after it",
+      "name": "list, a full page with more after it",
       "of": "list",
       "json": {
         "id": 8,
@@ -462,7 +462,847 @@
               "held": 276134947,
               "received": 276134947,
               "seeders": 3,
+              "added_at": 1795800100
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-99",
+              "title": "Video 99",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800099
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-98",
+              "title": "Video 98",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800098
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-97",
+              "title": "Video 97",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800097
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-96",
+              "title": "Video 96",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800096
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-95",
+              "title": "Video 95",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800095
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-94",
+              "title": "Video 94",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800094
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-93",
+              "title": "Video 93",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800093
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-92",
+              "title": "Video 92",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800092
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-91",
+              "title": "Video 91",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800091
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-90",
+              "title": "Video 90",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800090
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-89",
+              "title": "Video 89",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800089
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-88",
+              "title": "Video 88",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800088
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-87",
+              "title": "Video 87",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800087
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-86",
+              "title": "Video 86",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800086
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-85",
+              "title": "Video 85",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800085
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-84",
+              "title": "Video 84",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800084
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-83",
+              "title": "Video 83",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800083
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-82",
+              "title": "Video 82",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800082
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-81",
+              "title": "Video 81",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800081
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-80",
+              "title": "Video 80",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800080
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-79",
+              "title": "Video 79",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800079
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-78",
+              "title": "Video 78",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800078
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-77",
+              "title": "Video 77",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800077
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-76",
+              "title": "Video 76",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800076
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-75",
+              "title": "Video 75",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800075
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-74",
+              "title": "Video 74",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800074
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-73",
+              "title": "Video 73",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800073
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-72",
+              "title": "Video 72",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800072
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-71",
+              "title": "Video 71",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800071
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-70",
+              "title": "Video 70",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800070
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-69",
+              "title": "Video 69",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800069
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-68",
+              "title": "Video 68",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800068
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-67",
+              "title": "Video 67",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800067
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-66",
+              "title": "Video 66",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800066
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-65",
+              "title": "Video 65",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800065
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-64",
+              "title": "Video 64",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800064
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-63",
+              "title": "Video 63",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800063
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-62",
+              "title": "Video 62",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800062
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-61",
+              "title": "Video 61",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800061
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-60",
+              "title": "Video 60",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800060
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-59",
+              "title": "Video 59",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800059
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-58",
+              "title": "Video 58",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800058
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-57",
+              "title": "Video 57",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800057
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-56",
+              "title": "Video 56",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800056
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-55",
+              "title": "Video 55",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800055
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-54",
+              "title": "Video 54",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800054
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-53",
+              "title": "Video 53",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800053
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-52",
+              "title": "Video 52",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800052
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-51",
+              "title": "Video 51",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800051
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-50",
+              "title": "Video 50",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800050
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-49",
+              "title": "Video 49",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800049
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-48",
+              "title": "Video 48",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800048
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-47",
+              "title": "Video 47",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800047
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-46",
+              "title": "Video 46",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800046
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-45",
+              "title": "Video 45",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800045
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-44",
+              "title": "Video 44",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800044
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-43",
+              "title": "Video 43",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800043
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-42",
+              "title": "Video 42",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800042
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-41",
+              "title": "Video 41",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
               "added_at": 1795800041
+            },
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-40",
+              "title": "Video 40",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795800040
             },
             {
               "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:video-39",
@@ -1016,7 +1856,7 @@
       }
     },
     {
-      "name": "list, empty and truncated flags",
+      "name": "list, empty",
       "of": "list",
       "json": {
         "id": 1,
@@ -1024,7 +1864,35 @@
           "rev": 1,
           "held_bytes": 0,
           "cap_bytes": 21474836480,
-          "videos": [],
+          "videos": []
+        }
+      }
+    },
+    {
+      "name": "list, the last page of a node holding more than 1000: it lists the 1000th, earlier pages listed 999",
+      "of": "list",
+      "json": {
+        "id": 11,
+        "result": {
+          "rev": 42,
+          "held_bytes": 48318382080,
+          "cap_bytes": 107374182400,
+          "videos": [
+            {
+              "a": "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:oldest-kept",
+              "title": "Oldest kept",
+              "state": "seeding",
+              "paused": false,
+              "reasons": [
+                "downloaded"
+              ],
+              "size": 276134947,
+              "held": 276134947,
+              "received": 276134947,
+              "seeders": 3,
+              "added_at": 1795700000
+            }
+          ],
           "truncated": true
         }
       }
