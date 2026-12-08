@@ -308,16 +308,23 @@ pub struct Reply {
 }
 
 impl<'de> Deserialize<'de> for Reply {
-    /// A member given as `null` is still there: `{"result": {}, "error": null}` has both,
-    /// and [`Reply::into_result`] refuses it. Other members a newer node adds are skipped.
+    /// Only from an object that names no member twice, as [`decode`] reads a frame. A
+    /// `result` or `error` given as `null` is not this protocol: neither is ever `null`, so
+    /// `{"result": {}, "error": null}` is refused, not read as a result. Other members a
+    /// newer node adds are skipped.
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         use serde::de::Error;
-        let mut map = serde_json::Map::<String, Value>::deserialize(d)?;
+        let Strict(Value::Object(mut map)) = Strict::deserialize(d)? else {
+            return Err(D::Error::custom("a reply is an object"));
+        };
         let id = map
             .remove("id")
             .ok_or_else(|| D::Error::missing_field("id"))?;
         let id = u32::deserialize(id).map_err(D::Error::custom)?;
-        let result = map.remove("result");
+        let result = match map.remove("result") {
+            Some(Value::Null) => return Err(D::Error::custom("a result is never null")),
+            r => r,
+        };
         let error = match map.remove("error") {
             // Not an error body, `null` among them: not this protocol.
             Some(e) => Some(ErrorBody::deserialize(e).map_err(D::Error::custom)?),
@@ -328,15 +335,16 @@ impl<'de> Deserialize<'de> for Reply {
 }
 
 impl Reply {
-    /// A reply carrying `result`.
+    /// A reply carrying `result`. A result that writes as `null` is never sent (the far
+    /// end refuses it): the reply is [`ErrorCode::Internal`] instead.
     pub fn ok<T: Serialize>(id: u32, result: &T) -> Self {
         match serde_json::to_value(result) {
-            Ok(v) => Self {
+            Ok(v) if !v.is_null() => Self {
                 id,
                 result: Some(v),
                 error: None,
             },
-            Err(_) => Self::err(id, ErrorCode::Internal),
+            _ => Self::err(id, ErrorCode::Internal),
         }
     }
 
@@ -1448,19 +1456,29 @@ mod tests {
                 ErrorCode::Internal
             );
         }
-        // A member given as `null` is there all the same.
+        // A member given as `null` is not this protocol either, whatever type would read it.
         for json in [
             serde_json::json!({"id": 1, "result": {}, "error": null}),
             serde_json::json!({"id": 1, "error": null}),
+            serde_json::json!({"id": 1, "result": null}),
+            serde_json::json!({"id": 1, "result": null, "error": {"code": "internal"}}),
         ] {
             assert!(serde_json::from_value::<Reply>(json).is_err());
         }
-        let reply: Reply =
-            serde_json::from_value(serde_json::json!({"id": 1, "result": null})).unwrap();
+        // Nor is a reply naming a member twice, read by serde_json without `decode`.
+        for text in [
+            r#"{"id":1,"id":2,"result":{}}"#,
+            r#"{"id":1,"result":{"keys":[],"keys":["npub1x"]}}"#,
+        ] {
+            assert!(serde_json::from_str::<Reply>(text).is_err(), "{text}");
+            assert_eq!(decode::<Reply>(text.as_bytes()), Err(FrameError::Json));
+        }
         assert_eq!(
-            reply.into_result::<Done>().unwrap_err().code,
-            ErrorCode::Internal
+            Reply::ok(1, &()).error.map(|e| e.code),
+            Some(ErrorCode::Internal)
         );
+        let reply: Reply = serde_json::from_str(r#"{"id":1,"result":{},"trace":1}"#).unwrap();
+        assert_eq!(reply.into_result::<Done>(), Ok(Done {}));
         // A result of another shape too.
         let reply = Reply::ok(1, &serde_json::json!({"keys": 7}));
         assert_eq!(
@@ -1553,8 +1571,9 @@ mod tests {
 
     #[test]
     fn an_error_never_carries_what_was_sent() {
-        // The shape of a secret key, not one.
-        let secret = format!("nsec1{}", "q".repeat(58));
+        // A secret key as a client could paste one: 32 bytes of one value in hex, test key
+        // material, not a key.
+        let secret = "09".repeat(32);
         let secret = secret.as_str();
         let cases = [
             serde_json::json!({"id": 1, "method": secret}),
@@ -1571,7 +1590,7 @@ mod tests {
             let request: Request = serde_json::from_value(json).unwrap();
             let e = Call::parse(request).unwrap_err();
             let text = serde_json::to_string(&Reply::err_with(1, e)).unwrap();
-            assert!(!text.contains("nsec1"), "{text}");
+            assert!(!text.contains(secret), "{text}");
         }
     }
 }
