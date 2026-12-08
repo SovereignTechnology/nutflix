@@ -68,7 +68,9 @@ OpenSSH sets the socket's mode, not the directory's.
 
 - `id` is an unsigned 32-bit number the client picks; the reply repeats it.
 - `params` is an object. A method with no parameters takes `{}` or no `params` at all.
-- A reply has exactly one of `result` and `error`.
+- A reply has exactly one of `result` and `error`, and each is an object. So is every
+  record inside a result (a video in `list`, a peer in `sources`): a list of a record's
+  fields in order is not this protocol, from either end.
 - **The node is strict:** an unknown method is `unknown_method`, and an unknown or
   missing field, or a value of the wrong type, is `bad_request`. `null` is never a value
   of a field: a field is given or left out.
@@ -269,8 +271,9 @@ The node asks its relays for that creator's manifests in that namespace, verifie
 - A page holds at most 100 videos, and fewer when one more would take the reply past the
   frame limit (§2), as in `list`; `next` is absent on the last page. `title` is at most
   200 characters; the node caps it.
-- Only an npub is accepted. Hex is refused: a pasted secret key would pass for a public
-  key and go out to relays as a filter. An nsec is refused as one.
+- Only an npub is accepted: `npub1` and 58 characters of the bech32 alphabet, lowercase.
+  Hex is refused: a pasted secret key would pass for a public key and go out to relays as
+  a filter. An nsec is refused as one. Anything else: `invalid`, field `npub`.
 - This tells the node's relays which creator the user asked about, as watching does.
 
 ### 4.7 `add`, `pause`, `resume` (change)
@@ -331,8 +334,9 @@ terminal can still delete them.)
   `unavailable`, and nothing is kept. The node runs one `publish` at a time; a second
   while one runs: `conflict`.
 
-  `title` 1 to 200 characters; `description` at most 10000; `alt` at most 1000; at most
-  16 tags of at most 64 characters.
+  `key` is an npub, as in `lookup` (§4.6); hex is refused. `title` 1 to 200 characters;
+  `description` at most 10000; `alt` at most 1000; at most 16 tags of at most 64
+  characters.
 
   Withdrawing a video (NFX-02 §6) is not on the socket: `nutflixd delete` on a terminal.
 
@@ -345,7 +349,10 @@ terminal can still delete them.)
 ```
 
   `a` and `relays` are what the `publish` replied; `error` and `field` are the error it
-  answered. The node keeps the outcomes of its last 16 attempts until it stops. An attempt
+  answered. A reply is exactly one of these three forms: running with nothing else, both
+  `a` and `relays` with no error, or `error` (with `field` where there is one) with
+  neither of the others. A client refuses any other mix, as it refuses a reply of the
+  wrong shape. The node keeps the outcomes of its last 16 attempts until it stops. An attempt
   it does not hold (one it never started, one older than those 16, or one from before the
   node restarted): `not_found`. A client that lost a `publish` reply asks at most once a
   second until `running` is false. On `not_found` it tells its user the outcome is not

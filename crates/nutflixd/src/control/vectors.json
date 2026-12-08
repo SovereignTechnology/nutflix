@@ -2091,6 +2091,60 @@
           "cursor": null
         }
       }
+    },
+    {
+      "name": "lookup with a hex key",
+      "code": "invalid",
+      "field": "npub",
+      "json": {
+        "id": 1,
+        "method": "lookup",
+        "params": {
+          "npub": "abababababababababababababababababababababababababababababababab",
+          "namespace": "nfx:testnet:1"
+        }
+      }
+    },
+    {
+      "name": "lookup with a short npub",
+      "code": "invalid",
+      "field": "npub",
+      "json": {
+        "id": 1,
+        "method": "lookup",
+        "params": {
+          "npub": "npub1x",
+          "namespace": "nfx:testnet:1"
+        }
+      }
+    },
+    {
+      "name": "lookup with an npub in capitals",
+      "code": "invalid",
+      "field": "npub",
+      "json": {
+        "id": 1,
+        "method": "lookup",
+        "params": {
+          "npub": "NPUB14W46H2AT4W46H2AT4W46H2AT4W46H2AT4W46H2AT4W46H2AT4W4SCF6ZTS",
+          "namespace": "nfx:testnet:1"
+        }
+      }
+    },
+    {
+      "name": "publish with a hex key",
+      "code": "invalid",
+      "field": "key",
+      "json": {
+        "id": 1,
+        "method": "publish",
+        "params": {
+          "attempt": "00112233445566778899aabbccddeeff",
+          "package": "/home/me/videos/bunny.pkg",
+          "key": "abababababababababababababababababababababababababababababababab",
+          "title": "Big Buck Bunny"
+        }
+      }
     }
   ]
 }
