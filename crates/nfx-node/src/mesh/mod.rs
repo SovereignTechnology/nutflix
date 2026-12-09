@@ -125,7 +125,8 @@ pub const MAX_PEERS: usize = 16;
 pub const MAX_PEERS_LIMIT: usize = crate::bridge::MAX_PEERS_LIMIT;
 /// Connections in one room (or `max_peers`, when that is smaller).
 pub const MAX_PEERS_PER_ROOM: usize = 16;
-/// Rooms joined at most: renditions held beyond this join none. Video rooms count.
+/// Rooms joined at most: renditions held beyond this join none. Video rooms count, and one
+/// beyond this waits until a room is left.
 pub const MAX_ROOMS: usize = 256;
 /// Video-room connections at once (NFX-10 §6.9): a quarter of [`MeshConfig::max_peers`],
 /// and at least this.
@@ -342,6 +343,10 @@ struct RoomSpec {
     /// The video's address without its creator: the fallback scopes beacons by it.
     video: String,
     kind: RoomKind,
+    /// The manifest it is joined for (`38504:<creator>:<namespace>:<video-id>`). A stream room's
+    /// ID names no creator (§2), so two creators' videos of one video-id and rendition id share
+    /// one: it stays while a manifest that needs it is served.
+    owner: String,
 }
 
 /// A stream room (§6.1), or a video room (§6.9) with its manifest's address.
@@ -353,8 +358,12 @@ enum RoomKind {
 
 enum Control {
     Serve(Vec<RoomSpec>),
-    /// Leave these rooms, and stop reading the beacons of this video (`<namespace>:<id>`).
-    Forget(Vec<String>, String),
+    /// This manifest no longer needs these stream rooms: leave each that no other served
+    /// manifest needs, and stop reading the manifest's beacons.
+    Forget {
+        manifest_a: String,
+        keys: Vec<String>,
+    },
     /// Read this manifest's beacons for `stun` endpoints.
     Beacons(String),
     /// Serve this hash list's start-up files (by its root) in the manifest's video room and
@@ -550,6 +559,7 @@ impl Mesh {
             rooms: HashMap::new(),
             waiting: Vec::new(),
             files: HashMap::new(),
+            holdings: HashMap::new(),
             subs: Vec::new(),
             replaced_on: HashSet::new(),
             left_connects: HashMap::new(),
@@ -612,16 +622,23 @@ impl Mesh {
         !self.task.is_finished()
     }
 
-    /// Join the rooms of a verified hash list: one per rendition whose VOD playlist is in
-    /// `store`, of the renditions `only` names (every one when `None`). Returns the rendition
-    /// ids joined (once candidates are gathered).
+    /// Join the rooms of a verified hash list, for its manifest `manifest_a`
+    /// (`38504:<creator>:<namespace>:<video-id>`, naming the list's video): one per rendition
+    /// whose VOD playlist is in `store`, of the renditions `only` names (every one when `None`).
+    /// Returns the rendition ids joined (once candidates are gathered).
     pub async fn serve(
         &self,
+        manifest_a: &str,
         list: &HashList,
         store: &dyn ContentStore,
         only: Option<&[String]>,
     ) -> Result<Vec<String>> {
         let video = VideoAddr::parse(&list.video)?;
+        if nfx_proto::beacon::parse_a_tag(manifest_a)?.1 != video {
+            return Err(NodeError::Collection(format!(
+                "{manifest_a} is not a manifest of {video}"
+            )));
+        }
         let mut specs = Vec::new();
         let mut ids = Vec::new();
         for (id, segments) in crate::rtc_serve::vod_renditions(list, store, only) {
@@ -630,6 +647,7 @@ impl Mesh {
                 segments,
                 video: video.to_string(),
                 kind: RoomKind::Stream,
+                owner: manifest_a.to_owned(),
             });
             ids.push(id);
         }
@@ -640,10 +658,14 @@ impl Mesh {
         Ok(ids)
     }
 
-    /// Leave a video's rooms (its creator deleted it) and drop their connections.
-    pub async fn forget(&self, list: &HashList) -> Result<()> {
+    /// Leave the rooms of `manifest_a`'s hash list `list` (its creator deleted it) and drop
+    /// their connections, and stop reading its beacons. A stream room that another manifest
+    /// served with [`Mesh::serve`] also needs stays (two creators' videos of one video-id share
+    /// the rooms of the rendition ids they share, §2), serving that one's segments; and so does
+    /// that manifest's video room.
+    pub async fn forget(&self, manifest_a: &str, list: &HashList) -> Result<()> {
         let video = VideoAddr::parse(&list.video)?;
-        let rooms = list
+        let keys = list
             .renditions
             .iter()
             .map(|r| {
@@ -653,7 +675,10 @@ impl Mesh {
             })
             .collect();
         self.control
-            .send(Control::Forget(rooms, video.to_string()))
+            .send(Control::Forget {
+                manifest_a: manifest_a.to_owned(),
+                keys,
+            })
             .await
             .map_err(|_| NodeError::Transport("the mesh stopped".into()))
     }
@@ -688,7 +713,7 @@ impl Mesh {
     /// `38504:<creator>:<namespace>:<video-id>`) on the mesh's relays (NFX-10 §1): those of
     /// the creator's own beacon are asked beside the configured servers, and any seeder's may
     /// be asked by the fallback. Nothing when [`MeshConfig::stun_from_nostr`] is off.
-    /// [`Mesh::forget`] of the video stops it.
+    /// [`Mesh::forget`] of the manifest stops it.
     pub async fn stun_from_beacons_of(&self, manifest_a: &str) -> Result<()> {
         nfx_proto::beacon::parse_a_tag(manifest_a)?;
         self.control
@@ -909,6 +934,9 @@ struct RoomState {
     /// What this room's file channels may serve: the hash lists of its video (a video room:
     /// of its manifest only).
     files: VideoFiles,
+    /// A stream room's manifests, each with its rendition's segments, the one served last
+    /// last: the swarm serves its segments. The room is left when the last one is forgotten.
+    owners: Vec<(String, Vec<String>)>,
 }
 
 /// What the file channels of a stream room of `video` (`<namespace>:<video-id>`) may serve,
@@ -958,6 +986,9 @@ struct State {
     waiting: Vec<RoomSpec>,
     /// The hash lists whose start-up files are served, by manifest address.
     files: HashMap<String, VideoFiles>,
+    /// What the store holds of each served hash list's renditions, by root: counted when it is
+    /// served and at each refresh, never while a channel is pumped (`have`, NFX-10 §6.10).
+    holdings: HashMap<String, file_serve::Holdings>,
     /// Our subscriptions, each with its filter.
     subs: Vec<(ns::SubscriptionId, ns::Filter)>,
     /// Relays that held every subscription when [`State::resubscribe`] replaced them: they lack
@@ -1222,10 +1253,18 @@ impl State {
                 list,
             } => {
                 let video = list.video.clone();
+                // What the store holds of its renditions, counted here and at each refresh, so
+                // answering `list` costs a channel no look per segment (§6.10).
+                let mut held = file_serve::Holdings::new(&list);
+                let have = held.count(&*self.uploader.store);
+                self.holdings.insert(root.clone(), held);
                 self.files
                     .entry(manifest_a.clone())
                     .or_default()
-                    .insert(root, list);
+                    .insert(root.clone(), list);
+                for f in self.files.values_mut() {
+                    f.set_have(&root, &have);
+                }
                 let kind = RoomKind::Video {
                     manifest_a: manifest_a.clone(),
                 };
@@ -1237,6 +1276,7 @@ impl State {
                         segments: Vec::new(),
                         video,
                         kind,
+                        owner: manifest_a,
                     });
                 }
                 self.refresh_files();
@@ -1246,6 +1286,9 @@ impl State {
             }
             Control::ForgetFiles(manifest_a) => {
                 self.files.remove(&manifest_a);
+                self.holdings
+                    .retain(|root, _| self.files.values().any(|f| f.has_list(root)));
+                // Its video room, or the spec of one still waiting for a slot.
                 let kind = RoomKind::Video { manifest_a };
                 self.waiting.retain(|w| w.kind != kind);
                 let keys: Vec<String> = self
@@ -1254,22 +1297,45 @@ impl State {
                     .filter(|(_, r)| r.kind == kind)
                     .map(|(k, _)| k.clone())
                     .collect();
-                if self.leave(&keys) {
+                let left = self.leave(&keys);
+                self.refresh_files();
+                // A slot freed: a video room waiting for one joins now (§6.9).
+                let joined = left && self.gathered && self.join_waiting().await;
+                if left && !joined {
                     self.resubscribe().await;
                 }
-                self.refresh_files();
             }
-            Control::Forget(keys, video) => {
+            Control::Forget { manifest_a, keys } => {
                 if let Some(n) = &mut self.nostr_stun {
-                    // `38504:<creator>:<video>`: the watched addresses of that video.
-                    n.watched
-                        .retain(|a| a.splitn(3, ':').nth(2) != Some(video.as_str()));
-                    n.named
-                        .retain(|(_, a), _| a.splitn(3, ':').nth(2) != Some(video.as_str()));
+                    n.watched.remove(&manifest_a);
+                    n.named.retain(|(_, a), _| *a != manifest_a);
                 }
-                self.waiting
-                    .retain(|s| !keys.iter().any(|k| k == s.room.pubkey()));
-                let mut changed = self.leave(&keys);
+                // Its stream rooms, each left once no served manifest needs it: two creators'
+                // videos of one video-id share the stream rooms of the rendition ids they share
+                // (§2), and the other's stays served there, with its own segments.
+                self.waiting.retain(|s| {
+                    s.owner != manifest_a || !keys.iter().any(|k| k == s.room.pubkey())
+                });
+                let (mut gone, mut switched) = (Vec::new(), Vec::new());
+                for k in &keys {
+                    let Some(r) = self.rooms.get_mut(k) else {
+                        continue;
+                    };
+                    let serving = r.owners.last().is_some_and(|(a, _)| *a == manifest_a);
+                    r.owners.retain(|(a, _)| *a != manifest_a);
+                    match r.owners.last() {
+                        None => gone.push(k.clone()),
+                        Some((_, segments)) if serving => {
+                            let segments = segments.clone();
+                            let loaded = self.uploader.loaded(&segments);
+                            r.swarm = Swarm { segments, loaded };
+                            switched.push(k.clone());
+                        }
+                        Some(_) => {}
+                    }
+                }
+                let mut changed = self.leave(&gone);
+                self.announce(&switched);
                 // A video room stays only while a stream room of its video does (§6.9).
                 let orphans: Vec<String> = self
                     .rooms
@@ -1285,11 +1351,14 @@ impl State {
                     .collect();
                 changed |= self.leave(&orphans);
                 self.refresh_files();
-                if changed {
+                // A slot freed: a video room waiting for one joins now, beside a stream room
+                // of its video (§6.9).
+                let joined = changed && self.gathered && self.join_waiting().await;
+                if changed && !joined {
                     self.resubscribe().await;
                 }
                 self.resubscribe_stun().await;
-                // What the video's beacons named counts no longer.
+                // What the manifest's beacons named counts no longer.
                 self.select_stun(Instant::now(), true);
             }
             Control::Shutdown(_) => {}
@@ -1359,23 +1428,31 @@ impl State {
         conn
     }
 
-    /// Join the rooms waiting for candidates: subscribe, then announce presence in each.
-    async fn join_waiting(&mut self) {
+    /// Join the rooms waiting for candidates: subscribe, then announce presence in each. A
+    /// stream room past [`MAX_ROOMS`] joins none; a video room that has no slot, or no stream
+    /// room of its video beside it yet, keeps waiting, and is tried again when a room is left
+    /// or another joins (§6.9). Whether one was joined (then it has resubscribed).
+    async fn join_waiting(&mut self) -> bool {
         let mut joined = Vec::new();
+        let mut later = Vec::new();
         let mut specs = std::mem::take(&mut self.waiting);
         // Stream rooms first: a video room is joined only beside one of its video's (§6.9).
         specs.sort_by_key(|s| s.kind != RoomKind::Stream);
         for spec in specs {
             let key = spec.room.pubkey().to_owned();
-            if self.rooms.len() >= MAX_ROOMS && !self.rooms.contains_key(&key) {
+            let stream = spec.kind == RoomKind::Stream;
+            let full = self.rooms.len() >= MAX_ROOMS && !self.rooms.contains_key(&key);
+            if full && stream {
                 continue;
             }
-            if spec.kind != RoomKind::Stream
-                && !self
-                    .rooms
-                    .values()
-                    .any(|r| r.kind == RoomKind::Stream && r.video == spec.video)
+            if full
+                || (!stream
+                    && !self
+                        .rooms
+                        .values()
+                        .any(|r| r.kind == RoomKind::Stream && r.video == spec.video))
             {
+                later.push(spec);
                 continue;
             }
             let loaded = self.uploader.loaded(&spec.segments);
@@ -1397,33 +1474,26 @@ impl State {
                 video: spec.video.clone(),
                 kind: spec.kind.clone(),
                 files: VideoFiles::default(),
+                owners: Vec::new(),
             });
+            if stream {
+                // The manifest served last: the swarm serves its segments.
+                r.owners.retain(|(a, _)| *a != spec.owner);
+                r.owners.push((spec.owner, spec.segments.clone()));
+            }
             r.swarm = Swarm {
                 segments: spec.segments,
                 loaded,
             };
             joined.push(key);
         }
+        self.waiting.extend(later);
         if joined.is_empty() {
-            return;
+            return false;
         }
         self.refresh_files();
         // Peers already connected in a room that grew hear its new state.
-        for l in self
-            .links
-            .iter_mut()
-            .filter(|l| l.opened && l.conn.channel.is_some())
-        {
-            if let Some(r) = self.rooms.get(&l.conn.swarm)
-                && joined.contains(&l.conn.swarm)
-            {
-                let announcement = crate::p2pml::Command::Announcement {
-                    loaded: announceable(&r.swarm.loaded),
-                    loading: vec![],
-                };
-                queue(&mut l.conn, None, &announcement);
-            }
-        }
+        self.announce(&joined);
         self.resubscribe().await;
         self.resubscribe_stun().await;
         let now = unix_now();
@@ -1434,6 +1504,27 @@ impl State {
                 && let Ok(ev) = self.session.connect(&r.room, now)
             {
                 self.publish(&ev);
+            }
+        }
+        true
+    }
+
+    /// Tell the peers connected in these rooms what each serves now: an announcement replaces
+    /// the last one a peer heard.
+    fn announce(&mut self, keys: &[String]) {
+        for l in self
+            .links
+            .iter_mut()
+            .filter(|l| l.opened && l.conn.channel.is_some())
+        {
+            if let Some(r) = self.rooms.get(&l.conn.swarm)
+                && keys.contains(&l.conn.swarm)
+            {
+                let announcement = crate::p2pml::Command::Announcement {
+                    loaded: announceable(&r.swarm.loaded),
+                    loading: vec![],
+                };
+                queue(&mut l.conn, None, &announcement);
             }
         }
     }
@@ -1925,6 +2016,7 @@ impl State {
         if now >= self.next_refresh {
             self.next_refresh = now + REFRESH_EVERY;
             self.refresh_loaded();
+            self.refresh_haves();
         }
         self.check_subscriptions().await;
         self.publish_status();
@@ -1951,6 +2043,24 @@ impl State {
                 queue(&mut l.conn, None, &announcement);
             }
             r.swarm.loaded = loaded;
+        }
+    }
+
+    /// Count again what the store holds of the served hash lists' renditions (the init and the
+    /// segments not found yet: [`file_serve::Holdings`]), and give every room the `have` it
+    /// answers `list` with now. Here, not when a channel asks: a `list` costs no look per
+    /// segment, however often it comes.
+    fn refresh_haves(&mut self) {
+        let store = &*self.uploader.store;
+        let mut changed = false;
+        for (root, held) in &mut self.holdings {
+            let have = held.count(store);
+            for f in self.files.values_mut() {
+                changed |= f.set_have(root, &have);
+            }
+        }
+        if changed {
+            self.refresh_files();
         }
     }
 

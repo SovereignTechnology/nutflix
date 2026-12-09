@@ -407,8 +407,12 @@ async function startByAddress(a: string, relays: string[], hint: string | null):
         } catch (e) {
           log(e instanceof Error ? e.message : String(e));
           // A refusal of the page's own options holds for every origin: give up. So does any
-          // failure under peers-only, which asks no origin: another one changes nothing.
-          if (e instanceof RangeError || e instanceof TypeError || common.segmentSource === 'peers-only') throw e;
+          // failure under peers-only with the file channel (Nostr signaling, NFX-10 §7.3), which
+          // asks no origin for anything: another one changes nothing. Without the file channel a
+          // session takes its start-up files over HTTPS whatever its source, so the next origin
+          // a beacon names may still serve them.
+          const fileChannel = nostrRelays.length > 0;
+          if (e instanceof RangeError || e instanceof TypeError || (common.segmentSource === 'peers-only' && fileChannel)) throw e;
           continue;
         }
       }

@@ -1384,6 +1384,35 @@ async function tierChecks(): Promise<void> {
     eq('tiers: HTTP on, a declined role: fetched', [r2.done()?.source, asked.length], ['https://o.test', 1]);
   }
   {
+    // Where a start-up file's bytes came from is where its first copy that verified came from
+    // (NFX-10 §6.10 "Which levels": a rendition is the peers' once its playlist and init have
+    // verified from a peer). A provider that keeps what HTTPS delivered answers it again under its
+    // own name, and those bytes still came over HTTPS.
+    const c = new Clock();
+    const asked: string[] = [];
+    let held: Uint8Array | null = null;
+    const keeps: FileProvider = {
+      name: 'file-channel:',
+      deadlineMs: 500,
+      get: async () => held,
+      delivered: (_w, b) => {
+        held = b;
+      },
+    };
+    const { src } = setup([keeps], ['https://o.test'], c, asked);
+    const one = settle(src.get(initPath, okInit));
+    await c.advance(1_000);
+    const two = settle(src.get(initPath, okInit));
+    await c.advance(1_000);
+    eq('tiers: HTTPS first, then the provider answers its copy', [one.done()?.source, two.done()?.source, asked.length], ['https://o.test', 'file-channel:', 1]);
+    eq('tiers: those bytes came over HTTPS all the same', src.fromProvider(initPath), false);
+    // A peer's bytes first: from a provider, whatever answers later. A file never fetched: not.
+    const peer = setup([provider('file-channel:', c, [], { answer: v.init })], ['https://o.test'], c, []);
+    const three = settle(peer.src.get(initPath, okInit));
+    await c.advance(500);
+    eq('tiers: a provider\'s bytes first: from a provider', [three.done()?.source, peer.src.fromProvider(initPath), peer.src.fromProvider(`${v.root}/${v.playlistSha}.m3u8`)], ['file-channel:', true, false]);
+  }
+  {
     // An abort stops every tier.
     const c = new Clock();
     const log: string[] = [];

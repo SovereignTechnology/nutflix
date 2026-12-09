@@ -362,22 +362,33 @@ export interface ChannelLike {
   readonly readyState: string;
   close(): void;
   dispatchEvent(e: Event): boolean;
+  addEventListener(type: 'close', f: () => void): void;
+  removeEventListener(type: 'close', f: () => void): void;
 }
 
 /**
  * Ends `channel` when its connection has failed for good (`failed`; a `disconnected` one may
  * recover, and is left alone). WebRTC closes no data channel for that, so its readers would hold
  * it, and the requests on it, open: it is closed, and its `close` listeners are told now, not
- * when (or if) the browser fires the event.
+ * when (or if) the browser fires the event. Once the channel has closed by itself (its peer, a
+ * provider that took no second channel, the page's idle close), the connection, which may live
+ * on for media, holds nothing of it: the watch ends with the channel.
  */
 export function endsWithConnection(pc: ConnectionLike, channel: ChannelLike): void {
+  const forget = (): void => {
+    pc.removeEventListener('connectionstatechange', onState);
+    channel.removeEventListener('close', forget);
+  };
   const onState = (): void => {
     if (pc.connectionState !== 'failed' && pc.connectionState !== 'closed') return;
-    pc.removeEventListener('connectionstatechange', onState);
+    forget();
     // Told even when the channel reads `closed` already: a peer connection closed under it (by
     // the engine, on the same state) closes its channels without an event.
     if (channel.readyState !== 'closed') closeQuietly(channel);
     channel.dispatchEvent(new Event('close'));
   };
+  // A channel closed already holds nothing open, and fires no `close` again to end the watch.
+  if (channel.readyState === 'closed') return;
   pc.addEventListener('connectionstatechange', onState);
+  channel.addEventListener('close', forget);
 }

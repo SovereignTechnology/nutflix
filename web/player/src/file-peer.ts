@@ -97,6 +97,7 @@ export class FilePeer {
   #reject: (e: Error) => void = () => {};
   /** What the peer's requests are charged to (NFX-10 §6.10: the reference library's figures). */
   readonly #budget = new fc.RequestBudget();
+  readonly #budgetNow: () => number;
 
   constructor(
     /** The peer's session key. */
@@ -105,9 +106,12 @@ export class FilePeer {
     /** Told once when the peer breaks the protocol (a mismatch is the caller's to report). */
     readonly onBroken: (why: string) => void = () => {},
     helloTimeoutMs = fc.HELLO_TIMEOUT_MS,
+    /** The clock (ms) the peer's requests are charged to the budget on; tests hold it still. */
+    budgetNow: () => number = () => Date.now(),
   ) {
     this.#ch = channel;
     this.#helloTimeoutMs = helloTimeoutMs;
+    this.#budgetNow = budgetNow;
     channel.binaryType = 'arraybuffer';
     this.ready = new Promise<number>((resolve, reject) => {
       this.#onHello = resolve;
@@ -281,7 +285,7 @@ export class FilePeer {
         return;
       case 'request':
         // Every request is charged, one we answer `missing` too: over the budget, the channel closes.
-        if (!this.#budget.take(Date.now())) {
+        if (!this.#budget.take(this.#budgetNow())) {
           this.#end(`over the request budget (${fc.REQUEST_BURST} at once, then ${fc.REQUESTS_PER_SECOND} a second)`);
           return;
         }

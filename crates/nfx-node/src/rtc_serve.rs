@@ -531,11 +531,24 @@ impl Uploader {
                     self.open_main(p, id, swarm, now);
                 } else {
                     p.rtc.direct_api().close_data_channel(id);
+                    // A video-room connection exists to carry the file channel (§6.9). One it
+                    // cannot use (the peer takes messages below 2,053 bytes, §6.10) ends it, so
+                    // it holds no video-room slot until its opening deadline; unless a file
+                    // channel is already open on it, beside which this one is only an extra.
+                    if p.files_only && label == fc::LABEL && p.files.is_none() {
+                        p.dead = true;
+                    }
                 }
             }
             // One data channel per bridge connection: a second open is ignored.
             Event::ChannelOpen(id, _) if p.channel.is_none() => self.open_main(p, id, swarm, now),
             Event::ChannelData(d) if p.files.as_ref().is_some_and(|f| f.id == d.id) => {
+                // Every message on it is sent as binary (§6.10): a text one is a protocol error,
+                // whatever its bytes.
+                if !d.binary {
+                    p.close_files();
+                    return;
+                }
                 let empty = VideoFiles::default();
                 let files = files.unwrap_or(&empty);
                 let store = &*self.store;
@@ -707,7 +720,104 @@ pub(crate) fn queue(p: &mut Conn, tag: Option<u64>, cmd: &Command) {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use str0m::channel::ChannelData;
+
     use super::*;
+
+    /// An uploader on loopback over an empty store, and a mesh connection (`files_only`: a
+    /// video-room one) to a peer that takes messages of at most `max_message` bytes; with three
+    /// channel ids of it.
+    async fn mesh_conn(
+        name: &str,
+        files_only: bool,
+        max_message: usize,
+    ) -> (Uploader, Conn, [ChannelId; 3]) {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let dir = std::env::temp_dir().join(format!(
+            "nfx-rtc-serve-unit-{}-{name}-{files_only}-{max_message}",
+            std::process::id()
+        ));
+        let store = Arc::new(crate::store::FsStore::open(&dir).unwrap());
+        let now = Instant::now();
+        let mut p = Conn::new(Rtc::builder().build(now), "room".into(), "peer".into(), now);
+        p.files_allowed = true;
+        p.files_only = files_only;
+        p.max_message = max_message;
+        let ids = {
+            let mut api = p.rtc.sdp_api();
+            [
+                api.add_channel("a".into()),
+                api.add_channel("b".into()),
+                api.add_channel("c".into()),
+            ]
+        };
+        (Uploader::new(socket, store, now), p, ids)
+    }
+
+    fn open(up: &mut Uploader, p: &mut Conn, id: ChannelId, label: &str) {
+        up.event(
+            p,
+            Event::ChannelOpen(id, label.into()),
+            None,
+            None,
+            Instant::now(),
+        );
+    }
+
+    #[tokio::test]
+    async fn a_video_room_connection_whose_file_channel_is_refused_ends() {
+        // NFX-10 §6.10: a peer that takes messages below 2,053 bytes gets no file channel. On a
+        // video-room connection, which exists only to carry it (§6.9), that ends the connection.
+        let (mut up, mut p, [id, ..]) = mesh_conn("refused", true, 1_200).await;
+        open(&mut up, &mut p, id, fc::LABEL);
+        assert!(p.files.is_none() && p.dead, "video room: ended");
+        // A stream-room connection keeps its segment channel.
+        let (mut up, mut p, [id, ..]) = mesh_conn("refused", false, 1_200).await;
+        open(&mut up, &mut p, id, fc::LABEL);
+        assert!(p.files.is_none() && !p.dead, "stream room: kept");
+        // An extra file channel beside an open one is only closed.
+        let (mut up, mut p, [first, extra, other]) = mesh_conn("refused", true, 65_536).await;
+        open(&mut up, &mut p, first, fc::LABEL);
+        assert!(p.files.is_some());
+        open(&mut up, &mut p, extra, fc::LABEL);
+        assert!(!p.dead && p.files.as_ref().is_some_and(|f| f.id == first));
+        // So is a channel of another label, as before.
+        open(&mut up, &mut p, other, "webtorrent");
+        assert!(!p.dead && p.channel.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_text_message_on_the_file_channel_closes_it() {
+        // NFX-10 §6.10: every message is sent as binary. A text one is a protocol error, even
+        // when its bytes read as a timely `hello`.
+        let hello = fc::Message::Hello {
+            version: fc::VERSION,
+            flags: 0,
+        }
+        .encode()
+        .unwrap();
+        let data = |id, binary| {
+            Event::ChannelData(ChannelData {
+                id,
+                binary,
+                data: hello.clone(),
+            })
+        };
+        for files_only in [true, false] {
+            let (mut up, mut p, [id, ..]) = mesh_conn("text", files_only, 65_536).await;
+            open(&mut up, &mut p, id, fc::LABEL);
+            up.event(&mut p, data(id, false), None, None, Instant::now());
+            assert!(p.files.is_none(), "closed");
+            assert_eq!(p.dead, files_only, "a video-room connection with it");
+            // Binary, the same bytes are its `hello`.
+            let (mut up, mut p, [id, ..]) = mesh_conn("binary", files_only, 65_536).await;
+            open(&mut up, &mut p, id, fc::LABEL);
+            up.event(&mut p, data(id, true), None, None, Instant::now());
+            assert!(p.files.as_ref().is_some_and(|f| f.hello_due().is_none()) && !p.dead);
+        }
+    }
 
     #[test]
     fn segments_are_numbered_as_hls_js_numbers_them() {

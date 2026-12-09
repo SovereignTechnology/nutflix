@@ -66,6 +66,7 @@ import {
   MAX_RENDITIONS,
   SET_ASIDE_AFTER_MS,
   SetAside,
+  type WaitMark,
   checkRenditions,
   contentHash,
   cutMaster,
@@ -73,6 +74,7 @@ import {
   mayServe,
   originOrder,
   probeOrder,
+  sameWait,
   sessionRenditions,
 } from './src/levels';
 import {
@@ -631,6 +633,20 @@ eq('probeOrder: ids the list lacks are ignored', probeOrder(['720p'], ['4320p', 
   eq('restored: none offered, none to move to', s.next('240p', [], 191_000), undefined);
   eq('set aside: longer than the 10 s between presences', W > 10_000, true);
 }
+// A re-pick acts only for the wait that asked for it (NFX-10 §6.10 "Which levels").
+{
+  const then: WaitMark = { since: 1_000, changes: 2, peersOnly: true, segment: 'u/a.m4s', bytes: 40 };
+  eq('same wait: nothing changed', sameWait(then, { ...then }, false), true);
+  eq('same wait: the source unchanged, more bytes before the restore', sameWait(then, { ...then, bytes: 90 }, false), true);
+  // `peers-only`, then `peers-then-https`, then `peers-only` again while playback stood still on
+  // the same segment with no new byte: back under `peers-only`, but the wait was interrupted.
+  eq('same wait: a round trip through another source ends it', sameWait(then, { ...then, changes: 4 }, false), false);
+  eq('same wait: another source now', sameWait(then, { ...then, changes: 3, peersOnly: false }, false), false);
+  eq('same wait: playing on', sameWait(then, { ...then, since: null }, false), false);
+  eq('same wait: a new stall', sameWait(then, { ...then, since: 9_000 }, false), false);
+  eq('same wait: another segment', sameWait(then, { ...then, segment: 'u/b.m4s' }, false), false);
+  eq('same wait: after the restore, a byte of it ends it', [sameWait(then, { ...then, bytes: 41 }, true), sameWait(then, { ...then }, true)], [false, true]);
+}
 // What peers sent of each segment, by URL: after the restore, the set-aside wait counts only the one playback needs.
 {
   const b = new SegmentBytes();
@@ -1153,6 +1169,53 @@ throws('nine relays', () => checkRelays(Array.from({ length: 9 }, (_, i) => `wss
   endsWithConnection(pc2 as never, ch2);
   closeConnection(pc2);
   eq('close connection: its watchers are told', seen, ['ice:closed', 'channel closed']);
+}
+{
+  // The watch ends with the channel: a connection that lives on for media after its file channel
+  // closed (a provider that took no second channel, or an idle close) holds no listener of it,
+  // and its later failure tells the closed channel nothing. While the channel is open it is held.
+  class Pc extends EventTarget {
+    connectionState = 'connected';
+    readonly held = new Set<unknown>();
+    override addEventListener(type: string, f: EventListenerOrEventListenerObject | null, o?: AddEventListenerOptions | boolean): void {
+      if (type === 'connectionstatechange') this.held.add(f);
+      super.addEventListener(type, f, o);
+    }
+    override removeEventListener(type: string, f: EventListenerOrEventListenerObject | null, o?: EventListenerOptions | boolean): void {
+      if (type === 'connectionstatechange') this.held.delete(f);
+      super.removeEventListener(type, f, o);
+    }
+  }
+  class Ch extends EventTarget {
+    readyState = 'open';
+    close(): void {
+      // As a browser does for a channel the page closes: `close` comes once it has.
+      this.readyState = 'closed';
+      queueMicrotask(() => this.dispatchEvent(new Event('close')));
+    }
+  }
+  const channel = (): Ch => new Ch();
+  const pc = new Pc();
+  const open = channel();
+  endsWithConnection(pc as never, open);
+  eq('ends with: held while the channel is open', pc.held.size, 1);
+  const refused = channel();
+  endsWithConnection(pc as never, refused);
+  refused.close();
+  await new Promise((r) => setTimeout(r, 0));
+  eq('ends with: a refused second channel, once closed, is no longer watched', pc.held.size, 1);
+  let told = 0;
+  open.addEventListener('close', () => (told += 1));
+  open.close();
+  await new Promise((r) => setTimeout(r, 0));
+  eq('ends with: a channel that closed by itself is no longer watched', [pc.held.size, told], [0, 1]);
+  pc.connectionState = 'failed';
+  pc.dispatchEvent(new Event('connectionstatechange'));
+  eq('ends with: its connection failing later tells it nothing', told, 1);
+  const shut = channel();
+  shut.readyState = 'closed';
+  endsWithConnection(pc as never, shut);
+  eq('ends with: a channel closed already is not watched', pc.held.size, 0);
 }
 eq('eventId', [eventId('{"id":"' + 'a'.repeat(64) + '"}'), eventId('{"id":"A"}'), eventId('nope'), eventId('{"id":7}')], [
   'a'.repeat(64),
@@ -2283,6 +2346,14 @@ refuses('httpWindow beside peers only', () => checkSegmentSource({ segmentSource
     if (got.t === 'have') eq(`file channel: ${m.name} indices`, [got.have.whole, got.have.part], [m.whole, m.part]);
     if (!m.read_only) eq(`file channel: ${m.name} written as read`, toHex(fc.encode(got)), m.hex);
   }
+  // A writer clears the reserved bits (§6.10: sent as 0), whatever flags it is handed; a reader
+  // still takes a `hello` that sets them.
+  eq('file channel: hello written with bits 0 and 1 only', [...fc.encode({ t: 'hello', version: 1, flags: 0x05 })], [4, 1, 1]);
+  eq('file channel: hello with every bit written as 0x03', [...fc.encode({ t: 'hello', version: 1, flags: 0xff })], [4, 1, 3]);
+  eq('file channel: a hello with reserved bits still reads', (() => {
+    const m = fc.decode(Uint8Array.of(4, 1, 0x05));
+    return m.t === 'hello' ? m.flags & (fc.FLAG_FILES | fc.FLAG_BEACONS) : m.t;
+  })(), 1);
   const received = (msgs: Uint8Array[]): { req: number; sha: string; file: Uint8Array } => {
     const first = fc.decode(msgs[0]!);
     if (first.t !== 'get') throw new Error('a transfer begins with get');
@@ -2354,7 +2425,7 @@ refuses('httpWindow beside peers only', () => checkSegmentSource({ segmentSource
   }
   eq('file channel: nothing open after', ch.openCount, 0);
   throws('file channel: a req that is not a u32', () => fc.encode({ t: 'end', req: 2 ** 32 }));
-  throws('file channel: an empty file', () => fc.dataMessages(1, new Uint8Array(0)));
+  eq('file channel: an empty file is its end alone', fc.dataMessages(1, new Uint8Array(0)).map(toHex), [toHex(fc.encode({ t: 'end', req: 1 }))]);
 }
 
 console.log(`unit: ${ran - bad}/${ran} ok`);

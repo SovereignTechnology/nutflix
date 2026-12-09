@@ -46,7 +46,18 @@ export class Meter {
   readonly #samples: [number, number, string, number][] = [];
   /** [time, rate]: one request's rate over a full window, for the last 60 s. */
   readonly #rates: [number, number][] = [];
+  #requests = 0;
 
+  /**
+   * A request id no other request counted here has: every producer that shares the meter (HTTP
+   * in `fetchFile`, the file channel) takes its ids from it, so one request's bytes are never
+   * summed with another's in `requestRate`.
+   */
+  request(): number {
+    return ++this.#requests;
+  }
+
+  /** Bytes of request `request` (an id from `request()`) received from `host` at `now`. */
   add(now: number, bytes: number, host: string, request: number): void {
     this.#samples.push([now, bytes, host, request]);
     const cut = now - RATE_WINDOW_MS;
@@ -124,8 +135,6 @@ interface Attempt {
   status: number | null;
 }
 
-let nextId = 0;
-
 /** The floor (§4.3): 1 Mbit/s, or a quarter of the link rate when that is lower. */
 export function floor(link: number | null): number {
   return link === null ? FLOOR_BPS : Math.min(FLOOR_BPS, link / 4);
@@ -173,7 +182,7 @@ export async function fetchFile(
     const host = hostOf(source.url) ?? source.url;
     const now = deps.now();
     const a: Attempt = {
-      id: ++nextId,
+      id: meter.request(),
       source,
       host,
       ctl: new AbortController(),

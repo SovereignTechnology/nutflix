@@ -15,7 +15,8 @@
  * - with no peer at all it waits for a first one until `firstPeerWaitMs` after the session
  *   began (`peerWaitMs`, §6.10 "Starting from a manifest"), and after that hands on at once
  *   (null), so a page whose origins rescue it pays that wait once, not per file; a peer whose
- *   `hello` serves nothing does not end that wait;
+ *   `hello` serves nothing does not end that wait. That wait is its deadline in the tiers too:
+ *   HTTP joins a file asked of it only `firstPeerWaitMs` after it was asked, or once it hands on;
  * - when every peer has failed a file, it asks for more peers (`morePeers`: the video room
  *   offers, §6.9) and waits for a new one or 10 s, then tries again; a tier that is not the
  *   last with a chance hands on (null) after one such wait;
@@ -71,7 +72,10 @@ export type RoomKind = 'stream' | 'video';
 export interface FileChannelProviderOptions {
   /** The hash list's root: asked of each peer in `list` as soon as it is ready. */
   root: string;
-  /** How long after the session began a file waits for a first peer, in ms. Default 4000. */
+  /**
+   * How long after the session began a file waits for a first peer, in ms, and how long a file is
+   * asked of peers before HTTP is asked too (`deadlineMs`). Default 4000.
+   */
   firstPeerWaitMs?: number;
   /** Whether the session finds peers itself (it is in a video room). Default true. */
   findsPeers?: boolean;
@@ -111,7 +115,12 @@ export interface Named {
 
 export class FileChannelProvider {
   readonly name = 'file-channel:';
-  readonly deadlineMs = FILE_CHANNEL_DEADLINE_MS;
+  /**
+   * How long a file is asked of peers before HTTP is asked too (./session-sources.ts): the
+   * first-peer wait (`firstPeerWaitMs`, the session's `peerWaitMs`), so an origin gets a file only
+   * once peers have had that wait for it, or have failed it (§6.10 "Starting from a manifest").
+   */
+  readonly deadlineMs: number;
   readonly #o: Required<FileChannelProviderOptions>;
   readonly #firstPeerBy: number;
   /** Channels whose `list` has been answered (`have` or not). */
@@ -141,7 +150,6 @@ export class FileChannelProvider {
   /** Each channel's name in the meter, as an HTTP request's host is there. */
   readonly #hosts = new WeakMap<FilePeer, string>();
   #channels = 0;
-  #asks = 0;
   /** The rendition of each media playlist, by sha256 (from the verified hash list). */
   #playlistRendition = new Map<string, string>();
   readonly #newPeer = new Set<() => void>();
@@ -160,6 +168,7 @@ export class FileChannelProvider {
       ...o,
     };
     this.#firstPeerBy = this.#o.now() + this.#o.firstPeerWaitMs;
+    this.deadlineMs = this.#o.firstPeerWaitMs;
   }
 
   /** The meter its requests are counted in (`FileChannelProviderOptions.meter`). */
@@ -196,7 +205,7 @@ export class FileChannelProvider {
         for (const f of [...this.#newPeer]) f();
         // A request goes only to a peer whose `hello` set its bit (§6.10).
         if (!serves(p)) return;
-        void p.list(this.#o.root).then((a) => {
+        void this.#list(p).then((a) => {
           if (a.t === 'have') this.#haves.set(p, a.have);
           this.#listed.add(p);
           if (this.#peers.get(peer) !== p) return;
@@ -205,6 +214,28 @@ export class FileChannelProvider {
       },
       () => {},
     );
+  }
+
+  /**
+   * The channel's `list`, given up on (cancelled) as a `get` is (§6.10 "Choosing peers") when 4 s
+   * pass with no byte from the channel, of any file: so a peer that never answers it holds no
+   * request open, and its idle video-room channel closes (`sweep`) and may be offered again.
+   * An unanswered one names no rendition; the channel still serves files.
+   */
+  #list(p: FilePeer): Promise<Answer> {
+    const ctl = new AbortController();
+    const began = this.#o.now();
+    void (async (): Promise<void> => {
+      while (!ctl.signal.aborted) {
+        await this.#o.sleep(1_000, ctl.signal);
+        if (ctl.signal.aborted) return;
+        if (this.#o.now() - Math.max(began, this.#lastByte.get(p) ?? 0) >= STALL_MS) {
+          this.#o.log(`${this.name} list: nothing from ${p.peer.slice(0, 12)}… for 4 s`);
+          ctl.abort();
+        }
+      }
+    })();
+    return p.list(this.#o.root, ctl.signal).finally(() => ctl.abort());
   }
 
   /**
@@ -504,7 +535,8 @@ export class FileChannelProvider {
     signal.addEventListener('abort', stop, { once: true });
     const meter = this.#o.meter;
     const host = this.#hostOf(p);
-    const id = ++this.#asks;
+    // Its id from the meter, which HTTP's requests take theirs from too: never one of theirs.
+    const id = meter.request();
     const began = this.#o.now();
     let last = began;
     /** When this request's own first byte came. */

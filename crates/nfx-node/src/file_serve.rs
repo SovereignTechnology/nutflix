@@ -24,10 +24,14 @@ pub(crate) const HELLO_TIMEOUT: Duration = Duration::from_millis(fc::HELLO_TIMEO
 /// opened, when it was asked nothing).
 pub(crate) const VIDEO_ROOM_IDLE: Duration = Duration::from_secs(20);
 
-/// The verified hash lists of one video, by root: what its channels may serve.
+/// The verified hash lists of one video, by root: what its channels may serve, and the answer
+/// to `list` for each, as last counted ([`Holdings`]).
 #[derive(Clone, Default)]
 pub(crate) struct VideoFiles {
     lists: BTreeMap<String, Arc<HashList>>,
+    /// By root: what the store held of its renditions at the last count. Counted away from the
+    /// channels, so answering `list` costs no look in the store per segment.
+    haves: BTreeMap<String, fc::Have>,
     /// Nothing is answered: a stream room whose `<namespace>:<video-id>` the node serves for
     /// more than one creator (NFX-10 §6.10: the room's ID names no creator).
     silent: bool,
@@ -38,6 +42,7 @@ impl VideoFiles {
     pub(crate) fn silent() -> Self {
         Self {
             lists: BTreeMap::new(),
+            haves: BTreeMap::new(),
             silent: true,
         }
     }
@@ -51,10 +56,28 @@ impl VideoFiles {
         self.lists.insert(root, list);
     }
 
+    /// Whether `root` is one of its hash lists.
+    pub(crate) fn has_list(&self, root: &str) -> bool {
+        self.lists.contains_key(root)
+    }
+
+    /// The answer to `list` for `root` is `have` now, if `root` is one of its hash lists.
+    /// Whether that changed anything.
+    pub(crate) fn set_have(&mut self, root: &str, have: &fc::Have) -> bool {
+        if !self.lists.contains_key(root) || self.haves.get(root) == Some(have) {
+            return false;
+        }
+        self.haves.insert(root.to_owned(), have.clone());
+        true
+    }
+
     /// Every list of `other` too.
     pub(crate) fn extend(&mut self, other: &Self) {
         for (root, list) in &other.lists {
             self.lists.insert(root.clone(), list.clone());
+        }
+        for (root, have) in &other.haves {
+            self.haves.insert(root.clone(), have.clone());
         }
     }
 
@@ -70,42 +93,109 @@ impl VideoFiles {
     }
 
     /// The answer to `list` for `root`: `None` when the video has no such hash list or the
-    /// store no longer holds it (answered `missing`).
+    /// store no longer holds it (answered `missing`). One look in the store, whatever the
+    /// list's length: the renditions were counted beforehand ([`Holdings`]).
     pub(crate) fn have(&self, root: &str, store: &dyn ContentStore) -> Option<fc::Have> {
-        let list = self.lists.get(root)?;
-        if !store.has(root) {
+        if !self.lists.contains_key(root) || !store.has(root) {
             return None;
         }
+        Some(self.haves.get(root).cloned().unwrap_or_default())
+    }
+}
+
+/// What the store holds of one hash list's renditions, for `have` (NFX-10 §6.10): counted when
+/// the list is served ([`Holdings::new`], then [`Holdings::count`]) and again at the mesh's
+/// periodic refresh, never while a channel is pumped. A media playlist is read once (a file
+/// never changes under its sha256), and a segment once found is not looked for again, so a
+/// count looks only for the init and the segments still missing: a rendition held whole costs
+/// one look, and a `list` none.
+///
+/// The store tells no one when it changes, so a file that arrives is named at the next count,
+/// and a segment removed after it was found is not seen until the list is served again (the
+/// node removes a file only when it no longer verifies, and pulls it again at once).
+pub(crate) struct Holdings {
+    renditions: Vec<Held>,
+}
+
+/// One rendition, as last counted.
+enum Held {
+    /// Never named: the hash list has no such playlist, or it is no media playlist.
+    Never,
+    /// Its media playlist (this sha256) has not been read: not held, or not intact, yet.
+    Unread(String),
+    /// Its media playlist's init, how many segments it names, and those not found yet.
+    Read {
+        init: Option<String>,
+        segments: usize,
+        missing: Vec<String>,
+    },
+}
+
+impl Holdings {
+    /// Nothing counted yet: the renditions a `have` can name (the first 32), each by its media
+    /// playlist.
+    pub(crate) fn new(list: &HashList) -> Self {
+        let renditions = list
+            .renditions
+            .iter()
+            .take(fc::MAX_HAVE_IDS)
+            .map(|r| {
+                list.files
+                    .iter()
+                    .find(|f| f.role == Role::Playlist && f.name == r.playlist)
+                    .map_or(Held::Never, |f| Held::Unread(f.sha256.clone()))
+            })
+            .collect();
+        Self { renditions }
+    }
+
+    /// Count again what the store holds, and return the `have` for it: `whole` the renditions
+    /// whose media playlist, init and every segment it holds, `part` those with the playlist,
+    /// the init and some segments but not all.
+    pub(crate) fn count(&mut self, store: &dyn ContentStore) -> fc::Have {
         let mut have = fc::Have::default();
-        // Renditions are named by their index; only the first 32 can be (NFX-10 §6.10).
-        for (i, r) in list.renditions.iter().enumerate().take(fc::MAX_HAVE_IDS) {
-            let Ok(i) = u8::try_from(i) else { break };
-            let Some(playlist) = list
-                .files
-                .iter()
-                .find(|f| f.role == Role::Playlist && f.name == r.playlist)
+        for (i, held) in self.renditions.iter_mut().enumerate() {
+            if let Held::Unread(sha) = held {
+                if !store.has(sha) {
+                    continue;
+                }
+                // Read and verified: what it names never changes. One that does not verify is
+                // read again at the next count.
+                let Ok(bytes) = store.get(sha) else {
+                    continue;
+                };
+                *held = match String::from_utf8(bytes) {
+                    Ok(text) => {
+                        let (init, segments) = media_files(&text);
+                        Held::Read {
+                            init,
+                            segments: segments.len(),
+                            missing: segments,
+                        }
+                    }
+                    Err(_) => Held::Never,
+                };
+            }
+            let Held::Read {
+                init,
+                segments,
+                missing,
+            } = held
             else {
                 continue;
             };
-            let Some((init, segments)) = store
-                .get(&playlist.sha256)
-                .ok()
-                .and_then(|b| String::from_utf8(b).ok())
-                .map(|text| media_files(&text))
-            else {
-                continue;
-            };
-            if init.as_deref().is_some_and(|sha| !store.has(sha)) || segments.is_empty() {
+            if *segments == 0 || init.as_deref().is_some_and(|sha| !store.has(sha)) {
                 continue;
             }
-            let held = segments.iter().filter(|s| store.has(s)).count();
-            if held == segments.len() {
+            missing.retain(|s| !store.has(s));
+            let Ok(i) = u8::try_from(i) else { break };
+            if missing.is_empty() {
                 have.whole.push(i);
-            } else if held > 0 {
+            } else if missing.len() < *segments {
                 have.part.push(i);
             }
         }
-        Some(have)
+        have
     }
 }
 
@@ -501,8 +591,10 @@ mod tests {
         .unwrap();
         let root = put(&serde_json::to_vec(&list).unwrap());
         let other = put(b"a file of another video");
+        let have = Holdings::new(&list).count(&store);
         let mut files = VideoFiles::default();
         files.insert(root.clone(), Arc::new(list));
+        files.set_have(&root, &have);
         let _ = seg_a;
         Fixture {
             store,
@@ -576,9 +668,115 @@ mod tests {
             x.files.have(&x.other, &x.store).is_none(),
             "not a hash list of the video"
         );
+        let list = x.files.lists[&x.root].clone();
+        let mut held = Holdings::new(&list);
+        assert_eq!(held.count(&x.store), have);
         x.store.remove(&x.init_a).unwrap();
-        let have = x.files.have(&x.root, &x.store).unwrap();
-        assert!(have.whole.is_empty(), "no init, no rendition");
+        assert!(
+            held.count(&x.store).whole.is_empty(),
+            "no init, no rendition"
+        );
+        // What arrives is named at the next count: b's last segment makes b whole.
+        x.store.put(b"seg b1 (not held)").unwrap();
+        let have = held.count(&x.store);
+        assert_eq!((have.whole, have.part), (vec![1], vec![]));
+        x.store.put(b"init a").unwrap();
+        assert_eq!(held.count(&x.store).whole, [0, 1]);
+        // A list whose hash list the store no longer holds is `missing`.
+        x.store.remove(&x.root).unwrap();
+        assert!(x.files.have(&x.root, &x.store).is_none());
+    }
+
+    /// A store that counts its looks.
+    struct Counting<'a>(&'a Mem, std::sync::atomic::AtomicUsize);
+
+    impl ContentStore for Counting<'_> {
+        fn has(&self, sha256: &str) -> bool {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.0.has(sha256)
+        }
+        fn raw_read(&self, sha256: &str) -> crate::Result<Vec<u8>> {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.0.raw_read(sha256)
+        }
+        fn raw_write(&self, sha256: &str, bytes: &[u8]) -> crate::Result<()> {
+            self.0.raw_write(sha256, bytes)
+        }
+        fn remove(&self, sha256: &str) -> crate::Result<()> {
+            self.0.remove(sha256)
+        }
+        fn path_of(&self, _: &str) -> Option<PathBuf> {
+            None
+        }
+    }
+
+    #[test]
+    fn a_list_costs_one_look_and_a_count_only_what_is_missing() {
+        // A rendition of 3,600 segments: answering `list` looks in the store once (for the hash
+        // list), whatever its length; a count reads the playlist once, and then looks only for
+        // the init and the segments not found yet.
+        let store = Mem::default();
+        let init = store.put(b"init").unwrap();
+        let segs: Vec<String> = (0..3_600u32)
+            .map(|i| store.put(&i.to_le_bytes()).unwrap())
+            .collect();
+        let mut text = format!("#EXTM3U\n#EXT-X-MAP:URI=\"{init}.mp4\"\n");
+        for s in &segs {
+            text.push_str(&format!("#EXTINF:2.0,\n{s}.m4s\n"));
+        }
+        text.push_str("#EXT-X-ENDLIST\n");
+        let playlist = store.put(text.as_bytes()).unwrap();
+        store.remove(&segs[7]).unwrap();
+        let list: HashList = serde_json::from_value(serde_json::json!({
+            "v": 1,
+            "video": "nfx:mainnet:1:salt-flats-dusk",
+            "files": [
+                {"name": "a.m3u8", "role": "playlist", "sha256": playlist, "size": text.len()},
+                {"name": "ia.mp4", "role": "init", "sha256": init, "size": 4},
+            ],
+            "renditions": [
+                {"id": "a", "playlist": "a.m3u8", "bandwidth": 1, "codecs": "x", "resolution": "1x1"},
+            ],
+        }))
+        .unwrap();
+        let root = store.put(&serde_json::to_vec(&list).unwrap()).unwrap();
+        let looks = Counting(&store, std::sync::atomic::AtomicUsize::new(0));
+        let looked = || looks.1.swap(0, std::sync::atomic::Ordering::Relaxed);
+        let mut held = Holdings::new(&list);
+        let have = held.count(&looks);
+        assert!(have.whole.is_empty() && have.part == [0]);
+        assert!(looked() > 3_600, "the first count looks for every segment");
+        let mut files = VideoFiles::default();
+        files.insert(root.clone(), Arc::new(list));
+        files.set_have(&root, &have);
+        let now = Instant::now();
+        let mut f = chan(now);
+        f.read(&[4, 1, 0], &files, &looks, now, &mut || true, &mut || true);
+        looked();
+        let ask = Message::List {
+            req: 1,
+            root: sha(&root),
+        };
+        let v = f.read(
+            &ask.encode().unwrap(),
+            &files,
+            &looks,
+            now,
+            &mut || true,
+            &mut || true,
+        );
+        assert_eq!(v, Verdict::Fine);
+        assert_eq!(looked(), 1, "a `list`: the hash list only");
+        assert!(matches!(
+            Message::decode(&f.out[0].1).unwrap(),
+            Message::Have { req: 1, have } if have.part == [0]
+        ));
+        // The next count looks for the init and the one segment missing, no more.
+        store.put(&7u32.to_le_bytes()).unwrap();
+        assert_eq!(held.count(&looks).whole, [0]);
+        assert_eq!(looked(), 2);
+        assert_eq!(held.count(&looks).whole, [0], "whole: the init alone");
+        assert_eq!(looked(), 1);
     }
 
     #[test]

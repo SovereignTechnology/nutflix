@@ -18,13 +18,14 @@ use tokio::net::UdpSocket;
 
 use super::book::{OfferBackoff, PENDING_OFFERS_PER_ROOM, PresenceBook, SeenIds, SenderLimiter};
 use super::{
-    Control, FAILURES_KEPT, FailStage, LinkFailure, MAX_NAMED, MAX_PEERS_PER_ROOM, MeshStatus,
-    NAMED_PER_KEY, NostrStun, PRESENCE_MIN_GAP, RoomKind, RoomSpec, RoomState, State, Stun,
-    StunFallback, stream_room_files,
+    Control, FAILURES_KEPT, FailStage, LinkFailure, MAX_NAMED, MAX_PEERS_PER_ROOM, MAX_ROOMS,
+    MeshStatus, NAMED_PER_KEY, NostrStun, PRESENCE_MIN_GAP, RoomKind, RoomSpec, RoomState, State,
+    Stun, StunFallback, stream_room_files,
 };
 use crate::file_serve::VideoFiles;
 use crate::nostr::to_nostr;
 use crate::rtc_serve::{Swarm, Uploader};
+use crate::store::ContentStore;
 use crate::unix_now;
 
 const SWARM: &str = "nfx/1/web/nfx:mainnet:1:salt-flats-dusk/720p";
@@ -56,6 +57,7 @@ async fn state(max_peers: usize) -> State {
         rooms: HashMap::new(),
         waiting: Vec::new(),
         files: HashMap::new(),
+        holdings: HashMap::new(),
         subs: Vec::new(),
         replaced_on: std::collections::HashSet::new(),
         left_connects: HashMap::new(),
@@ -89,6 +91,7 @@ async fn state(max_peers: usize) -> State {
             video: "nfx:mainnet:1:salt-flats-dusk".into(),
             kind: RoomKind::Stream,
             files: VideoFiles::default(),
+            owners: Vec::new(),
         },
     );
     s
@@ -112,6 +115,19 @@ fn peers() -> (Vec<Session>, Vec<Session>) {
 
 fn room() -> Room {
     Room::derive(SWARM)
+}
+
+/// A manifest of the room's video, by the creator `aa…a`: what serves it.
+fn owner() -> String {
+    manifest_of('a')
+}
+
+/// The manifest address of the room's video by the creator `c…c` (64 hex digits).
+fn manifest_of(c: char) -> String {
+    format!(
+        "38504:{}:nfx:mainnet:1:salt-flats-dusk",
+        c.to_string().repeat(64)
+    )
 }
 
 fn feed(s: &mut State, ev: &Event) {
@@ -405,10 +421,10 @@ async fn leaving_a_room_says_so_and_drops_its_connections() {
     let mut s = state(16).await;
     feed(&mut s, &hi[0].connect(&room(), unix_now()).unwrap());
     assert_eq!(s.links.len(), 1);
-    s.control(Control::Forget(
-        vec![room().pubkey().to_owned()],
-        "nfx:mainnet:1:salt-flats-dusk".into(),
-    ))
+    s.control(Control::Forget {
+        manifest_a: owner(),
+        keys: vec![room().pubkey().to_owned()],
+    })
     .await;
     assert!(s.rooms.is_empty());
     let bye = s.sent.last().unwrap();
@@ -425,10 +441,10 @@ async fn a_room_served_again_within_10_s_of_its_connect_waits_out_the_gap() {
     let video = "nfx:mainnet:1:salt-flats-dusk";
     let t0 = Instant::now();
     assert!(s.rooms.get_mut(room().pubkey()).unwrap().presence_now(t0));
-    s.control(Control::Forget(
-        vec![room().pubkey().to_owned()],
-        video.into(),
-    ))
+    s.control(Control::Forget {
+        manifest_a: owner(),
+        keys: vec![room().pubkey().to_owned()],
+    })
     .await;
     assert_eq!(tag(s.sent.last().unwrap(), "t"), Some("disconnect"));
     let sent = s.sent.len();
@@ -437,6 +453,7 @@ async fn a_room_served_again_within_10_s_of_its_connect_waits_out_the_gap() {
         segments: vec![],
         video: video.into(),
         kind: RoomKind::Stream,
+        owner: owner(),
     }]))
     .await;
     assert_eq!(s.sent.len(), sent, "no connect inside the gap");
@@ -451,10 +468,10 @@ async fn a_room_served_again_within_10_s_of_its_connect_waits_out_the_gap() {
 
     // Left and served again after the gap: the connect goes at once.
     s.rooms.get_mut(room().pubkey()).unwrap().last_connect = Some(t0 - PRESENCE_MIN_GAP);
-    s.control(Control::Forget(
-        vec![room().pubkey().to_owned()],
-        video.into(),
-    ))
+    s.control(Control::Forget {
+        manifest_a: owner(),
+        keys: vec![room().pubkey().to_owned()],
+    })
     .await;
     assert!(s.left_connects.is_empty(), "an old connect is not kept");
     s.control(Control::Serve(vec![RoomSpec {
@@ -462,6 +479,7 @@ async fn a_room_served_again_within_10_s_of_its_connect_waits_out_the_gap() {
         segments: vec![],
         video: video.into(),
         kind: RoomKind::Stream,
+        owner: owner(),
     }]))
     .await;
     assert_eq!(tag(s.sent.last().unwrap(), "t"), Some("connect"));
@@ -1092,14 +1110,24 @@ async fn forgetting_a_video_drops_the_stun_servers_its_beacons_named() {
     feed(&mut s, &beacon(2, &["1.0.0.1:3478"], now));
     assert_eq!(servers(&s), ["1.1.1.1:3478"]);
     assert_eq!(s.nostr_stun.as_ref().unwrap().named.len(), 2);
-    s.control(Control::Forget(
-        vec![room().pubkey().to_owned()],
-        "nfx:mainnet:1:salt-flats-dusk".into(),
-    ))
+    s.control(Control::Forget {
+        manifest_a: watched_a(),
+        keys: vec![room().pubkey().to_owned()],
+    })
     .await;
     let n = s.nostr_stun.as_ref().unwrap();
     assert!(n.watched.is_empty() && n.named.is_empty());
     assert!(servers(&s).is_empty());
+    // Only that manifest's: another creator's video of the same video-id is still read.
+    s.control(Control::Beacons(watched_a())).await;
+    s.control(Control::Beacons(manifest_of('b'))).await;
+    s.control(Control::Forget {
+        manifest_a: watched_a(),
+        keys: vec![],
+    })
+    .await;
+    let n = s.nostr_stun.as_ref().unwrap();
+    assert_eq!(n.watched.iter().collect::<Vec<_>>(), [&manifest_of('b')]);
 }
 
 /// The creator's first beacon heard may name no STUN server: it is kept until it expires, so
@@ -1380,6 +1408,7 @@ async fn a_video_room_tells_a_newcomer_and_keeps_its_presence_10_s_apart() {
             video: "nfx:mainnet:1:salt-flats-dusk".into(),
             kind: RoomKind::Video { manifest_a },
             files: VideoFiles::default(),
+            owners: Vec::new(),
         },
     );
     let (hi, lo) = peers();
@@ -1452,4 +1481,233 @@ fn a_stream_room_two_creators_share_answers_nothing() {
         "the video room still serves it"
     );
     assert!(stream_room_files(&served, "nfx:mainnet:1:another").answers());
+}
+
+/// A room joined with nothing served in it yet.
+fn room_state(room: Room, video: &str, kind: RoomKind) -> RoomState {
+    RoomState {
+        room,
+        swarm: Swarm {
+            segments: vec![],
+            loaded: vec![],
+        },
+        presence: PresenceBook::default(),
+        seen: SeenIds::default(),
+        limiter: SenderLimiter::default(),
+        backoff: OfferBackoff::default(),
+        last_connect: None,
+        presence_due: None,
+        video: video.into(),
+        kind,
+        files: VideoFiles::default(),
+        owners: Vec::new(),
+    }
+}
+
+/// A hash list of the room's video, `tag`'s: one rendition (`720p`), whose playlist, init and
+/// two segments go into `store`, but for the segments `skip` names. Its root, the list, and
+/// each segment's bytes.
+fn stored_list(
+    store: &dyn ContentStore,
+    tag: &str,
+    skip: &[usize],
+) -> (String, Arc<nfx_proto::hashlist::HashList>, Vec<Vec<u8>>) {
+    let sha = |b: &[u8]| hex::encode(nfx_proto::sha256(b));
+    let init = format!("{tag}'s init").into_bytes();
+    let segs: Vec<Vec<u8>> = (0..2)
+        .map(|i| format!("{tag}'s segment {i}").into_bytes())
+        .collect();
+    let mut playlist = format!("#EXTM3U\n#EXT-X-MAP:URI=\"{}.mp4\"\n", sha(&init));
+    for seg in &segs {
+        playlist.push_str(&format!("#EXTINF:2.0,\n{}.m4s\n", sha(seg)));
+    }
+    playlist.push_str("#EXT-X-ENDLIST\n");
+    store.put(playlist.as_bytes()).unwrap();
+    store.put(&init).unwrap();
+    for (i, seg) in segs.iter().enumerate() {
+        if !skip.contains(&i) {
+            store.put(seg).unwrap();
+        }
+    }
+    let file = |name: &str, role: &str, b: &[u8]| serde_json::json!({"name": name, "role": role, "sha256": sha(b), "size": b.len()});
+    let list: nfx_proto::hashlist::HashList = serde_json::from_value(serde_json::json!({
+        "v": 1,
+        "video": "nfx:mainnet:1:salt-flats-dusk",
+        "files": [
+            file("720p.m3u8", "playlist", playlist.as_bytes()), file("i.mp4", "init", &init),
+            file("s0.m4s", "segment", &segs[0]), file("s1.m4s", "segment", &segs[1]),
+        ],
+        "renditions": [
+            {"id": "720p", "playlist": "720p.m3u8", "bandwidth": 1, "codecs": "x", "resolution": "1x1"},
+        ],
+    }))
+    .unwrap();
+    let root = store.put(&serde_json::to_vec(&list).unwrap()).unwrap();
+    (root, Arc::new(list), segs)
+}
+
+/// `list` is answered from what the store held at the last count (NFX-10 §6.10): counted when
+/// the hash list is served and at each refresh, never when a channel asks, so a request costs
+/// no look per segment.
+#[tokio::test]
+async fn a_list_is_answered_from_the_last_count() {
+    let mut s = state(16).await;
+    let store = s.uploader.store.clone();
+    let (root, list, segs) = stored_list(&*store, "a", &[1]);
+    s.control(Control::ServeFiles {
+        manifest_a: owner(),
+        root: root.clone(),
+        list,
+    })
+    .await;
+    let video = Room::video(&owner()).unwrap().pubkey().to_owned();
+    let stream = room().pubkey().to_owned();
+    let have = |s: &State, key: &str| s.rooms[key].files.have(&root, &*store).unwrap();
+    assert_eq!(have(&s, &video).part, [0], "counted when served");
+    assert_eq!(
+        have(&s, &stream).part,
+        [0],
+        "the stream room's channels too"
+    );
+    store.put(&segs[1]).unwrap();
+    assert_eq!(have(&s, &video).part, [0], "not counted when asked");
+    s.refresh_haves();
+    assert_eq!(have(&s, &video).whole, [0], "counted at the refresh");
+    assert_eq!(have(&s, &stream).whole, [0]);
+    s.control(Control::ForgetFiles(owner())).await;
+    assert!(s.holdings.is_empty(), "no longer served, no longer counted");
+}
+
+/// Two creators' videos of one video-id and rendition id share a stream room (NFX-10 §2): it
+/// stays while either is served, serving the segments of the one served last that still is,
+/// and the other's video room stays beside it (§6.9).
+#[tokio::test]
+async fn a_stream_room_two_creators_share_stays_while_either_is_served() {
+    let mut s = state(16).await;
+    let store = s.uploader.store.clone();
+    let (a, b) = (manifest_of('a'), manifest_of('b'));
+    let sha = |b: &[u8]| hex::encode(nfx_proto::sha256(b));
+    let (seg_a, seg_b) = (sha(b"a's segment"), sha(b"b's segment"));
+    let spec = |owner: &str, segment: &str| RoomSpec {
+        room: room(),
+        segments: vec![segment.to_owned()],
+        video: "nfx:mainnet:1:salt-flats-dusk".into(),
+        kind: RoomKind::Stream,
+        owner: owner.to_owned(),
+    };
+    s.control(Control::Serve(vec![spec(&b, &seg_b)])).await;
+    s.control(Control::Serve(vec![spec(&a, &seg_a)])).await;
+    for (m, tag) in [(&a, "a"), (&b, "b")] {
+        let (root, list, _) = stored_list(&*store, tag, &[]);
+        s.control(Control::ServeFiles {
+            manifest_a: m.clone(),
+            root,
+            list,
+        })
+        .await;
+    }
+    let video_room = |m: &str| Room::video(m).unwrap().pubkey().to_owned();
+    let stream = room().pubkey().to_owned();
+    assert_eq!(
+        s.rooms[&stream].swarm.segments,
+        [seg_a],
+        "the one served last"
+    );
+    assert!(!s.rooms[&stream].files.answers(), "two creators: silent");
+    assert!(s.rooms.contains_key(&video_room(&a)) && s.rooms.contains_key(&video_room(&b)));
+
+    // The daemon forgets a's files, then its rooms (`forget_swarms`).
+    s.control(Control::ForgetFiles(a.clone())).await;
+    s.control(Control::Forget {
+        manifest_a: a.clone(),
+        keys: vec![stream.clone()],
+    })
+    .await;
+    assert!(!s.rooms.contains_key(&video_room(&a)));
+    assert!(
+        s.rooms.contains_key(&video_room(&b)),
+        "b's video room stays"
+    );
+    let r = &s.rooms[&stream];
+    assert_eq!(
+        r.swarm.segments,
+        [seg_b],
+        "b still needs it: b's segments now"
+    );
+    assert!(r.files.answers(), "one creator again: it answers");
+
+    // Then b: nothing is left.
+    s.control(Control::ForgetFiles(b.clone())).await;
+    s.control(Control::Forget {
+        manifest_a: b,
+        keys: vec![stream],
+    })
+    .await;
+    assert!(s.rooms.is_empty());
+}
+
+/// At [`MAX_ROOMS`] a stream room joins none, and a video room waits: it joins once a room is
+/// left, beside a stream room of its video (NFX-10 §6.9), and waits no more once its manifest is
+/// forgotten.
+#[tokio::test]
+async fn a_video_room_waits_for_a_free_slot() {
+    let mut s = state(16).await;
+    let store = s.uploader.store.clone();
+    let fill = |s: &mut State, i: usize| {
+        let video = format!("nfx:mainnet:1:filler-{i}");
+        let room = Room::derive(&format!("nfx/1/web/{video}/720p"));
+        let key = room.pubkey().to_owned();
+        s.rooms
+            .insert(key.clone(), room_state(room, &video, RoomKind::Stream));
+        key
+    };
+    let mut fillers: Vec<String> = (1..MAX_ROOMS).map(|i| fill(&mut s, i)).collect();
+    assert_eq!(s.rooms.len(), MAX_ROOMS);
+    s.control(Control::Serve(vec![RoomSpec {
+        room: Room::derive("nfx/1/web/nfx:mainnet:1:one-too-many/720p"),
+        segments: vec![],
+        video: "nfx:mainnet:1:one-too-many".into(),
+        kind: RoomKind::Stream,
+        owner: manifest_of('c').replace("salt-flats-dusk", "one-too-many"),
+    }]))
+    .await;
+    assert!(
+        s.rooms.len() == MAX_ROOMS && s.waiting.is_empty(),
+        "a stream room past the cap joins none"
+    );
+    let (root, list, _) = stored_list(&*store, "a", &[]);
+    let serve = |list| Control::ServeFiles {
+        manifest_a: owner(),
+        root: root.clone(),
+        list,
+    };
+    s.control(serve(list.clone())).await;
+    let video = Room::video(&owner()).unwrap().pubkey().to_owned();
+    assert!(!s.rooms.contains_key(&video), "no slot");
+    assert_eq!(s.waiting.len(), 1, "it waits");
+
+    // Another video's room is left: the video room joins in its slot.
+    s.control(Control::Forget {
+        manifest_a: manifest_of('f'),
+        keys: vec![fillers.pop().unwrap()],
+    })
+    .await;
+    assert!(s.rooms.contains_key(&video), "joined");
+    assert!(s.waiting.is_empty());
+    assert_eq!(s.rooms.len(), MAX_ROOMS);
+
+    // Forgotten while it waits, it never joins.
+    s.control(Control::ForgetFiles(owner())).await;
+    fill(&mut s, 0);
+    s.control(serve(list)).await;
+    assert_eq!(s.waiting.len(), 1, "it waits again");
+    s.control(Control::ForgetFiles(owner())).await;
+    assert!(s.waiting.is_empty(), "no longer");
+    s.control(Control::Forget {
+        manifest_a: manifest_of('f'),
+        keys: vec![fillers.pop().unwrap()],
+    })
+    .await;
+    assert!(!s.rooms.contains_key(&video));
+    assert_eq!(s.rooms.len(), MAX_ROOMS - 1);
 }

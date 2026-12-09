@@ -292,3 +292,35 @@ export class SetAside {
     return ids.filter((id) => !this.#ids.has(id));
   }
 }
+
+/** A play's wait as one sample saw it, for `sameWait`. */
+export interface WaitMark {
+  /** When playback began standing still, or null while it plays. */
+  readonly since: number | null;
+  /** How many times the session's source has changed (`setSegmentSource`) so far. */
+  readonly changes: number;
+  /** Whether the session's source is `peers-only` now. */
+  readonly peersOnly: boolean;
+  /** The segment playback needs next. */
+  readonly segment: string;
+  /** The bytes of `segment` peers have sent so far. */
+  readonly bytes: number;
+}
+
+/**
+ * Whether the wait that asked for a re-pick (`then`) is still the one now, so the re-pick may be
+ * acted on (NFX-10 §6.10 "Which levels"): the same stall, never interrupted by playing on or by
+ * a source other than `peers-only` (a change of source counts, even one changed back: every
+ * moment outside `peers-only` starts the wait again), on the same segment, and after the restore
+ * with no byte of it since (a move would restart it).
+ */
+export function sameWait(then: WaitMark, now: WaitMark, restored: boolean): boolean {
+  return (
+    now.since !== null &&
+    now.since === then.since &&
+    now.changes === then.changes &&
+    now.peersOnly &&
+    now.segment === then.segment &&
+    (!restored || now.bytes === then.bytes)
+  );
+}

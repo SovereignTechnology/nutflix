@@ -540,7 +540,8 @@ export interface OpenCommon {
    * `segmentSource`:
    *
    * - `peers-then-https`: every one, before any origin; an origin gets a file only once peers
-   *   have had `peerWaitMs` (for a first peer) or have failed it.
+   *   have had `peerWaitMs` for it, or have failed it (with no peer at all, once `peerWaitMs`
+   *   has passed since the session began).
    * - `peers-only`: every one, and never an origin: neither a start-up file nor the question
    *   above of what it holds. The origins are kept for a later switch (`setSegmentSource`).
    *   A bare `root` names no video room, so such a session meets no peer before it holds the
@@ -609,7 +610,8 @@ export interface OpenCommon {
   segmentSource?: SegmentSource;
   /**
    * How long peers get before HTTPS steps in under `peers-then-https`, in milliseconds, 0 to
-   * 30000. Default 4000. It is the wait for peers to connect at the start, the time
+   * 30000. Default 4000. It is the wait for peers to connect at the start, how long a start-up
+   * file is asked of peers over the file channel before an origin is asked too, the time
    * playback must have asked for a segment a peer holds, and, as seconds of playback, how
    * close playback must be to that segment.
    */

@@ -229,7 +229,8 @@ export function encode(m: Message): Uint8Array {
       return withReq(3, m.req, null);
     case 'hello':
       if (m.version !== VERSION) fail(`\`hello\` of version ${m.version}`);
-      return Uint8Array.of(4, VERSION, m.flags & 0xff);
+      // Bits other than 0 and 1 are sent as 0 (NFX-10 §6.10); a reader ignores them.
+      return Uint8Array.of(4, VERSION, m.flags & (FLAG_FILES | FLAG_BEACONS));
     case 'cancel':
       return withReq(5, m.req, null);
     case 'busy':
@@ -243,9 +244,9 @@ export function encode(m: Message): Uint8Array {
   }
 }
 
-/** A file's bytes as the `data` messages that carry it, in order, then its `end`. */
+/** A file's bytes as the `data` messages that carry it, in order, then its `end`. An empty file
+ * is its `end` alone (§6.10), as nutflixd sends it. */
 export function dataMessages(req: number, file: Uint8Array): Uint8Array[] {
-  if (file.length === 0) fail('an empty file');
   const out: Uint8Array[] = [];
   for (let i = 0; i < file.length; i += MAX_DATA) out.push(encode({ t: 'data', req, bytes: file.subarray(i, i + MAX_DATA) }));
   out.push(encode({ t: 'end', req }));

@@ -459,7 +459,9 @@ impl Shared {
         // of the video, it serves the start-up files in its video room and on its file
         // channels (§§6.9-6.10), so a page can start with no origin.
         if let Some(mesh) = &self.mesh {
-            if let Ok(joined) = mesh.serve(&list, &*self.store, only).await
+            if let Ok(joined) = mesh
+                .serve(&manifest.a_tag(), &list, &*self.store, only)
+                .await
                 && !joined.is_empty()
             {
                 let _ = mesh
@@ -480,7 +482,7 @@ impl Shared {
         };
         if let Some(mesh) = &self.mesh {
             let _ = mesh.forget_files(&manifest.a_tag()).await;
-            let _ = mesh.forget(&list).await;
+            let _ = mesh.forget(&manifest.a_tag(), &list).await;
         }
         if let Some(tracker) = &self.tracker {
             if let Some(bridge) = &self.bridge {

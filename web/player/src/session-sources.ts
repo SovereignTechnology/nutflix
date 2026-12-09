@@ -12,7 +12,7 @@
  * the next, and the first bytes that verify win. The last tier with a chance has no deadline.
  * A file has failed only when every tier has. HTTP is a tier only while `http()` allows it
  * (NFX-10 §7.3: under `peers-only` a page that speaks the file channel asks no origin); the
- * origins are kept meanwhile, for a later switch.
+ * origins are kept meanwhile, for a later switch, which `recheck` brings to the rounds under way.
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
@@ -170,6 +170,10 @@ export class SessionSources {
   #reject: (source: string, path: string) => void = () => {};
   #delivered: (source: string) => void = () => {};
   readonly #reported = new Set<string>();
+  /** Rounds under way, and waits between rounds, to tell when `http()` may have changed (`recheck`). */
+  readonly #listeners = new Set<() => void>();
+  /** The source whose bytes of each start-up file verified first in the session, by path. */
+  readonly #first = new Map<string, string>();
 
   constructor(
     readonly root: string,
@@ -187,6 +191,29 @@ export class SessionSources {
   /** Whether `source` (a `FetchResult.source`) is one of the session's providers, not an HTTP source. */
   isProvider(source: string): boolean {
     return this.#providers.some((p) => p.name === source);
+  }
+
+  /**
+   * Whether HTTP may be asked (`http()`) may have changed: the session's source did. A round under
+   * way that left HTTP out asks it too, as the tier after the last provider, once that provider's
+   * deadline has passed (it had none while it was the last with a chance) or at once if it has
+   * handed on; a wait between rounds ends, so the next round starts now. Nothing changes while
+   * `http()` still says no: the last provider keeps waiting without a deadline.
+   */
+  recheck(): void {
+    for (const f of [...this.#listeners]) f();
+  }
+
+  /**
+   * Whether the bytes of the start-up file at `path` came from a provider (the keep store, or a
+   * peer over the file channel), not over HTTP: what the session's first copy that verified came
+   * from. The providers keep what another tier delivered and answer it again under their own
+   * name (the keep store's memory of the play, the file channel's start-up files), so the source
+   * of a later answer can be a provider's for bytes that came over HTTP; this cannot.
+   */
+  fromProvider(path: string): boolean {
+    const first = this.#first.get(path);
+    return first !== undefined && this.isProvider(first);
   }
 
   /** Whether a host sent bytes that do not verify: it is out for the session (NFX-05 §4). */
@@ -307,6 +334,7 @@ export class SessionSources {
       got = await fetchFile(spec, deps(once), signal);
     } else {
       got = await this.#tiered(want, spec, verify, deps(true), once, signal);
+      if (want.role !== 'segment' && !this.#first.has(path)) this.#first.set(path, got.source);
       for (const p of this.#providers) {
         if (p.name === got.source) continue;
         try {
@@ -345,9 +373,12 @@ export class SessionSources {
       await new Promise<void>((resolve) => {
         const fin = (): void => {
           signal?.removeEventListener('abort', fin);
+          this.#listeners.delete(fin);
           resolve();
         };
         signal?.addEventListener('abort', fin, { once: true });
+        // HTTP allowed again (`recheck`): the next round starts now, with it.
+        this.#listeners.add(fin);
         void this.#env.sleep(ALL_FAILED_WAIT_MS).then(fin);
       });
       this.set.wake();
@@ -383,24 +414,51 @@ export class SessionSources {
       let next = 0;
       let running = 0;
       let done = false;
+      /** When each tier started, and which have ended. */
+      const started: number[] = [];
+      const answered = new Set<number>();
       const onAbort = (): void => {
         if (done) return;
         done = true;
+        this.#listeners.delete(replan);
         ctl.abort();
         reject(abortReason(signal!));
       };
       const finish = (r: FetchResult | null): void => {
         if (done) return;
         done = true;
+        this.#listeners.delete(replan);
         signal?.removeEventListener('abort', onAbort);
         ctl.abort();
         resolve(r);
+      };
+      // HTTP left out of this round (`http()` said no) may be asked now (`recheck`): it joins as
+      // the tier after the last provider. One not started yet is followed by it as any tier is;
+      // one started as the last with a chance, with no deadline, is joined once its deadline has
+      // passed since it started, or at once if it has handed on. It keeps going meanwhile.
+      const replan = (): void => {
+        if (done || httpIn || !this.#http() || !this.set.any(spec.rendition, env.now())) return;
+        httpIn = true;
+        tiers.push(null);
+        if (next < tiers.length - 1) return;
+        const i = next - 1;
+        const prev = tiers[i];
+        const wait = prev === undefined || prev === null || answered.has(i) ? 0 : Math.max(0, (started[i] ?? env.now()) + prev.deadlineMs - env.now());
+        this.#log(`${want.path}: HTTP may be asked again; it joins${wait > 0 ? ` in ${Math.round(wait)} ms` : ''}`);
+        if (wait === 0) {
+          startNext();
+          return;
+        }
+        void env.sleep(wait).then(() => {
+          if (!done && next === i + 1) startNext();
+        });
       };
       if (signal?.aborted) {
         onAbort();
         return;
       }
       signal?.addEventListener('abort', onAbort, { once: true });
+      this.#listeners.add(replan);
       const run = async (tier: FileProvider | null, last: boolean): Promise<FetchResult | null> => {
         if (tier === null) {
           // Timed from the request's start (`began`), as the providers' answers are: a keep tier
@@ -433,6 +491,7 @@ export class SessionSources {
         const i = next++;
         const tier = tiers[i]!;
         const last = i === tiers.length - 1;
+        started[i] = env.now();
         running += 1;
         if (!last && tier !== null) {
           const ms = tier.deadlineMs;
@@ -444,6 +503,7 @@ export class SessionSources {
         }
         void run(tier, last).then((r) => {
           running -= 1;
+          answered.add(i);
           if (done) return;
           if (r !== null) {
             finish(r);

@@ -77,7 +77,7 @@ import {
   selectStun as selectStunServers,
   selectStunFallback as selectFallbackServers,
 } from './endpoints';
-import { MAX_RENDITIONS as LEVELS_MAX_RENDITIONS, SetAside, checkRenditions, cutMaster, originOrder, sessionRenditions } from './levels';
+import { MAX_RENDITIONS as LEVELS_MAX_RENDITIONS, SetAside, type WaitMark, checkRenditions, cutMaster, originOrder, sameWait, sessionRenditions } from './levels';
 import {
   MAX_RELAYS as MESH_MAX_RELAYS,
   MAX_TRACKERS as MESH_MAX_TRACKERS,
@@ -687,9 +687,11 @@ async function openFrom(
  * those their `have` names in `whole` and then those it names only in `part` are probed, each
  * by its media playlist and init fetched through the session's tiers and verified, 6 at a time
  * and 8 s in all; the verified `whole` ones are offered, or the verified `part` ones when none
- * of those verified. Null when none is confirmed, unless `forever` (peers alone: no origin, or
- * `peers-only`), when it waits for more peers and asks again until one is and the master
- * playlist has verified too (./peer-start.ts), or `signal` aborts.
+ * of those verified. A rendition is verified only when both files' bytes came from a peer (or
+ * the keep store, §7.3): HTTPS may rescue them for the session, but confirms nothing here. Null
+ * when none is confirmed, unless `forever` (peers alone: no origin, or `peers-only`), when it
+ * waits for more peers and asks again until one is and the master playlist has verified too
+ * (./peer-start.ts), or `signal` aborts.
  */
 async function peerLevels(
   loaded: Anchor,
@@ -720,13 +722,20 @@ async function peerLevels(
         if (!either.includes(id)) throw new Error('no peer names it');
         const r = loaded.renditions.find((x) => x.id === id)!;
         const playlistUrl = `${base}${r.playlist}.m3u8`;
-        const got = await sources.get(pathUnder(loaded, playlistUrl), verifies(loaded, playlistUrl), probeSignal, true);
+        const playlistPath = pathUnder(loaded, playlistUrl);
+        const got = await sources.get(playlistPath, verifies(loaded, playlistUrl), probeSignal, true);
         const text = new TextDecoder('utf-8', { fatal: true }).decode(got.bytes);
         sources.learnPlaylist(text, id);
         keep?.learnPlaylist(text, id);
         const init = initUrl(text, playlistUrl);
         if (init === null || !init.startsWith(base) || !CONTENT_NAME.test(init.slice(base.length))) throw new Error('its playlist names no init');
-        await sources.get(pathUnder(loaded, init), verifies(loaded, init), probeSignal, true);
+        const initPath = pathUnder(loaded, init);
+        await sources.get(initPath, verifies(loaded, init), probeSignal, true);
+        // HTTPS may rescue either file, but only bytes that came from a peer confirm that peers
+        // hold the rendition (§6.10 "Which levels": verified "from any peer"), or from the keep
+        // store, whose renditions may be offered as an origin's are (§7.3). Without that the
+        // rendition is not the peers'; when none is, the origins' answers choose (above).
+        if (!sources.fromProvider(playlistPath) || !sources.fromProvider(initPath)) throw new Error('its playlist or init came over HTTPS, not from a peer');
         return 200;
       };
       // Two queues side by side in the one 8 s window, half the probes each (all of them for
@@ -950,6 +959,9 @@ function start(
   const probing = new AbortController();
   /** Changes where the mesh takes segments from, while it plays; set once there is a mesh. */
   let applySource: ((source: SegmentSource) => void) | null = null;
+  // How many times the source has changed: a wait outside `peers-only` in between, however short,
+  // ends the one a re-pick was asked for (`sameWait`).
+  let sourceChanges = 0;
   const book = new PeerBook();
   // What peers sent of each segment: the set-aside wait counts the one playback needs (§6.10).
   const segmentBytes = new SegmentBytes();
@@ -1023,8 +1035,11 @@ function start(
     applySource = (source) => {
       configure(source);
       meshStats.source = source;
-      // Start-up files follow it too, with the file channel (NFX-10 §7.3): no HTTPS under `peers-only`.
+      sourceChanges += 1;
+      // Start-up files follow it too, with the file channel (NFX-10 §7.3): no HTTPS under
+      // `peers-only`, and with HTTPS back, the files waited for under it may be rescued now.
       o.policy.source = source;
+      o.sources.recheck();
       log(`mesh: segments from ${source} from now on`);
     };
     void probeWebRtc(o.iceServers, undefined, undefined, probing.signal).then((probe) => {
@@ -1125,6 +1140,15 @@ function start(
   if (mesh !== null) {
     const meshStats = mesh;
     let starvedSince: number | null = null;
+    let seenChanges = sourceChanges;
+    /** The wait as it stands now, with the bytes peers have sent of `need`. */
+    const mark = (need: string): WaitMark => ({
+      since: starvedSince,
+      changes: sourceChanges,
+      peersOnly: meshStats.source === 'peers-only',
+      segment: neededSegment(),
+      bytes: segmentBytes.of(need),
+    });
     waitTimer = setInterval(() => {
       if (dead) return;
       // With HTTPS first the origin delivers what peers do not: there is no wait to report.
@@ -1132,22 +1156,20 @@ function start(
       starvedSince = starved ? (starvedSince ?? performance.now()) : null;
       // Standing still on one segment (§6.10 "Which levels"); after the restore, a byte of it
       // starts the wait again, as moving playback would restart a segment still coming. Only a
-      // wait under `peers-only` counts: every other sample starts it again.
+      // wait under `peers-only` counts: every other sample starts it again, and so does a change
+      // of source since the last sample (one changed back between two samples included).
       const peersOnly = meshStats.source === 'peers-only';
+      const changed = seenChanges !== sourceChanges;
+      seenChanges = sourceChanges;
       const need = starved ? neededSegment() : '';
-      const stuck = aside.stuck(starved && peersOnly, need, segmentBytes.of(need), performance.now());
+      const stuck = aside.stuck(starved && peersOnly && !changed, need, segmentBytes.of(need), performance.now());
       if (stuck && peersOnly && !repicking) {
         repicking = true;
-        // The wait that asked for it must still be the one: the same stall, on the same segment,
-        // and after the restore with no byte of it since (a move would restart it).
-        const episode = starvedSince;
-        const bytes = segmentBytes.of(need);
-        const stillWaiting = (): boolean =>
-          starvedSince !== null &&
-          starvedSince === episode &&
-          meshStats.source === 'peers-only' &&
-          neededSegment() === need &&
-          (!aside.restored || segmentBytes.of(need) === bytes);
+        // The wait that asked for it must still be the one (`sameWait`): the same stall, under
+        // `peers-only` throughout, on the same segment, and after the restore with no byte of it
+        // since (a move would restart it).
+        const then = mark(need);
+        const stillWaiting = (): boolean => sameWait(then, mark(need), aside.restored);
         setAside(stillWaiting)
           .catch((e: unknown) => log(`mesh: could not pick the levels again: ${message(e)}`))
           .finally(() => {

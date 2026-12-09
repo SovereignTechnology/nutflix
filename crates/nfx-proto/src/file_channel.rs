@@ -195,7 +195,9 @@ impl<'a> Message<'a> {
         })
     }
 
-    /// Write the message. Refuses what [`decode`](Self::decode) would refuse.
+    /// Write the message. Refuses what [`decode`](Self::decode) would refuse. A `hello` goes
+    /// with its flag bits other than 0 and 1 cleared, as §6.10 has them sent, so it reads back
+    /// with those bits only.
     pub fn encode(&self) -> Result<Vec<u8>> {
         let with_req = |t: u8, req: u32, rest: &[u8]| {
             let mut out = Vec::with_capacity(5 + rest.len());
@@ -218,7 +220,7 @@ impl<'a> Message<'a> {
                 if *version != VERSION {
                     return Err(bad(format!("`hello` of version {version}")));
                 }
-                vec![4, *version, *flags]
+                vec![4, *version, *flags & (FLAG_FILES | FLAG_BEACONS)]
             }
             Self::Cancel { req } => with_req(5, *req, &[]),
             Self::Busy { req } => with_req(6, *req, &[]),
@@ -518,11 +520,9 @@ pub fn read_beacons_answer(bytes: &[u8]) -> Result<Vec<Event>> {
     Ok(events)
 }
 
-/// A file's bytes as the `data` messages that carry it, in order, then its `end`.
+/// A file's bytes as the `data` messages that carry it, in order, then its `end`. An empty file
+/// is its `end` alone: a `data` message carries at least one byte (NFX-10 §6.10).
 pub fn data_messages(req: u32, file: &[u8]) -> Result<Vec<Vec<u8>>> {
-    if file.is_empty() {
-        return Err(bad("an empty file"));
-    }
     let mut out: Vec<Vec<u8>> = file
         .chunks(MAX_DATA)
         .map(|bytes| Message::Data { req, bytes }.encode())
@@ -844,6 +844,20 @@ mod tests {
         }
         assert_eq!(got, file);
         assert_eq!(Message::decode(&msgs[3]).unwrap(), Message::End { req: 42 });
+        // An empty file is its `end` alone: no `data` carries 0 bytes.
+        assert_eq!(
+            data_messages(42, b"").unwrap(),
+            [Message::End { req: 42 }.encode().unwrap()]
+        );
+    }
+
+    #[test]
+    fn hello_is_sent_with_its_other_bits_clear() {
+        // NFX-10 §6.10: bits other than 0 and 1 are sent as 0 (and ignored when read).
+        for (flags, sent) in [(0, 0), (FLAG_FILES, 1), (3, 3), (253, 1), (0xFF, 3), (4, 0)] {
+            let b = Message::Hello { version: 1, flags }.encode().unwrap();
+            assert_eq!(b, [4, 1, sent], "{flags}");
+        }
     }
 
     #[test]
