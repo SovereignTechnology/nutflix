@@ -219,6 +219,15 @@ impl Cache {
     }
 }
 
+/// The segment upload in progress on a connection.
+struct Upload {
+    /// The request it answers.
+    request: u64,
+    /// The segment: its id in the swarm, and its sha256.
+    id: u64,
+    sha: String,
+}
+
 /// One WebRTC connection with a remote peer in one swarm, and what it has queued.
 pub(crate) struct Conn {
     pub rtc: Rtc,
@@ -231,7 +240,7 @@ pub(crate) struct Conn {
     /// Messages to send, each tagged with the upload (request id) it belongs to.
     out: VecDeque<(Option<u64>, Bytes)>,
     queued: usize,
-    upload: Option<u64>,
+    upload: Option<Upload>,
     budget: Bucket,
     pub wake: Instant,
     pub born: Instant,
@@ -315,6 +324,33 @@ impl Conn {
     /// Bytes waiting in the file channel's queue.
     fn files_queued(&self) -> usize {
         self.files.as_ref().map_or(0, FileChan::queued)
+    }
+
+    /// The swarm serves `segments` now (the revision it served was withdrawn, NFX-02 §6): an
+    /// upload of a segment they no longer name at its id ends. Its messages not yet written are
+    /// dropped and the request is answered `Absent`, which p2p-media-loader takes at any point
+    /// of a transfer: it cancels that download and asks elsewhere. An upload whose segment is
+    /// still named there, or whose last message has been written, is left as it is.
+    pub(crate) fn remapped(&mut self, segments: &[String]) {
+        let Some(u) = &self.upload else {
+            return;
+        };
+        let at = usize::try_from(u.id).ok().and_then(|i| segments.get(i));
+        if at == Some(&u.sha) {
+            return;
+        }
+        let (id, request) = (u.id, u.request);
+        let under_way = self.out.iter().any(|(tag, _)| *tag == Some(request));
+        cancel(self);
+        if under_way {
+            queue(self, None, &Command::Absent { id, request });
+        }
+    }
+
+    /// The segment channel's queue, each message with the upload it belongs to.
+    #[cfg(test)]
+    pub(crate) fn queued_messages(&self) -> Vec<(Option<u64>, Bytes)> {
+        self.out.iter().cloned().collect()
     }
 
     /// Close the file channel: a protocol error, no `hello`, or a stream room turned silent
@@ -624,7 +660,13 @@ impl Uploader {
         );
     }
 
-    fn command(&mut self, p: &mut Conn, cmd: Command, swarm: Option<&Swarm>, now: Instant) {
+    pub(crate) fn command(
+        &mut self,
+        p: &mut Conn,
+        cmd: Command,
+        swarm: Option<&Swarm>,
+        now: Instant,
+    ) {
         match cmd {
             Command::Request { id, request, from } => {
                 p.active = now;
@@ -637,9 +679,9 @@ impl Uploader {
                 let sha = usize::try_from(id)
                     .ok()
                     .and_then(|i| swarm?.segments.get(i).cloned());
-                let bytes = match sha {
+                let bytes = match &sha {
                     Some(sha) if self.budget.take(now, GLOBAL_BURST, GLOBAL_RATE) => {
-                        self.cache.get(&sha, &*self.store)
+                        self.cache.get(sha, &*self.store)
                     }
                     _ => None,
                 };
@@ -647,7 +689,7 @@ impl Uploader {
                 match bytes {
                     Some(bytes) if from <= bytes.len() => {
                         let data = bytes.slice(from..);
-                        p.upload = Some(request);
+                        p.upload = sha.map(|sha| Upload { request, id, sha });
                         p.served += 1;
                         let tag = Some(request);
                         queue(
@@ -670,7 +712,7 @@ impl Uploader {
             }
             Command::Cancel { request, .. } => {
                 p.active = now;
-                if p.upload == Some(request) {
+                if p.upload.as_ref().is_some_and(|u| u.request == request) {
                     cancel(p);
                 }
             }
@@ -688,7 +730,7 @@ fn cancel(p: &mut Conn) {
     if let Some(old) = p.upload.take() {
         let mut freed = 0;
         p.out.retain(|(tag, m)| {
-            let keep = *tag != Some(old);
+            let keep = *tag != Some(old.request);
             if !keep {
                 freed += m.len();
             }
@@ -818,6 +860,59 @@ mod tests {
             up.event(&mut p, data(id, true), None, None, Instant::now());
             assert!(p.files.as_ref().is_some_and(|f| f.hello_due().is_none()) && !p.dead);
         }
+    }
+
+    #[tokio::test]
+    async fn an_upload_ends_absent_only_when_its_segment_is_served_no_more() {
+        // The revision a swarm served is withdrawn (NFX-02 §6) and another's segments are served
+        // there now: an upload of a segment no longer named at its id ends, `Absent` instead of the
+        // rest of it. One still named there, or one written whole already, is left as it is.
+        let (mut up, mut p, [id, ..]) = mesh_conn("remap", false, 65_536).await;
+        open(&mut up, &mut p, id, "segments");
+        let bytes = vec![7u8; 3 * CHUNK];
+        let seg = up.store.put(&bytes).unwrap();
+        let other = up.store.put(b"another revision's segment").unwrap();
+        let swarm = Swarm {
+            segments: vec![seg.clone()],
+            loaded: vec![0],
+        };
+        let ask = |up: &mut Uploader, p: &mut Conn, request| {
+            let cmd = Command::Request {
+                id: 0,
+                request,
+                from: 0,
+            };
+            up.command(p, cmd, Some(&swarm), Instant::now());
+        };
+        let clear = |p: &mut Conn| {
+            p.out.clear();
+            p.queued = 0;
+        };
+        clear(&mut p);
+        ask(&mut up, &mut p, 1);
+        let whole = p.out.len();
+        assert!(whole >= 5, "Data, three chunks, Completed");
+        p.remapped(std::slice::from_ref(&seg));
+        assert_eq!(p.out.len(), whole, "still served there: it goes on");
+        // Its Data command and first bytes written: the rest is dropped, `Absent` instead.
+        for _ in 0..2 {
+            let (_, m) = p.out.pop_front().unwrap();
+            p.queued -= m.len();
+        }
+        p.remapped(std::slice::from_ref(&other));
+        let got: Vec<Vec<u8>> = p.out.iter().map(|(_, m)| m.to_vec()).collect();
+        assert_eq!(
+            got,
+            p2pml::encode(&Command::Absent { id: 0, request: 1 }).unwrap()
+        );
+        assert_eq!(p.queued, p.out.iter().map(|(_, m)| m.len()).sum::<usize>());
+        assert!(p.upload.is_none() && !p.dead);
+        // Written whole before the switch: nothing to end.
+        clear(&mut p);
+        ask(&mut up, &mut p, 2);
+        clear(&mut p);
+        p.remapped(&[other]);
+        assert!(p.out.is_empty() && p.upload.is_none());
     }
 
     #[test]

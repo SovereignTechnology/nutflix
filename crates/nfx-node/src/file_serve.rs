@@ -292,6 +292,10 @@ pub(crate) struct FileChan {
     todo: VecDeque<(u32, String)>,
     /// The file being sent: its request, its bytes, how far.
     sending: Option<(u32, Bytes, usize)>,
+    /// The file answers begun and not yet ended on the wire, by request, each with its file's
+    /// sha256: from when the file's turn comes until its `end` is written. What
+    /// [`FileChan::withdraw`] ends when the file is served no more.
+    answering: BTreeMap<u32, String>,
     /// Messages ready to write, each with the request it answers (`None`: our `hello`). Taken
     /// off with [`FileChan::pop_sent`] once written.
     pub out: VecDeque<(Option<u32>, Bytes)>,
@@ -338,6 +342,7 @@ impl FileChan {
             opened: now,
             todo: VecDeque::new(),
             sending: None,
+            answering: BTreeMap::new(),
             out,
             unsent: BTreeMap::new(),
             last_answer: now,
@@ -434,11 +439,37 @@ impl FileChan {
 
     fn cancel(&mut self, req: u32) {
         self.todo.retain(|(r, _)| *r != req);
+        self.drop_answer(req);
+    }
+
+    /// Drop the file answer to `req`: the bytes still to read and the messages not yet written.
+    fn drop_answer(&mut self, req: u32) {
         if self.sending.as_ref().is_some_and(|(r, _, _)| *r == req) {
             self.sending = None;
         }
         self.out.retain(|(r, _)| *r != Some(req));
         self.unsent.remove(&req);
+        self.answering.remove(&req);
+    }
+
+    /// What the channel serves now is `files`: each file answer under way, its `data` queued
+    /// or partly written, for a file `files` no longer names (its revision was withdrawn,
+    /// NFX-02 §6) ends at once. Its `data` not yet written is dropped and the request is answered
+    /// `missing` ("it will not serve it", NFX-10 §6.10), which ends the request for both sides;
+    /// the requester discards the bytes it had, and a send already counted stays counted on
+    /// both. The channel stays open, and the answers for files still named go on as they were.
+    /// Bytes already in the transport cannot be called back.
+    pub(crate) fn withdraw(&mut self, files: &VideoFiles) {
+        let gone: Vec<u32> = self
+            .answering
+            .iter()
+            .filter(|(_, sha)| !files.servable(sha))
+            .map(|(req, _)| *req)
+            .collect();
+        for req in gone {
+            self.drop_answer(req);
+            self.answer(req, &Message::Missing { req });
+        }
     }
 
     /// The front of `out` was written to the transport: take it off. A file counts toward its two
@@ -454,6 +485,7 @@ impl FileChan {
             self.book.begin(sha);
         }
         if is_last_answer(&msg) {
+            self.answering.remove(&req);
             self.book.answered(req);
         }
     }
@@ -464,7 +496,8 @@ impl FileChan {
     /// waits for the transport to drain. A file is read by `fetch` when its turn comes, and ends
     /// with `end` (an empty file is only that); it is `missing` if it is gone by then, or if
     /// `files`, what the channel serves now, no longer names it (its room turned silent, or the
-    /// video was forgotten), so no byte of it goes out under a policy that no longer holds.
+    /// video was forgotten), so no byte of it goes out under a policy that no longer holds. A file
+    /// whose answer had begun when that changed is ended by [`FileChan::withdraw`].
     pub(crate) fn refill(
         &mut self,
         buffered: usize,
@@ -487,6 +520,7 @@ impl FileChan {
                 if !bytes.is_empty() && hex::decode_to_slice(&sha, &mut raw).is_ok() {
                     self.unsent.insert(req, raw);
                 }
+                self.answering.insert(req, sha);
                 self.sending = Some((req, bytes, 0));
             }
             let queued = self.queued();
@@ -1257,6 +1291,88 @@ mod tests {
         assert_eq!(&got[8..], &want_init[..]);
         assert_eq!(f.served, 2);
         assert!(!f.busy());
+    }
+
+    #[test]
+    fn a_file_withdrawn_mid_answer_ends_missing_and_the_rest_go_on() {
+        // A revision withdrawn (NFX-02 §6) takes its files off what the channel serves. An answer
+        // already under way for one of them ends with `missing` (NFX-10 §6.10: it "will not serve
+        // it"): its `data` not yet written is dropped, the channel stays open, and the answers
+        // for files still served go on.
+        let x = fixture();
+        let now = Instant::now();
+        let mut f = chan(now);
+        let (mut yes, mut yes2) = (|| true, || true);
+        let mut read = |f: &mut FileChan, m: Message<'_>| {
+            f.read(
+                &m.encode().unwrap(),
+                &x.files,
+                &x.store,
+                now,
+                &mut yes,
+                &mut yes2,
+            )
+        };
+        let hello = Message::Hello {
+            version: 1,
+            flags: 0,
+        };
+        assert_eq!(read(&mut f, hello), Verdict::Fine);
+        for (req, s) in [(1, &x.big_sha), (2, &x.init_a)] {
+            assert_eq!(
+                read(&mut f, Message::Get { req, sha: sha(s) }),
+                Verdict::Fine
+            );
+        }
+        let fetch = |s: &str| x.store.get(s).ok().map(Bytes::from);
+        // The transport takes one more message: the big file's first `data` goes, the rest of it
+        // waits to be read.
+        f.refill(fc::MAX_QUEUED - FRAME, usize::MAX, &x.files, &mut |s| {
+            fetch(s)
+        });
+        assert_eq!(f.out.len(), 1);
+        f.pop_sent();
+        assert!(f.sending.is_some(), "under way");
+        // Served now: the same list without the big file.
+        let mut list = (*x.files.lists[&x.root]).clone();
+        list.files.retain(|e| e.sha256 != x.big_sha);
+        let mut served = VideoFiles::default();
+        served.insert(x.root.clone(), Arc::new(list));
+        assert!(!served.servable(&x.big_sha) && served.servable(&x.init_a));
+        f.withdraw(&served);
+        assert!(f.sending.is_none());
+        let got = drain(&mut f, &served, &x.store);
+        let mut want = vec![Message::Missing { req: 1 }.encode().unwrap()];
+        want.extend(data_messages(2, b"init a").unwrap());
+        assert_eq!(got, want, "missing, then the init whole");
+        assert_eq!(f.book.requests().open_count(), 0, "both ended");
+        assert_eq!(f.served, 1);
+
+        // An answer queued whole, none of it written: dropped, and `missing` instead. A file
+        // still named, or an answer whose `end` has been written, is left as it is.
+        assert_eq!(
+            read(
+                &mut f,
+                Message::Get {
+                    req: 3,
+                    sha: sha(&x.init_a)
+                }
+            ),
+            Verdict::Fine
+        );
+        f.refill(0, usize::MAX, &served, &mut |s| fetch(s));
+        assert_eq!(f.out.len(), 2, "its data and its end");
+        f.withdraw(&served);
+        assert_eq!(f.out.len(), 2, "still served: it goes on");
+        f.withdraw(&VideoFiles::default());
+        let got: Vec<Vec<u8>> = f.out.iter().map(|(_, b)| b.to_vec()).collect();
+        assert_eq!(got, [Message::Missing { req: 3 }.encode().unwrap()]);
+        assert!(f.unsent.is_empty(), "no data written: no send counted");
+        f.withdraw(&VideoFiles::default());
+        assert_eq!(f.out.len(), 1, "ended once");
+        f.pop_sent();
+        assert_eq!(f.book.requests().open_count(), 0);
+        assert!(f.answering.is_empty() && !f.busy());
     }
 
     #[test]

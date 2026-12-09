@@ -469,14 +469,16 @@ impl Shared {
         }
     }
 
-    /// Close them again (the creator deleted the video, NFX-02 §6). The mesh withdraws this
-    /// revision and the older ones at its address, never one published after the deletion,
-    /// and needs no hash list for it: its rooms and files go even when the list can no longer
-    /// be read or verified.
-    async fn forget_swarms(&self, manifest: &Verified<Manifest>) {
+    /// Close them again: the creator deleted the video with a deletion dated `deleted_at`
+    /// (NFX-02 §6). The mesh withdraws every revision at this address up to that date, this one,
+    /// older ones, and a later one a watch served meanwhile that the deletion still covers;
+    /// never one published after the deletion. It serves none of them again (one resolved before
+    /// the deletion and admitted after it included), and needs no hash list for it: their rooms
+    /// and files go even when the list can no longer be read or verified.
+    async fn forget_swarms(&self, manifest: &Verified<Manifest>, deleted_at: u64) {
         if let Some(mesh) = &self.mesh {
-            let _ = mesh.forget_files(manifest).await;
-            let _ = mesh.forget(manifest).await;
+            let _ = mesh.forget_files(manifest, deleted_at).await;
+            let _ = mesh.forget(manifest, deleted_at).await;
         }
         let Ok(bytes) = self.store.get(&manifest.root_hex()) else {
             return;
@@ -829,8 +831,10 @@ impl Shared {
                 }
                 _ = check.tick() => {
                     // Only an actual deletion stops seeding: a relay that forgot the
-                    // manifest (a restart) is not one.
-                    if matches!(self.relays.deleted(manifest, CONNECT_TIMEOUT).await, Ok(true)) {
+                    // manifest (a restart) is not one. Its date says how far it reaches.
+                    if let Ok(Some(deleted_at)) =
+                        self.relays.deleted(manifest, CONNECT_TIMEOUT).await
+                    {
                         if let Some(announcer) = &announcer {
                             let content = self.beacon(
                                 &seeded,
@@ -848,7 +852,7 @@ impl Shared {
                             )
                             .await;
                         }
-                        self.forget_swarms(manifest).await;
+                        self.forget_swarms(manifest, deleted_at).await;
                         self.share.forget(a);
                         self.set(a, VideoState::Deleted);
                         return Ok(());
@@ -951,11 +955,8 @@ impl Shared {
         let mut check = tokio::time::interval(self.deletion_check_every);
         loop {
             check.tick().await;
-            if matches!(
-                self.relays.deleted(&manifest, CONNECT_TIMEOUT).await,
-                Ok(true)
-            ) {
-                self.forget_swarms(&manifest).await;
+            if let Ok(Some(deleted_at)) = self.relays.deleted(&manifest, CONNECT_TIMEOUT).await {
+                self.forget_swarms(&manifest, deleted_at).await;
                 self.set(&a, VideoState::Deleted);
                 return Ok(());
             }

@@ -148,6 +148,11 @@ export class FileChannelProvider {
   readonly #delivered = new Set<string>();
   /** The files (by sha256) a peer delivered in this session, verified: not those another tier did. */
   readonly #fromPeer = new Set<string>();
+  /**
+   * Confirmations under way, by sha256: one peer transfer, which every caller asking for that file
+   * meanwhile shares. `callers` counts those still waiting; the transfer stops once none is.
+   */
+  readonly #confirming = new Map<string, { readonly ctl: AbortController; callers: number; readonly done: Promise<boolean> }>();
   readonly #dropped = new Set<string>();
   /** Each channel's `have`: what that channel claimed, never a replacement's. */
   readonly #haves = new WeakMap<FilePeer, Have>();
@@ -460,6 +465,8 @@ export class FileChannelProvider {
     if (this.#sweep !== undefined) clearInterval(this.#sweep);
     this.#sweep = undefined;
     for (const p of [...this.#peers.values(), ...this.#incoming.values()]) p.close();
+    for (const c of this.#confirming.values()) c.ctl.abort();
+    this.#confirming.clear();
     this.#peers.clear();
     this.#incoming.clear();
     this.#rooms.clear();
@@ -523,12 +530,58 @@ export class FileChannelProvider {
    * rendition (§6.10 "Which levels": its playlist and init verified "from any peer"). The copy
    * held is left as it is. Once a peer has delivered a file, it is never asked again for this:
    * at most one peer transfer per file confirms it. As a tier that is not the last with a chance,
-   * it gives up after one wait for a new peer (or when `signal` aborts).
+   * it gives up after one wait for a new peer.
+   *
+   * Calls for one file while its transfer is under way share it (renditions whose playlists name
+   * one init probe it at once): a peer sends it once, which settles every caller still waiting,
+   * where separate requests would have it sent twice and then answered `missing` (§6.10's two
+   * sends). The first call's `want` and `verify` serve them all: one sha256, one file. Each
+   * caller's `signal` is its own: an abort settles that caller false and leaves the transfer to
+   * the others, and stops it only when no caller waits any more. A transfer that fails is
+   * forgotten, so a later call asks again.
    */
   async confirm(want: WantLike, verify: (bytes: Uint8Array) => boolean, signal: AbortSignal): Promise<boolean> {
     if (this.#fromPeer.has(want.sha256)) return true;
     if (want.role === 'segment' || this.#destroyed || (!this.#o.findsPeers && this.ready === 0)) return false;
-    return (await this.#fromPeers({ ...want, lastChance: false }, verify, signal)) !== null;
+    if (signal.aborted) return false;
+    const sha = want.sha256;
+    let c = this.#confirming.get(sha);
+    if (c === undefined) {
+      const ctl = new AbortController();
+      const done = this.#fromPeers({ ...want, lastChance: false }, verify, ctl.signal).then(
+        (got) => got !== null,
+        () => false,
+      );
+      const entry = { ctl, callers: 0, done };
+      this.#confirming.set(sha, entry);
+      // Settled either way, it is forgotten: success is in #fromPeer, and a failure is retried.
+      void done.finally(() => {
+        if (this.#confirming.get(sha) === entry) this.#confirming.delete(sha);
+      });
+      c = entry;
+    }
+    const shared = c;
+    shared.callers += 1;
+    return new Promise<boolean>((resolve) => {
+      let waiting = true;
+      const leave = (ok: boolean): void => {
+        if (!waiting) return;
+        waiting = false;
+        shared.callers -= 1;
+        signal.removeEventListener('abort', onAbort);
+        resolve(ok);
+      };
+      const onAbort = (): void => {
+        leave(false);
+        if (shared.callers === 0) {
+          // No one waits for it: the transfer stops, and a later call starts a new one.
+          if (this.#confirming.get(sha) === shared) this.#confirming.delete(sha);
+          shared.ctl.abort();
+        }
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      void shared.done.then(leave);
+    });
   }
 
   /** The file from a peer, whatever is held: the waits and rounds `get` describes. */

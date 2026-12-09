@@ -193,6 +193,37 @@ class Server {
   eq('peer: a get after close', (await p.get(sha(small), 50)).t, 'closed');
 }
 {
+  // A server that stops serving a file mid-answer (its revision withdrawn, NFX-02 §6) ends the
+  // answer with `missing` after some `data` (NFX-10 §6.10: it "will not serve it"): the request
+  // settles `missing`, the bytes that came are dropped, and the channel stays open for the rest.
+  const [page, srv] = pair();
+  const asked: fc.Message[] = [];
+  srv.binaryType = 'arraybuffer';
+  srv.addEventListener('message', (e) => asked.push(fc.decode(new Uint8Array(e.data as ArrayBuffer))));
+  const why: string[] = [];
+  const p = new FilePeer('e'.repeat(64), page, (w) => why.push(w));
+  srv.send(fc.encode({ t: 'hello', version: 1, flags: fc.FLAG_FILES }));
+  await p.ready;
+  const f = bytes(3 * fc.MAX_DATA, 4);
+  const pending = p.get(sha(f), f.length);
+  await sleep(5);
+  const get = asked.find((m): m is Extract<fc.Message, { t: 'get' }> => m.t === 'get');
+  if (get === undefined) throw new Error('no get');
+  srv.send(fc.dataMessages(get.req, f)[0]!);
+  srv.send(fc.encode({ t: 'missing', req: get.req }));
+  eq('peer: missing after some data: settles missing', (await pending).t, 'missing');
+  eq('peer: no protocol error, the channel stays open', [p.closed, why, p.openRequests], [false, [], 0]);
+  const small = bytes(20, 8);
+  const next = p.get(sha(small), small.length);
+  await sleep(5);
+  const again = asked.filter((m): m is Extract<fc.Message, { t: 'get' }> => m.t === 'get')[1];
+  if (again === undefined) throw new Error('no second get');
+  for (const m of fc.dataMessages(again.req, small)) srv.send(m);
+  const got = await next;
+  eq('peer: and the next file comes whole', got.t === 'file' ? sha(got.bytes) : got.t, sha(small));
+  p.close();
+}
+{
   // Cancel: a request whose signal aborts sends cancel and settles cancelled.
   const [page, srv] = pair();
   const server = new Server(srv, new Map(), { mode: 'silent' });
@@ -819,6 +850,75 @@ const all = new Map([
   const ok = await prov.confirm(w, checks(sha(init)), new AbortController().signal);
   const played = await prov.get(w, checks(sha(init)), new AbortController().signal);
   eq('confirm: no peer sends it: not confirmed, the copy still plays', [ok, prov.fromPeer(sha(init)), played === null ? null : sha(played)], [false, false, sha(init)]);
+  prov.destroy();
+}
+// The provider's waits at 10 times, not 100, below: the 4 s give-up is then 400 ms, which the
+// servers' answers come well within on a busy host.
+const tenfold = clockAt(10);
+{
+  // Renditions that share one init probe it at once: their confirmations share one peer
+  // transfer, which settles them all. Separate requests would have it sent twice, and then the
+  // third answered `missing` (§6.10's two sends).
+  const prov = new FileChannelProvider({ root, ...tenfold });
+  const s = serverFor(prov, 'shared', all, { delayMs: 20 });
+  await sleep(5);
+  const w = want(sha(init));
+  prov.delivered(w, init);
+  const three = await Promise.all(['720p', '480p', '360p'].map((r) => prov.confirm({ ...w, rendition: r }, checks(sha(init)), new AbortController().signal)));
+  eq('confirm: three at once share one transfer, each confirmed', [three, s.gets, prov.fromPeer(sha(init))], [[true, true, true], 1, true]);
+  prov.destroy();
+}
+{
+  // Each caller's abort is its own: that caller is settled false at once, and the transfer goes
+  // on for the others.
+  const prov = new FileChannelProvider({ root, ...tenfold });
+  const s = serverFor(prov, 'own', all, { delayMs: 40 });
+  await sleep(5);
+  const w = want(sha(init));
+  const quits = new AbortController();
+  const a = prov.confirm(w, checks(sha(init)), quits.signal);
+  const b = prov.confirm(w, checks(sha(init)), new AbortController().signal);
+  await sleep(5);
+  quits.abort();
+  eq('confirm: an abort settles that caller alone, false', await a, false);
+  eq('confirm: the other still confirms, by the one transfer, never cancelled', [await b, s.gets, s.cancels], [true, 1, 0]);
+  prov.destroy();
+}
+{
+  // Once no caller waits, the transfer stops (`cancel`), and a later call asks again.
+  const prov = new FileChannelProvider({ root, ...tenfold });
+  const s = serverFor(prov, 'gone', all, { mode: 'silent' });
+  await sleep(5);
+  const w = want(sha(init));
+  const [c1, c2] = [new AbortController(), new AbortController()];
+  const p1 = prov.confirm(w, checks(sha(init)), c1.signal);
+  const p2 = prov.confirm(w, checks(sha(init)), c2.signal);
+  await sleep(10);
+  c1.abort();
+  await sleep(10);
+  eq('confirm: one caller left: still asked, nothing cancelled', [s.gets, s.cancels], [1, 0]);
+  c2.abort();
+  await sleep(10);
+  eq('confirm: none left: cancelled, both false', [await p1, await p2, s.cancels], [false, false, 1]);
+  const c3 = new AbortController();
+  const p3 = prov.confirm(w, checks(sha(init)), c3.signal);
+  await sleep(10);
+  eq('confirm: a later call asks again', s.gets, 2);
+  c3.abort();
+  eq('confirm: and is settled by its own abort', await p3, false);
+  prov.destroy();
+}
+{
+  // A failed confirmation is forgotten: a later call asks again. Two calls at once fail by one
+  // transfer, asking as often as one call alone does.
+  const prov = new FileChannelProvider({ root, ...fast });
+  const s = serverFor(prov, 'fails', all, { mode: 'missing' });
+  await sleep(5);
+  const w = want(sha(init));
+  const one = await prov.confirm(w, checks(sha(init)), new AbortController().signal);
+  const alone = s.gets;
+  const both = await Promise.all([0, 1].map(() => prov.confirm(w, checks(sha(init)), new AbortController().signal)));
+  eq('confirm: failed, then asked again, two callers by one transfer', [one, both, alone > 0, s.gets - alone], [false, [false, false], true, alone]);
   prov.destroy();
 }
 {
