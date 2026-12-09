@@ -89,7 +89,8 @@ pub fn load(app: &Path) -> Option<Setup> {
 
 /// Keep `setup` for the next start (mode 0600). Each save writes a file of its own and
 /// renames only that one, so two windows saving at once never put a half-written file in
-/// place.
+/// place. It is done once the directory is synced too: a file synced is not yet a name
+/// that survives a power cut.
 pub fn save(app: &Path, setup: &Setup) -> Result<(), String> {
     let path = app.join("node.json");
     let body = serde_json::to_vec_pretty(setup).map_err(|e| e.to_string())?;
@@ -104,7 +105,14 @@ pub fn save(app: &Path, setup: &Setup) -> Result<(), String> {
     if kept.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
-    kept
+    kept.and_then(|()| sync_dir(app))
+}
+
+/// Make what was named, renamed or removed in `dir` survive a power cut.
+fn sync_dir(dir: &Path) -> Result<(), String> {
+    File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| format!("{}: {e}", dir.display()))
 }
 
 /// A name in `dir` for a file on its way to becoming `name`, used by no other save or start
@@ -348,17 +356,20 @@ pub fn start(
 /// The key at `key`, made on the first start: `make` writes a new key to a path that does
 /// not exist yet, a fresh name beside `key`. Only a key made whole is linked into place, and
 /// never over one that is there; whatever a failed `make` left is removed, so the next start
-/// makes the key again. A key that is there is kept.
+/// makes the key again. A key that is there is kept. Either way the key's directory is
+/// synced before the node may use the key, so the name `key` survives a power cut and the
+/// next start finds the same key, not none: also when the key is one another start linked
+/// a moment ago and may not have synced yet.
 pub fn install_key(
     key: &Path,
     make: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<(), String> {
-    if std::fs::symlink_metadata(key).is_ok() {
-        return Ok(());
-    }
     let (Some(dir), Some(name)) = (key.parent(), key.file_name()) else {
         return Err(format!("{}: not a file's path", key.display()));
     };
+    if std::fs::symlink_metadata(key).is_ok() {
+        return sync_dir(dir);
+    }
     let new = fresh_name(dir, &name.to_string_lossy());
     let made = make(&new).and_then(|()| match std::fs::hard_link(&new, key) {
         Ok(()) => Ok(()),
@@ -367,7 +378,7 @@ pub fn install_key(
         Err(e) => Err(format!("{}: {e}", key.display())),
     });
     let _ = std::fs::remove_file(&new);
-    made
+    made.and_then(|()| sync_dir(dir))
 }
 
 /// Run `cmd` in the background. A thread made first starts it and waits for it to end, so
@@ -639,6 +650,15 @@ mod tests {
         install_key(&key, |_| panic!("made again")).unwrap();
         assert_eq!(std::fs::read(&key).unwrap(), b"made\n");
         assert_eq!(std::fs::read_dir(&app).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_directory_is_synced_or_the_failure_says_which() {
+        let app = scratch("sync");
+        sync_dir(&app).unwrap();
+        let gone = app.join("gone");
+        let e = sync_dir(&gone).unwrap_err();
+        assert!(e.starts_with(&gone.display().to_string()), "{e}");
     }
 
     #[test]

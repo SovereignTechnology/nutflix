@@ -457,9 +457,8 @@ fn a_node_starting_shows_its_log_and_not_the_form() {
     let _ = std::fs::remove_dir_all(&dir);
     nutflix_manager::node::private_dir(&dir).unwrap();
     let mut app = App::detached(Target::Own(dir.clone()), Hardened::default());
-    let mut cmd = std::process::Command::new("/bin/sh");
-    cmd.args(["-c", "sleep 2"]);
-    app.start.launched = Some(nutflix_manager::node::launch(cmd, || {}).unwrap());
+    // A node started and not yet ended, whatever the machine's timing.
+    app.start.launched = Some(nutflix_manager::node::Launched::default());
     let h = harness(app);
     h.get_by_label_contains("Starting your node");
     assert!(h.query_by_label("Start my node").is_none());

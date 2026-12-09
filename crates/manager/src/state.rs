@@ -279,7 +279,10 @@ impl State {
                     self.settings_refused = None;
                     self.resync = false;
                 }
-                None => unreadable(self),
+                // As a refusal: Options says why it has none yet, and a save waits on.
+                None => {
+                    self.settings_refused = Some("the node's answer could not be read".into());
+                }
             },
             Call::Add(v) => match read::<AddOk>(value) {
                 Some(_) => self.notice(
@@ -647,6 +650,23 @@ mod tests {
         assert!(s.notices.is_empty());
         s.reduce(answer(&mut fake, Call::SettingsGet));
         assert!(s.settings.is_some() && s.settings_refused.is_none());
+        // An answer that cannot be read is shown the same way, and a save waits on.
+        s.begin(&Call::SettingsSet(Default::default()));
+        s.reduce(Msg::Answer {
+            call: Call::SettingsSet(Default::default()),
+            result: Ok(serde_json::json!({"restarted": true})),
+            polled: false,
+        });
+        s.reduce(Msg::Answer {
+            call: Call::SettingsGet,
+            result: Ok(serde_json::json!({})),
+            polled: true,
+        });
+        assert!(s.saving());
+        assert_eq!(
+            s.settings_refused.as_deref(),
+            Some("the node's answer could not be read")
+        );
     }
 
     #[test]

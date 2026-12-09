@@ -25,7 +25,9 @@ pub struct Fake {
     /// Videos a `list` page holds.
     page: usize,
     settings: Settings,
-    keys: Vec<String>,
+    /// Creator keys by npub, each with the identity drawn for it when it was made: what a
+    /// `publish` under that key is signed as.
+    keys: Vec<(String, String)>,
     methods: Vec<&'static str>,
     away: bool,
 }
@@ -308,19 +310,22 @@ impl Fake {
                 })
             }
             Call::Keys => json(&KeysOk {
-                keys: self.keys.clone(),
+                keys: self.keys.iter().map(|(npub, _)| npub.clone()).collect(),
             }),
             Call::KeyCreate => {
-                let npub = format!("npub1{}", "q".repeat(57) + &self.keys.len().to_string());
-                self.keys.push(npub.clone());
+                // An npub of the right shape, told apart by its last character.
+                const BECH32: &[u8] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+                let last = BECH32[self.keys.len() % BECH32.len()] as char;
+                let npub = format!("npub1{}{last}", "q".repeat(57));
+                self.keys.push((npub.clone(), random_hex()));
                 json(&KeyCreateOk { npub })
             }
             Call::Publish(p) => {
-                if !self.keys.contains(&p.key) {
+                let Some((_, creator)) = self.keys.iter().find(|(npub, _)| *npub == p.key) else {
                     return Err(ErrorBody::about(ErrorCode::NotFound, "key"));
-                }
+                };
                 json(&PublishOk {
-                    a: format!("38504:{}:nfx:testnet:1:published", random_hex()),
+                    a: format!("38504:{creator}:nfx:testnet:1:published"),
                     relays: 1,
                 })
             }
@@ -421,20 +426,37 @@ mod tests {
             client: "t".into(),
         }))
         .unwrap();
-        let npub: KeyCreateOk =
-            serde_json::from_value(f.answer(&Call::KeyCreate).unwrap()).unwrap();
-        let publish = Call::Publish(Publish {
-            attempt: "0".repeat(proto::ATTEMPT_HEX),
-            package: "/srv/package".into(),
-            key: npub.npub,
-            title: "t".into(),
-            description: None,
-            alt: None,
-            tags: Vec::new(),
-        });
-        let made: PublishOk = serde_json::from_value(f.answer(&publish).unwrap()).unwrap();
-        assert!(is_key(creator(&made.a)), "{}", made.a);
-        assert_ne!(creator(&made.a), creator(&f.videos()[0].a));
+        let mut create = || -> String {
+            let made: KeyCreateOk =
+                serde_json::from_value(f.answer(&Call::KeyCreate).unwrap()).unwrap();
+            made.npub
+        };
+        let (first, second) = (create(), create());
+        assert_ne!(first, second);
+        let mut publish = |key: &str, attempt: char| -> String {
+            let call = Call::Publish(Publish {
+                attempt: attempt.to_string().repeat(proto::ATTEMPT_HEX),
+                package: "/srv/package".into(),
+                key: key.into(),
+                title: "t".into(),
+                description: None,
+                alt: None,
+                tags: Vec::new(),
+            });
+            let made: PublishOk = serde_json::from_value(f.answer(&call).unwrap()).unwrap();
+            made.a
+        };
+        let (a1, a2, b1) = (
+            publish(first.as_str(), '0'),
+            publish(first.as_str(), '1'),
+            publish(second.as_str(), '2'),
+        );
+        assert!(is_key(creator(&a1)), "{a1}");
+        // Every publish under one key comes from that key's creator, and another key's from
+        // another.
+        assert_eq!(creator(&a1), creator(&a2));
+        assert_ne!(creator(&a1), creator(&b1));
+        assert_ne!(creator(&a1), creator(&f.videos()[0].a));
     }
 
     #[test]

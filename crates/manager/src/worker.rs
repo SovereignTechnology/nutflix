@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::proto::{
-    Call, ErrorCode, HelloOk, List, ListOk, MAX_LIST_PAGES, MAX_LISTED, MAX_PER_SEC,
+    Call, ErrorCode, HelloOk, List, ListOk, MAX_LIST_PAGES, MAX_LISTED, MAX_PER_SEC, SettingsGetOk,
 };
 use crate::socket::{self, Error};
 
@@ -285,6 +285,14 @@ fn run(mut connect: Connect, cmds: &Receiver<Cmd>, msgs: &Sender<Msg>, wake: &dy
                 .saturating_duration_since(Instant::now());
             match cmds.recv_timeout(wait) {
                 Ok(Cmd::Do(call)) => {
+                    // A pass the window asks for keeps the interval the worker's own keep; a
+                    // page after a cursor is part of a pass already started, and goes at once.
+                    let pass = matches!(&call, Call::List(l) if l.cursor.is_none());
+                    if pass {
+                        std::thread::sleep(
+                            soonest(last_pass).saturating_duration_since(Instant::now()),
+                        );
+                    }
                     let changes = !matches!(
                         call,
                         Call::Hello(_)
@@ -300,7 +308,13 @@ fn run(mut connect: Connect, cmds: &Receiver<Cmd>, msgs: &Sender<Msg>, wake: &dy
                         next_settings = Some(Instant::now());
                         settings_wait = SETTINGS_RETRY;
                     }
-                    match ask(&mut *link, &mut budget, call, false, &mut rev, &send) {
+                    let asked = ask(&mut *link, &mut budget, call, false, &mut rev, &send);
+                    if pass {
+                        let answered = Instant::now();
+                        last_pass = Some(answered);
+                        next_list = next_list.max(answered + PASS_EVERY);
+                    }
+                    match asked {
                         Asked::Answered | Asked::Refused => {}
                         Asked::Lost(why) => break 'connected why,
                         Asked::Quit => return,
@@ -364,13 +378,29 @@ fn ask(
     send: &dyn Fn(Msg) -> bool,
 ) -> Asked {
     let result = match fetch(link, budget, &call) {
+        // Options that cannot be read are no answer: they are asked for again, as after a
+        // refusal, and the window says why it still has none.
+        Ok((value, _))
+            if matches!(call, Call::SettingsGet)
+                && serde_json::from_value::<SettingsGetOk>(value.clone()).is_err() =>
+        {
+            Err(Refusal {
+                code: None,
+                text: "the node's answer could not be read".into(),
+            })
+        }
         Ok((value, whole)) => {
-            if matches!(call, Call::List(_)) {
-                // A list read only in part keeps no revision, so the next pass reads it all.
-                // `fetch` read it as a list, so its revision is a list's.
-                *rev = whole
+            if let Call::List(asked) = &call {
+                // A list read only in part keeps no revision, so the next pass reads it all;
+                // so does one read from a cursor, which starts part way. `fetch` read it as a
+                // list, so its revision is a list's. `unchanged` holds only for the revision
+                // the request carried: to a request with none, or another, it keeps none,
+                // and the next pass reads the whole list.
+                let unchanged = value.get("unchanged").and_then(Value::as_bool) == Some(true);
+                *rev = (whole && asked.cursor.is_none())
                     .then(|| value.get("rev").and_then(Value::as_u64))
-                    .flatten();
+                    .flatten()
+                    .filter(|r| !unchanged || asked.rev == Some(*r));
             }
             Ok(value)
         }
@@ -510,6 +540,8 @@ mod tests {
         link: Box<dyn Link>,
         log: Log,
         refuse_settings: Arc<Mutex<usize>>,
+        /// `settings.get` answered with an empty object, after the refusals.
+        blank_settings: Arc<Mutex<usize>>,
         lose_on: Option<&'static str>,
     }
 
@@ -519,10 +551,11 @@ mod tests {
         }
 
         fn call(&mut self, call: &Call) -> Result<Value, Error> {
-            self.log
-                .lock()
-                .unwrap()
-                .push((call.method(), Instant::now()));
+            let name = match call {
+                Call::List(l) if l.cursor.is_some() => "list page",
+                call => call.method(),
+            };
+            self.log.lock().unwrap().push((name, Instant::now()));
             if self.lose_on == Some(call.method()) {
                 return Err(Error::Io(std::io::ErrorKind::ConnectionReset.into()));
             }
@@ -533,6 +566,11 @@ mod tests {
                     return Err(Error::Node(crate::proto::ErrorBody::new(
                         ErrorCode::Unavailable,
                     )));
+                }
+                let mut left = self.blank_settings.lock().unwrap();
+                if *left > 0 {
+                    *left -= 1;
+                    return Ok(serde_json::json!({}));
                 }
             }
             self.link.call(call)
@@ -546,8 +584,18 @@ mod tests {
         refuse_settings: usize,
         lose_on: Option<&'static str>,
     ) -> (Worker, Log) {
+        watched_blank(fake, refuse_settings, 0, lose_on)
+    }
+
+    fn watched_blank(
+        fake: &Arc<Mutex<Fake>>,
+        refuse_settings: usize,
+        blank_settings: usize,
+        lose_on: Option<&'static str>,
+    ) -> (Worker, Log) {
         let log: Log = Arc::default();
         let refusals = Arc::new(Mutex::new(refuse_settings));
+        let blanks = Arc::new(Mutex::new(blank_settings));
         let (shared, noted) = (fake.clone(), log.clone());
         let worker = Worker::spawn(
             Box::new(move || {
@@ -555,6 +603,7 @@ mod tests {
                     link: Fake::connect(&shared)?,
                     log: noted.clone(),
                     refuse_settings: refusals.clone(),
+                    blank_settings: blanks.clone(),
                     lose_on,
                 }) as Box<dyn Link>)
             }),
@@ -692,6 +741,83 @@ mod tests {
         assert_eq!(asked.len(), 3);
         assert!(asked[1] - asked[0] >= SETTINGS_RETRY);
         assert!(asked[2] - asked[1] >= SETTINGS_RETRY * 2);
+    }
+
+    fn times(log: &Log, name: &str) -> Vec<Instant> {
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _)| *m == name)
+            .map(|(_, t)| *t)
+            .collect()
+    }
+
+    #[test]
+    fn options_that_cannot_be_read_are_asked_for_again_as_after_a_refusal() {
+        let fake = Arc::new(Mutex::new(Fake::new()));
+        let (worker, log) = watched_blank(&fake, 0, 2, None);
+        let mut inbox = Inbox::new(&worker);
+        let unreadable = |m: &Msg| {
+            matches!(
+                m,
+                Msg::Answer {
+                    call: Call::SettingsGet,
+                    result: Err(Refusal { text, .. }),
+                    polled: true
+                } if text == "the node's answer could not be read"
+            )
+        };
+        inbox.wait_for(unreadable);
+        inbox.wait_for(unreadable);
+        let seen = inbox.wait_for(|m| {
+            matches!(
+                m,
+                Msg::Answer {
+                    call: Call::SettingsGet,
+                    ..
+                }
+            )
+        });
+        assert!(
+            matches!(seen.last(), Some(Msg::Answer { result: Ok(_), .. })),
+            "{seen:?}"
+        );
+        let asked = times(&log, "settings.get");
+        assert_eq!(asked.len(), 3);
+        assert!(asked[1] - asked[0] >= SETTINGS_RETRY);
+        assert!(asked[2] - asked[1] >= SETTINGS_RETRY * 2);
+    }
+
+    #[test]
+    fn a_pass_the_window_asks_for_keeps_the_interval_and_a_page_does_not_wait() {
+        let fake = Arc::new(Mutex::new(Fake::new()));
+        let (worker, log) = watched(&fake, 0, None);
+        let mut inbox = Inbox::new(&worker);
+        inbox.wait_for(is_list);
+        worker.send(Call::List(List::default()));
+        let asked = |m: &Msg| {
+            matches!(
+                m,
+                Msg::Answer {
+                    call: Call::List(_),
+                    polled: false,
+                    ..
+                }
+            )
+        };
+        inbox.wait_for(asked);
+        let lists = times(&log, "list");
+        assert!(lists[1] - lists[0] >= PASS_EVERY, "{lists:?}");
+        // A page after a cursor belongs to a pass already started: it goes at once.
+        worker.send(Call::List(List {
+            rev: None,
+            cursor: Some("2".into()),
+        }));
+        inbox.wait_for(asked);
+        let pages = times(&log, "list page");
+        assert_eq!(pages.len(), 1);
+        let last = *times(&log, "list").last().unwrap();
+        assert!(pages[0] - last < PASS_EVERY, "{:?}", pages[0] - last);
     }
 
     #[test]
@@ -902,17 +1028,77 @@ mod tests {
         );
         assert!(matches!(asked, Asked::Lost(ref why) if why.contains("list")));
         assert_eq!(rev, None);
-        let mut node = Says(
-            HelloOk::default(),
-            serde_json::json!({"rev": 7, "unchanged": true}),
+        let at = |rev| Call::List(List { rev, cursor: None });
+        let unchanged = || {
+            Says(
+                HelloOk::default(),
+                serde_json::json!({"rev": 7, "unchanged": true}),
+            )
+        };
+        // `unchanged` to a request that named no revision: none is kept, so the next pass
+        // reads the whole list rather than being told again that nothing changed.
+        ask(
+            &mut unchanged(),
+            &mut Budget::new(),
+            at(None),
+            true,
+            &mut rev,
+            &|_| true,
         );
+        assert_eq!(rev, None);
+        // A whole list, then `unchanged` to the revision it had: kept.
+        let mut whole = Says(
+            HelloOk::default(),
+            serde_json::json!({"rev": 7, "videos": []}),
+        );
+        ask(
+            &mut whole,
+            &mut Budget::new(),
+            at(None),
+            true,
+            &mut rev,
+            &|_| true,
+        );
+        assert_eq!(rev, Some(7));
         let sent = Mutex::new(Vec::new());
-        let asked = ask(&mut node, &mut Budget::new(), call, true, &mut rev, &|m| {
-            sent.lock().unwrap().push(m);
-            true
-        });
+        let asked = ask(
+            &mut unchanged(),
+            &mut Budget::new(),
+            at(rev),
+            true,
+            &mut rev,
+            &|m| {
+                sent.lock().unwrap().push(m);
+                true
+            },
+        );
         assert!(matches!(asked, Asked::Answered));
         assert_eq!(rev, Some(7));
+        // `unchanged` to another revision than the one asked about: none is kept.
+        let mut other = None;
+        ask(
+            &mut unchanged(),
+            &mut Budget::new(),
+            at(Some(5)),
+            true,
+            &mut other,
+            &|_| true,
+        );
+        assert_eq!(other, None);
+        // Nor by a list read from a cursor, part way through.
+        let from_cursor = Call::List(List {
+            rev: None,
+            cursor: Some("40".into()),
+        });
+        ask(
+            &mut whole,
+            &mut Budget::new(),
+            from_cursor,
+            true,
+            &mut other,
+            &|_| true,
+        );
+        assert_eq!(other, None);
         let sent = sent.into_inner().unwrap();
         let Some(Msg::Answer { result: Ok(v), .. }) = sent.first() else {
             panic!("{sent:?}");
@@ -951,8 +1137,11 @@ mod tests {
                     ErrorCode::RateLimited,
                 )));
             }
-            let Call::List(l) = call else {
-                return Ok(serde_json::json!({}));
+            let l = match call {
+                Call::List(l) => l,
+                // A readable answer: one without `settings` now counts as a refusal.
+                Call::SettingsGet => return Ok(serde_json::json!({"settings": {}})),
+                _ => return Ok(serde_json::json!({})),
             };
             let start: usize = l.cursor.as_deref().map_or(0, |c| c.parse().unwrap());
             let end = (start + 40).min(self.videos);

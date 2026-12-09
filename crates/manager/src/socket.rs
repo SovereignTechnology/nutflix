@@ -142,7 +142,11 @@ impl Client {
         self.next = self.next.checked_add(1).unwrap_or(1);
         let frame = proto::encode(&Request::new(id, call))
             .map_err(|_| Error::Protocol("a request too large to send"))?;
-        self.stream.write_all(&frame)?;
+        if let Err(e) = self.stream.write_all(&frame) {
+            // Part of a request may have gone: nothing more can be said on this stream.
+            let _ = self.stream.shutdown(Shutdown::Both);
+            return Err(e.into());
+        }
         let body = self.read_frame()?;
         let reply: Reply =
             proto::decode(&body).map_err(|_| Error::Protocol("a reply that is not one"))?;
@@ -158,24 +162,22 @@ impl Client {
 
     /// One reply frame's body. Its first byte may take up to `reply`; from then on the rest
     /// of it, header and body, must arrive within `frame` all told, however it trickles in.
-    /// A frame that does not ends the connection, as the protocol has it.
+    /// A reply that does not, or never starts, ends the connection: a late one would
+    /// otherwise be read as the answer to the next request.
     fn read_frame(&mut self) -> Result<Vec<u8>, Error> {
-        let mut header = [0u8; 4];
-        let start = Instant::now() + self.reply;
-        read_by(
-            &mut self.stream,
-            &mut header[..1],
-            start,
-            "the node did not answer in time",
-        )?;
-        let deadline = Instant::now() + self.frame;
+        let (reply, frame) = (self.reply, self.frame);
+        let stream = &mut self.stream;
         let whole = (|| {
+            let mut header = [0u8; 4];
+            let silent = "the node did not answer in time";
+            read_by(stream, &mut header[..1], Instant::now() + reply, silent)?;
+            let deadline = Instant::now() + frame;
             let late = "the node's reply did not arrive whole in time";
-            read_by(&mut self.stream, &mut header[1..], deadline, late)?;
+            read_by(stream, &mut header[1..], deadline, late)?;
             let len = proto::frame_len(header)
                 .map_err(|_| Error::Protocol("a reply that is empty or over the frame limit"))?;
             let mut body = vec![0u8; len];
-            read_by(&mut self.stream, &mut body, deadline, late)?;
+            read_by(stream, &mut body, deadline, late)?;
             Ok(body)
         })();
         if whole.is_err() {
@@ -505,11 +507,12 @@ mod tests {
     }
 
     #[test]
-    fn a_reply_that_never_starts_is_given_up_on() {
+    fn a_reply_that_never_starts_is_given_up_on_and_the_connection_with_it() {
         let dir = scratch("silent");
-        let path = writing_node(&dir, |_, _| {
-            std::thread::sleep(Duration::from_secs(2));
-            Ok(())
+        // Each answer comes, but late.
+        let path = writing_node(&dir, |request, s| {
+            std::thread::sleep(Duration::from_millis(700));
+            s.write_all(&honest(request))
         });
         let mut c = Client::connect(&path).unwrap();
         c.reply = Duration::from_millis(300);
@@ -518,6 +521,12 @@ mod tests {
                 assert_eq!(e.kind(), ErrorKind::TimedOut);
                 assert!(e.to_string().contains("did not answer"), "{e}");
             }
+            other => panic!("{other:?}"),
+        }
+        // The stream is closed: the late answer is never read as the next one's.
+        std::thread::sleep(Duration::from_millis(600));
+        match c.call(&Call::Status) {
+            Err(Error::Io(e)) => assert_eq!(e.kind(), ErrorKind::BrokenPipe, "{e}"),
             other => panic!("{other:?}"),
         }
     }
