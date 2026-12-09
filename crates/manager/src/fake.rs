@@ -1,6 +1,7 @@
 //! A node in memory that answers as `nutflixd` does (`docs/nfx/control.md` §4): for the tests,
 //! and for `nutflix-manager --demo`, which shows the window with no node at all.
 
+use std::collections::VecDeque;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher as _, Hasher as _};
 use std::sync::{Arc, Mutex};
@@ -9,9 +10,9 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::proto::{
-    self, AddOk, Call, Done, ErrorBody, ErrorCode, HelloOk, KeyCreateOk, KeysOk, LIST_PAGE, ListOk,
-    LookupOk, PublishOk, Reason, RemoveOk, RoutesOk, Settings, SettingsGetOk, SettingsSetOk,
-    SourcesOk, State, StatusOk, Video, cap, setting,
+    self, AddOk, Call, Done, ErrorBody, ErrorCode, HelloOk, KEPT_ATTEMPTS, KeyCreateOk, KeysOk,
+    LIST_PAGE, ListOk, LookupOk, MAX_KEYS, PublishOk, PublishStatusOk, Reason, RemoveOk, RoutesOk,
+    Settings, SettingsGetOk, SettingsSetOk, SourcesOk, State, StatusOk, Video, cap, setting,
 };
 use crate::socket::Error;
 use crate::worker::Link;
@@ -25,9 +26,14 @@ pub struct Fake {
     /// Videos a `list` page holds.
     page: usize,
     settings: Settings,
-    /// Creator keys by npub, each with the identity drawn for it when it was made: what a
+    /// Creator keys by npub, each with the public key in hex that the npub encodes: what a
     /// `publish` under that key is signed as.
     keys: Vec<(String, String)>,
+    /// What each `publish` answered, by its attempt: the latest [`KEPT_ATTEMPTS`], as the
+    /// node keeps them for `publish.status`.
+    outcomes: VecDeque<(String, PublishStatusOk)>,
+    /// How many more `publish.status` asks are told the publish is still running.
+    running_for: usize,
     methods: Vec<&'static str>,
     away: bool,
 }
@@ -112,9 +118,18 @@ impl Fake {
                 seeding: true,
             },
             keys: Vec::new(),
+            outcomes: VecDeque::new(),
+            running_for: 0,
             methods: Vec::new(),
             away: false,
         }
+    }
+
+    /// The same node, a publish of which `publish.status` says is still running for the
+    /// first `asks` it is asked.
+    pub fn publishing_for(mut self, asks: usize) -> Self {
+        self.running_for = asks;
+        self
     }
 
     /// The same node answering `list` in pages of `page` videos.
@@ -215,7 +230,7 @@ impl Fake {
                         .filter(|&i| i <= self.videos.len())
                         .ok_or_else(|| ErrorBody::about(ErrorCode::Invalid, "cursor"))?,
                 };
-                let end = (start + self.page).min(self.videos.len());
+                let end = start.saturating_add(self.page).min(self.videos.len());
                 json(&ListOk {
                     rev: self.rev,
                     unchanged: false,
@@ -313,24 +328,70 @@ impl Fake {
                 keys: self.keys.iter().map(|(npub, _)| npub.clone()).collect(),
             }),
             Call::KeyCreate => {
-                // An npub of the right shape, told apart by its last character.
-                const BECH32: &[u8] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
-                let last = BECH32[self.keys.len() % BECH32.len()] as char;
-                let npub = format!("npub1{}{last}", "q".repeat(57));
-                self.keys.push((npub.clone(), random_hex()));
+                // The protocol names no code for a key past the limit: the node will not
+                // make one, and keeps those it has.
+                if self.keys.len() >= MAX_KEYS {
+                    return Err(ErrorBody::new(ErrorCode::Denied));
+                }
+                // A public key drawn afresh, and the npub that encodes it (NIP-19).
+                let public = random_bytes();
+                let npub = bech32("npub", &public);
+                self.keys.push((npub.clone(), hex(&public)));
                 json(&KeyCreateOk { npub })
             }
             Call::Publish(p) => {
-                let Some((_, creator)) = self.keys.iter().find(|(npub, _)| *npub == p.key) else {
-                    return Err(ErrorBody::about(ErrorCode::NotFound, "key"));
+                if self
+                    .outcomes
+                    .iter()
+                    .any(|(attempt, _)| *attempt == p.attempt)
+                {
+                    return Err(ErrorBody::new(ErrorCode::Conflict));
+                }
+                let made = match self.keys.iter().find(|(npub, _)| *npub == p.key) {
+                    Some((_, creator)) => Ok(PublishOk {
+                        a: format!("38504:{creator}:nfx:testnet:1:published"),
+                        relays: 1,
+                    }),
+                    None => Err(ErrorBody::about(ErrorCode::NotFound, "key")),
                 };
-                json(&PublishOk {
-                    a: format!("38504:{creator}:nfx:testnet:1:published"),
-                    relays: 1,
-                })
+                let outcome = match &made {
+                    Ok(ok) => PublishStatusOk {
+                        running: false,
+                        a: Some(ok.a.clone()),
+                        relays: Some(ok.relays),
+                        error: None,
+                        field: None,
+                    },
+                    Err(e) => PublishStatusOk {
+                        running: false,
+                        a: None,
+                        relays: None,
+                        error: Some(e.code),
+                        field: e.field.clone(),
+                    },
+                };
+                self.outcomes.push_back((p.attempt.clone(), outcome));
+                if self.outcomes.len() > KEPT_ATTEMPTS {
+                    self.outcomes.pop_front();
+                }
+                made.and_then(|ok| json(&ok))
             }
-            // The fake answers each publish at once and keeps no outcome to read later.
-            Call::PublishStatus(_) => Err(ErrorBody::new(ErrorCode::NotFound)),
+            Call::PublishStatus(s) => {
+                let Some((_, outcome)) = self.outcomes.iter().find(|(a, _)| *a == s.attempt) else {
+                    return Err(ErrorBody::new(ErrorCode::NotFound));
+                };
+                if self.running_for > 0 {
+                    self.running_for -= 1;
+                    return json(&PublishStatusOk {
+                        running: true,
+                        a: None,
+                        relays: None,
+                        error: None,
+                        field: None,
+                    });
+                }
+                json(outcome)
+            }
             Call::Shutdown => {
                 self.away = true;
                 json(&Done {})
@@ -350,16 +411,89 @@ impl Fake {
     }
 }
 
-/// 32 bytes in hex, drawn from the standard library's per-process random hash keys: enough
-/// for a demonstration key that is never used to sign, and a different one each time.
-fn random_hex() -> String {
-    let mut hex = String::with_capacity(64);
-    for i in 0..4u64 {
+/// 32 bytes drawn from the standard library's per-process random hash keys: enough for a
+/// demonstration key that is never used to sign, and a different one each time.
+fn random_bytes() -> [u8; 32] {
+    let mut bytes = [0u8; 32];
+    for (i, part) in bytes.as_chunks_mut::<8>().0.iter_mut().enumerate() {
         let mut h = RandomState::new().build_hasher();
-        h.write_u64(i);
-        hex.push_str(&format!("{:016x}", h.finish()));
+        h.write_u64(i as u64);
+        *part = h.finish().to_be_bytes();
     }
-    hex
+    bytes
+}
+
+fn random_hex() -> String {
+    hex(&random_bytes())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The bech32 alphabet (BIP-173).
+const BECH32: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+
+/// `data` in bech32 under the prefix `hrp`, as NIP-19 writes a key: `npub1…`. The bytes
+/// are regrouped into 5-bit values, the last padded with zero bits, and six checksum
+/// values follow (BIP-173).
+fn bech32(hrp: &str, data: &[u8]) -> String {
+    let mut values = Vec::with_capacity(data.len() * 8 / 5 + 1);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for &b in data {
+        acc = ((acc << 8) | u32::from(b)) & 0xfff;
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            values.push(((acc >> bits) & 31) as u8);
+        }
+    }
+    if bits > 0 {
+        values.push(((acc << (5 - bits)) & 31) as u8);
+    }
+    let mut summed = hrp_values(hrp);
+    summed.extend(&values);
+    summed.extend([0; 6]);
+    let sum = polymod(&summed) ^ 1;
+    let check = (0..6).map(|i| ((sum >> (5 * (5 - i))) & 31) as u8);
+    let mut out = format!("{hrp}1");
+    out.extend(
+        values
+            .into_iter()
+            .chain(check)
+            .map(|v| BECH32[usize::from(v)] as char),
+    );
+    out
+}
+
+/// The prefix as the checksum covers it: each byte's high bits, a zero, then its low bits.
+fn hrp_values(hrp: &str) -> Vec<u8> {
+    let mut v: Vec<u8> = hrp.bytes().map(|b| b >> 5).collect();
+    v.push(0);
+    v.extend(hrp.bytes().map(|b| b & 31));
+    v
+}
+
+/// The bech32 checksum function over 5-bit values (BIP-173).
+fn polymod(values: &[u8]) -> u32 {
+    const GEN: [u32; 5] = [
+        0x3b6a_57b2,
+        0x2650_8e6d,
+        0x1ea1_19fa,
+        0x3d42_33dd,
+        0x2a14_62b3,
+    ];
+    let mut chk = 1u32;
+    for &v in values {
+        let top = chk >> 25;
+        chk = ((chk & 0x01ff_ffff) << 5) ^ u32::from(v);
+        for (i, g) in GEN.iter().enumerate() {
+            if (top >> i) & 1 == 1 {
+                chk ^= g;
+            }
+        }
+    }
+    chk
 }
 
 fn json<T: Serialize>(v: &T) -> Result<Value, ErrorBody> {
@@ -457,6 +591,146 @@ mod tests {
         assert_eq!(creator(&a1), creator(&a2));
         assert_ne!(creator(&a1), creator(&b1));
         assert_ne!(creator(&a1), creator(&f.videos()[0].a));
+    }
+
+    /// The 32 bytes an npub encodes, once its prefix and checksum are checked.
+    fn npub_bytes(npub: &str) -> Vec<u8> {
+        let (hrp, data) = npub.rsplit_once('1').unwrap();
+        assert_eq!(hrp, "npub");
+        let values: Vec<u8> = data
+            .bytes()
+            .map(|c| BECH32.iter().position(|&x| x == c).unwrap() as u8)
+            .collect();
+        let mut summed = hrp_values(hrp);
+        summed.extend(&values);
+        assert_eq!(polymod(&summed), 1, "{npub}: bad checksum");
+        let (mut out, mut acc, mut bits) = (Vec::new(), 0u32, 0u32);
+        for &v in &values[..values.len() - 6] {
+            acc = ((acc << 5) | u32::from(v)) & 0xfff;
+            bits += 5;
+            if bits >= 8 {
+                bits -= 8;
+                out.push((acc >> bits) as u8);
+            }
+        }
+        // What is left over is padding, all zero.
+        assert!(
+            bits < 5 && (acc & ((1 << bits) - 1)) == 0,
+            "{npub}: bad padding"
+        );
+        out
+    }
+
+    fn create(f: &mut Fake) -> Result<String, ErrorBody> {
+        let made: KeyCreateOk = serde_json::from_value(f.answer(&Call::KeyCreate)?).unwrap();
+        Ok(made.npub)
+    }
+
+    fn publish(key: &str, attempt: char) -> Call {
+        Call::Publish(Publish {
+            attempt: attempt.to_string().repeat(proto::ATTEMPT_HEX),
+            package: "/srv/package".into(),
+            key: key.into(),
+            title: "t".into(),
+            description: None,
+            alt: None,
+            tags: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn a_demo_key_is_an_npub_of_the_creator_its_publishes_are_signed_as() {
+        // The encoder against known keys: NIP-19's example, and 32 bytes of 0xab.
+        let known = "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d";
+        let bytes: Vec<u8> = (0..32)
+            .map(|i| u8::from_str_radix(&known[2 * i..2 * i + 2], 16).unwrap())
+            .collect();
+        assert_eq!(
+            bech32("npub", &bytes),
+            "npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6"
+        );
+        assert_eq!(
+            bech32("npub", &[0xab; 32]),
+            "npub14w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w4scf6zts"
+        );
+        assert_eq!(npub_bytes(&bech32("npub", &bytes)), bytes);
+
+        let mut f = Fake::new();
+        let npub = create(&mut f).unwrap();
+        assert_eq!(npub.len(), proto::limit::NPUB);
+        let made: PublishOk =
+            serde_json::from_value(f.answer(&publish(&npub, '0')).unwrap()).unwrap();
+        // The npub decodes to the very key the address names as its creator.
+        assert_eq!(hex(&npub_bytes(&npub)), creator(&made.a));
+    }
+
+    #[test]
+    fn no_more_keys_are_made_than_a_node_holds() {
+        let mut f = Fake::new();
+        let made: Vec<String> = (0..MAX_KEYS).map(|_| create(&mut f).unwrap()).collect();
+        let e = create(&mut f).unwrap_err();
+        assert_eq!(e.code, ErrorCode::Denied);
+        let held: KeysOk = serde_json::from_value(f.answer(&Call::Keys).unwrap()).unwrap();
+        assert_eq!(held.keys, made);
+        // Each its own: a publish under the last is signed by the last.
+        let mut unique = made.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), MAX_KEYS);
+        let last = made.last().unwrap();
+        let a: PublishOk = serde_json::from_value(f.answer(&publish(last, '0')).unwrap()).unwrap();
+        assert_eq!(hex(&npub_bytes(last)), creator(&a.a));
+    }
+
+    #[test]
+    fn a_page_as_long_as_any_ends_where_the_library_does() {
+        let mut f = Fake::new().paging(usize::MAX);
+        let held = f.videos().len();
+        let end = held.to_string();
+        for (cursor, left) in [("1", held - 1), (end.as_str(), 0)] {
+            let page: ListOk = serde_json::from_value(
+                f.answer(&Call::List(proto::List {
+                    rev: None,
+                    cursor: Some(cursor.into()),
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(page.videos.map(|v| v.len()), Some(left));
+            assert_eq!(page.next, None);
+        }
+    }
+
+    #[test]
+    fn a_publish_s_outcome_is_read_by_its_attempt() {
+        let mut f = Fake::new().publishing_for(1);
+        let npub = create(&mut f).unwrap();
+        let made: PublishOk =
+            serde_json::from_value(f.answer(&publish(&npub, '0')).unwrap()).unwrap();
+        // The same attempt again is refused, not published twice.
+        assert_eq!(
+            f.answer(&publish(&npub, '0')).unwrap_err().code,
+            ErrorCode::Conflict
+        );
+        let status = |f: &mut Fake, attempt: char| {
+            f.answer(&Call::PublishStatus(proto::PublishStatus {
+                attempt: attempt.to_string().repeat(proto::ATTEMPT_HEX),
+            }))
+            .map(|v| serde_json::from_value::<PublishStatusOk>(v).unwrap())
+        };
+        assert!(status(&mut f, '0').unwrap().running);
+        let done = status(&mut f, '0').unwrap();
+        assert!(!done.running);
+        assert_eq!((done.a, done.relays), (Some(made.a), Some(1)));
+        // A refused publish is kept as its error; one never made is not found.
+        let stranger = bech32("npub", &[0xab; 32]);
+        f.answer(&publish(&stranger, '1')).unwrap_err();
+        let refused = status(&mut f, '1').unwrap();
+        assert_eq!(
+            (refused.error, refused.field.as_deref()),
+            (Some(ErrorCode::NotFound), Some("key"))
+        );
+        assert_eq!(status(&mut f, '2').unwrap_err().code, ErrorCode::NotFound);
     }
 
     #[test]

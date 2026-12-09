@@ -63,12 +63,51 @@ pub fn app_path() -> Result<PathBuf, String> {
 }
 
 /// Make this app's directory `dir` if it is missing (and the directories above it), and
-/// refuse it unless it is this user's and closed to everyone else.
+/// refuse it unless it is this user's and closed to everyone else. Each directory made is
+/// synced into the one above it, so the setup and the node's key kept in `dir` are not lost
+/// with it in a power cut.
 pub fn prepare(dir: &Path) -> Result<(), String> {
+    prepare_with(dir, &mut sync_dir)
+}
+
+/// [`prepare`], each directory synced by `sync`.
+fn prepare_with(
+    dir: &Path,
+    sync: &mut dyn FnMut(&Path) -> Result<(), String>,
+) -> Result<(), String> {
     if let Some(base) = dir.parent() {
-        std::fs::create_dir_all(base).map_err(|e| format!("{}: {e}", base.display()))?;
+        make_dirs(base, sync)?;
     }
-    private_dir(dir)
+    private_dir_with(dir, sync)
+}
+
+/// Make `dir` and each directory above it that is missing, as `create_dir_all` does, and
+/// sync the directory each was made in, from the top down: a directory made is there after
+/// a power cut only once the directory that names it is synced.
+fn make_dirs(dir: &Path, sync: &mut dyn FnMut(&Path) -> Result<(), String>) -> Result<(), String> {
+    let mut missing = Vec::new();
+    let mut at = Some(dir);
+    while let Some(d) = at.filter(|d| !d.as_os_str().is_empty()) {
+        match std::fs::symlink_metadata(d) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(d);
+                at = d.parent();
+            }
+            _ => break,
+        }
+    }
+    for d in missing.into_iter().rev() {
+        match std::fs::create_dir(d) {
+            Ok(()) => {}
+            // Made a moment ago by another start: synced here all the same.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && d.is_dir() => {}
+            Err(e) => return Err(format!("{}: {e}", d.display())),
+        }
+        if let Some(parent) = d.parent() {
+            sync(parent)?;
+        }
+    }
+    Ok(())
 }
 
 /// The own node's control socket.
@@ -150,6 +189,17 @@ fn fresh_file(dir: &Path, name: &str) -> Result<(PathBuf, File), String> {
         dir.display(),
         last.map_or_else(String::new, |e| e.to_string())
     ))
+}
+
+/// The setup as the node will take it: relays it takes ([`check_relays`]) and a storage
+/// folder named by an absolute path. It is checked before it is saved, so a setup the node
+/// would refuse never takes the place of one it took.
+pub fn check_setup(setup: &Setup) -> Result<(), String> {
+    check_relays(&setup.relays)?;
+    if !setup.store.is_absolute() {
+        return Err("the storage folder must be an absolute path".into());
+    }
+    Ok(())
 }
 
 /// The relays as the node will take them: one to [`proto::limit::RELAYS`], each `wss://`
@@ -297,14 +347,11 @@ pub fn start(
             "{var} is set, and the node would start without it: start nutflixd under that wrapper yourself and attach with --socket"
         ));
     }
-    check_relays(&setup.relays)?;
-    if !setup.store.is_absolute() {
-        return Err("the storage folder must be an absolute path".into());
-    }
+    check_setup(setup)?;
     let nutflixd = sibling()?;
     private_dir(&app.join("run"))?;
     private_dir(&app.join("node"))?;
-    std::fs::create_dir_all(&setup.store).map_err(|e| format!("{}: {e}", setup.store.display()))?;
+    make_dirs(&setup.store, &mut sync_dir)?;
 
     let key = app.join("node.key");
     install_key(&key, |new| {
@@ -432,8 +479,18 @@ fn fixed_env(mut cmd: Command) -> Command {
 
 /// Make `dir` a directory of mode 0700 that this user owns, if it is not there (its parent
 /// must exist), and refuse it otherwise: a symlink, not a directory, another user's, or
-/// open to group or others. The node checks its socket's directory the same way.
+/// open to group or others. The node checks its socket's directory the same way. The
+/// directory above it is then synced, so `dir` survives a power cut: also when another
+/// start made it a moment ago and has not synced it yet.
 pub fn private_dir(dir: &Path) -> Result<(), String> {
+    private_dir_with(dir, &mut sync_dir)
+}
+
+/// [`private_dir`], the directory above it synced by `sync`.
+fn private_dir_with(
+    dir: &Path,
+    sync: &mut dyn FnMut(&Path) -> Result<(), String>,
+) -> Result<(), String> {
     match std::fs::DirBuilder::new().mode(0o700).create(dir) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -450,7 +507,9 @@ pub fn private_dir(dir: &Path) -> Result<(), String> {
     if m.mode() & 0o077 != 0 {
         return refuse("is open to group or others; chmod 700 it");
     }
-    Ok(())
+    dir.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map_or(Ok(()), sync)
 }
 
 #[cfg(test)]
@@ -650,6 +709,64 @@ mod tests {
         install_key(&key, |_| panic!("made again")).unwrap();
         assert_eq!(std::fs::read(&key).unwrap(), b"made\n");
         assert_eq!(std::fs::read_dir(&app).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn each_directory_made_on_the_way_is_synced_into_the_one_above_it() {
+        let root = scratch("made");
+        let app = root.join("a").join("b").join("app");
+        let mut synced = Vec::new();
+        prepare_with(&app, &mut |d: &Path| {
+            synced.push(d.to_owned());
+            sync_dir(d)
+        })
+        .unwrap();
+        // From the top down, the app's own directory last.
+        let (a, b) = (root.join("a"), root.join("a").join("b"));
+        assert_eq!(synced, [root.clone(), a.clone(), b.clone()]);
+        let mode = std::fs::metadata(&app).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        // Once they are there, only the app's directory is synced again, into its parent.
+        synced.clear();
+        prepare_with(&app, &mut |d: &Path| {
+            synced.push(d.to_owned());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(synced, std::slice::from_ref(&b));
+        // So is a storage folder made on the way.
+        synced.clear();
+        let store = root.join("s").join("t");
+        make_dirs(&store, &mut |d: &Path| {
+            synced.push(d.to_owned());
+            Ok(())
+        })
+        .unwrap();
+        assert!(store.is_dir());
+        assert_eq!(synced, [root.clone(), root.join("s")]);
+        // A sync that fails is the failure, and names the directory.
+        let e = prepare_with(&root.join("c").join("app"), &mut |d: &Path| {
+            Err(format!("{}: refused", d.display()))
+        })
+        .unwrap_err();
+        assert_eq!(e, format!("{}: refused", root.display()));
+    }
+
+    #[test]
+    fn a_setup_the_node_would_refuse_is_refused_before_it_is_saved() {
+        let relays = vec!["wss://relay.example".to_owned()];
+        let setup = |store: &str| Setup {
+            store: store.into(),
+            relays: relays.clone(),
+        };
+        assert!(check_setup(&setup("/srv/videos")).is_ok());
+        let e = check_setup(&setup("relative")).unwrap_err();
+        assert!(e.contains("absolute"), "{e}");
+        let bad = Setup {
+            relays: vec!["ws://relay.example".into()],
+            ..setup("/srv/videos")
+        };
+        assert!(check_setup(&bad).is_err());
     }
 
     #[test]

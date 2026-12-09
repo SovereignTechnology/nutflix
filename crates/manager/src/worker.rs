@@ -5,7 +5,10 @@
 //! window asks for in between, and reconnects when the node goes away. It asks only for
 //! what the node's `hello` offers, and never more often than the protocol lets it: at most
 //! [`MAX_PER_SEC`] requests a second on a connection, polls, pages and the window's own
-//! requests together, and a pass of `list` at most every [`PASS_EVERY`].
+//! requests together, and a pass of `list` at most every [`PASS_EVERY`]. A request from the
+//! window waits for no more than one page of a pass: the pass stops there and is read again
+//! after it. A `publish` whose answer was lost is never sent again: how it went is read by
+//! its attempt with `publish.status`, on whichever connection comes next.
 
 use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -15,7 +18,8 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::proto::{
-    Call, ErrorCode, HelloOk, List, ListOk, MAX_LIST_PAGES, MAX_LISTED, MAX_PER_SEC, SettingsGetOk,
+    Call, ErrorBody, ErrorCode, HelloOk, List, ListOk, MAX_LIST_PAGES, MAX_LISTED, MAX_PER_SEC,
+    Publish, PublishOk, PublishStatus, PublishStatusOk, SettingsGetOk, cap,
 };
 use crate::socket::{self, Error};
 
@@ -32,6 +36,8 @@ pub const RETRY: Duration = Duration::from_secs(2);
 /// refusal doubles it, up to [`SETTINGS_RETRY_MAX`].
 pub const SETTINGS_RETRY: Duration = Duration::from_secs(1);
 pub const SETTINGS_RETRY_MAX: Duration = Duration::from_secs(30);
+/// How often a publish whose answer was lost is asked about (`docs/nfx/control.md` §4.9).
+pub const PUBLISH_STATUS_EVERY: Duration = Duration::from_secs(1);
 
 /// A connection requests travel over: a node's socket, or [`crate::fake::Fake`].
 pub trait Link: Send {
@@ -97,7 +103,9 @@ pub enum Msg {
     },
     /// A request the window sent, and the connection was lost before its answer came:
     /// whether the node did it is not known. It is not sent again. Comes before the
-    /// [`Msg::Down`] that says why.
+    /// [`Msg::Down`] that says why. A `publish` is read back by its attempt instead, once
+    /// connected again: it comes as its own [`Msg::Answer`] then, and as this only when the
+    /// node no longer holds how it went.
     Unknown(Call),
 }
 
@@ -187,6 +195,9 @@ enum Asked {
     Answered,
     /// The node refused it; the connection is fine.
     Refused,
+    /// A pass of `list` stopped at a page because the window asked for something: none of
+    /// it was sent on. The request, to ask again.
+    Interrupted(Call),
     /// The connection is gone, or the far end stopped speaking the protocol.
     Lost(String),
     /// The window is gone.
@@ -200,6 +211,12 @@ fn run(mut connect: Connect, cmds: &Receiver<Cmd>, msgs: &Sender<Msg>, wake: &dy
         ok
     };
     let mut down: Option<String> = None;
+    // Publishes the window sent whose answer was lost, on this connection or an earlier one:
+    // how each went is read by its attempt, at most every PUBLISH_STATUS_EVERY.
+    let mut lost: Vec<Publish> = Vec::new();
+    let mut next_recover = Instant::now();
+    // Requests from the window taken while a pass of `list` was read: they go first.
+    let mut queued: VecDeque<Cmd> = VecDeque::new();
     loop {
         let mut link = match connect() {
             Ok(link) => link,
@@ -211,7 +228,7 @@ fn run(mut connect: Connect, cmds: &Receiver<Cmd>, msgs: &Sender<Msg>, wake: &dy
                     }
                     down = Some(why);
                 }
-                if !idle(cmds, RETRY, &send) {
+                if !idle(cmds, &mut queued, RETRY, &send) {
                     return;
                 }
                 continue;
@@ -237,8 +254,18 @@ fn run(mut connect: Connect, cmds: &Receiver<Cmd>, msgs: &Sender<Msg>, wake: &dy
             let now = Instant::now();
             last.map_or(now, |t| (t + PASS_EVERY).max(now))
         };
-        let lost = 'connected: loop {
+        let gone = 'connected: loop {
             let now = Instant::now();
+            if !lost.is_empty() && now >= next_recover {
+                let offered = hello.has(cap::PUBLISH);
+                let asked = recover(&mut *link, &mut budget, offered, &mut lost, &send);
+                next_recover = Instant::now() + PUBLISH_STATUS_EVERY;
+                match asked {
+                    Asked::Lost(why) => break 'connected why,
+                    Asked::Quit => return,
+                    _ => {}
+                }
+            }
             let mut polls = Vec::new();
             if next_settings.is_some_and(|t| now >= t) {
                 polls.push(Call::SettingsGet);
@@ -260,7 +287,16 @@ fn run(mut connect: Connect, cmds: &Receiver<Cmd>, msgs: &Sender<Msg>, wake: &dy
                     budget.wait();
                     next_list = Instant::now() + LIST_EVERY;
                 }
-                let asked = ask(&mut *link, &mut budget, call, true, &mut rev, &send);
+                let mut window = || waiting(cmds, &mut queued);
+                let asked = ask(
+                    &mut *link,
+                    &mut budget,
+                    call,
+                    true,
+                    &mut rev,
+                    &send,
+                    &mut window,
+                );
                 if pass {
                     let answered = Instant::now();
                     last_pass = Some(answered);
@@ -273,17 +309,30 @@ fn run(mut connect: Connect, cmds: &Receiver<Cmd>, msgs: &Sender<Msg>, wake: &dy
                         settings_wait = (settings_wait * 2).min(SETTINGS_RETRY_MAX);
                     }
                     Asked::Answered | Asked::Refused => {}
+                    // The window's request goes first; the pass is read again, whole, as soon
+                    // as one may start.
+                    Asked::Interrupted(_) => next_list = soonest(last_pass),
                     Asked::Lost(why) => break 'connected why,
                     Asked::Quit => return,
                 }
             }
-            let wait = [Some(next_list), Some(next_status), next_settings]
-                .into_iter()
-                .flatten()
-                .min()
-                .unwrap_or(next_list)
-                .saturating_duration_since(Instant::now());
-            match cmds.recv_timeout(wait) {
+            let recovering = (!lost.is_empty()).then_some(next_recover);
+            let wait = [
+                Some(next_list),
+                Some(next_status),
+                next_settings,
+                recovering,
+            ]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or(next_list)
+            .saturating_duration_since(Instant::now());
+            let next = match queued.pop_front() {
+                Some(cmd) => Ok(cmd),
+                None => cmds.recv_timeout(wait),
+            };
+            match next {
                 Ok(Cmd::Do(call)) => {
                     // A pass the window asks for keeps the interval the worker's own keep; a
                     // page after a cursor is part of a pass already started, and goes at once.
@@ -308,7 +357,20 @@ fn run(mut connect: Connect, cmds: &Receiver<Cmd>, msgs: &Sender<Msg>, wake: &dy
                         next_settings = Some(Instant::now());
                         settings_wait = SETTINGS_RETRY;
                     }
-                    let asked = ask(&mut *link, &mut budget, call, false, &mut rev, &send);
+                    let publish = match &call {
+                        Call::Publish(p) => Some(p.clone()),
+                        _ => None,
+                    };
+                    let mut window = || waiting(cmds, &mut queued);
+                    let asked = ask(
+                        &mut *link,
+                        &mut budget,
+                        call,
+                        false,
+                        &mut rev,
+                        &send,
+                        &mut window,
+                    );
                     if pass {
                         let answered = Instant::now();
                         last_pass = Some(answered);
@@ -316,7 +378,12 @@ fn run(mut connect: Connect, cmds: &Receiver<Cmd>, msgs: &Sender<Msg>, wake: &dy
                     }
                     match asked {
                         Asked::Answered | Asked::Refused => {}
-                        Asked::Lost(why) => break 'connected why,
+                        // Asked again after what the window sent since.
+                        Asked::Interrupted(call) => queued.push_back(Cmd::Do(call)),
+                        Asked::Lost(why) => {
+                            lost.extend(publish);
+                            break 'connected why;
+                        }
                         Asked::Quit => return,
                     }
                     if changes {
@@ -330,25 +397,41 @@ fn run(mut connect: Connect, cmds: &Receiver<Cmd>, msgs: &Sender<Msg>, wake: &dy
                 Err(RecvTimeoutError::Disconnected) => return,
             }
         };
-        if !send(Msg::Down(lost.clone())) {
+        if !send(Msg::Down(gone.clone())) {
             return;
         }
-        down = Some(lost);
+        down = Some(gone);
         drop(link);
         // Not straight back: a node that is stopping, or one that drops each connection,
         // is not asked again in a tight loop.
-        if !idle(cmds, RETRY / 4, &send) {
+        if !idle(cmds, &mut queued, RETRY / 4, &send) {
             return;
         }
     }
 }
 
+/// Whether the window has asked for something: what it sent since is taken into `queued`,
+/// in order, to be done before anything else.
+fn waiting(cmds: &Receiver<Cmd>, queued: &mut VecDeque<Cmd>) -> bool {
+    queued.extend(cmds.try_iter());
+    queued.iter().any(|c| matches!(c, Cmd::Do(_)))
+}
+
 /// Wait `time` with no connection, answering each request at once with "not connected"
-/// rather than holding it. False when the window is gone.
-fn idle(cmds: &Receiver<Cmd>, time: Duration, send: &dyn Fn(Msg) -> bool) -> bool {
+/// rather than holding it, those in `queued` first. False when the window is gone.
+fn idle(
+    cmds: &Receiver<Cmd>,
+    queued: &mut VecDeque<Cmd>,
+    time: Duration,
+    send: &dyn Fn(Msg) -> bool,
+) -> bool {
     let until = Instant::now() + time;
     loop {
-        match cmds.recv_timeout(until.saturating_duration_since(Instant::now())) {
+        let next = match queued.pop_front() {
+            Some(cmd) => Ok(cmd),
+            None => cmds.recv_timeout(until.saturating_duration_since(Instant::now())),
+        };
+        match next {
             Ok(Cmd::Do(call)) => {
                 let result = Err(Refusal {
                     code: None,
@@ -369,6 +452,9 @@ fn idle(cmds: &Receiver<Cmd>, time: Duration, send: &dyn Fn(Msg) -> bool) -> boo
     }
 }
 
+/// Send `call` and hand the window its answer. `rev` is the revision of the rows the window
+/// was last given whole; `waiting` says whether the window has asked for something since,
+/// and a pass of `list` stops at a page when it has.
 fn ask(
     link: &mut dyn Link,
     budget: &mut Budget,
@@ -376,11 +462,18 @@ fn ask(
     polled: bool,
     rev: &mut Option<u64>,
     send: &dyn Fn(Msg) -> bool,
+    waiting: &mut dyn FnMut() -> bool,
 ) -> Asked {
-    let result = match fetch(link, budget, &call) {
+    let result = match fetch(link, budget, &call, waiting) {
+        // Stopped part way for the window: none of it is shown, and no revision is kept, so
+        // the next pass reads the whole list.
+        Ok(None) => {
+            *rev = None;
+            return Asked::Interrupted(call);
+        }
         // Options that cannot be read are no answer: they are asked for again, as after a
         // refusal, and the window says why it still has none.
-        Ok((value, _))
+        Ok(Some((value, _)))
             if matches!(call, Call::SettingsGet)
                 && serde_json::from_value::<SettingsGetOk>(value.clone()).is_err() =>
         {
@@ -389,26 +482,31 @@ fn ask(
                 text: "the node's answer could not be read".into(),
             })
         }
-        Ok((value, whole)) => {
+        Ok(Some((value, whole))) => {
             if let Call::List(asked) = &call {
-                // A list read only in part keeps no revision, so the next pass reads it all;
-                // so does one read from a cursor, which starts part way. `fetch` read it as a
-                // list, so its revision is a list's. `unchanged` holds only for the revision
-                // the request carried: to a request with none, or another, it keeps none,
-                // and the next pass reads the whole list.
+                // `rev` is what the window shows: it applies every list in the order it is
+                // sent, and only a list it was given whole sets `rev`. A list read only in
+                // part keeps no revision, so the next pass reads it all; so does one read
+                // from a cursor, which starts part way. `fetch` read it as a list, so its
+                // revision is a list's. `unchanged` keeps a revision only when the request
+                // carried it and it is the one the window shows: to a request with none, or
+                // with another (one the window named itself, whose rows it never had), it
+                // keeps none, and the next pass reads the whole list.
                 let unchanged = value.get("unchanged").and_then(Value::as_bool) == Some(true);
+                let shown = *rev;
                 *rev = (whole && asked.cursor.is_none())
                     .then(|| value.get("rev").and_then(Value::as_u64))
                     .flatten()
-                    .filter(|r| !unchanged || asked.rev == Some(*r));
+                    .filter(|r| !unchanged || (asked.rev == Some(*r) && shown == Some(*r)));
             }
             Ok(value)
         }
         Err(e @ Error::Node(_)) => Err(Refusal::from(&e)),
         Err(e) => {
             // The window asked for it: say that its outcome is not known, before the
-            // connection's loss is reported.
-            if !polled && !send(Msg::Unknown(call)) {
+            // connection's loss is reported. A publish's is read back by its attempt
+            // instead ([`recover`]).
+            if !polled && !matches!(call, Call::Publish(_)) && !send(Msg::Unknown(call)) {
                 return Asked::Quit;
             }
             return Asked::Lost(e.to_string());
@@ -436,11 +534,17 @@ fn ask(
 /// page's revision, so a list that changed while it was read is read again next time, and
 /// every page's videos. A pass stops at [`MAX_LISTED`] videos or [`MAX_LIST_PAGES`] pages,
 /// whatever the node sends, however many pages it took; such a list says `truncated` and is
-/// not whole.
-fn fetch(link: &mut dyn Link, budget: &mut Budget, call: &Call) -> Result<(Value, bool), Error> {
+/// not whole. Before each page after the first it asks `waiting`: when the window has asked
+/// for something, the pass stops there, and there is no answer (`None`).
+fn fetch(
+    link: &mut dyn Link,
+    budget: &mut Budget,
+    call: &Call,
+    waiting: &mut dyn FnMut() -> bool,
+) -> Result<Option<(Value, bool)>, Error> {
     let first = budget.call(link, call)?;
     if !matches!(call, Call::List(_)) {
-        return Ok((first, true));
+        return Ok(Some((first, true)));
     }
     let bad = |_: serde_json::Error| Error::Protocol("list");
     let mut list: ListOk = serde_json::from_value(first).map_err(bad)?;
@@ -450,6 +554,9 @@ fn fetch(link: &mut dyn Link, budget: &mut Budget, call: &Call) -> Result<(Value
         if pages == MAX_LIST_PAGES || list.videos.as_ref().map_or(0, Vec::len) >= MAX_LISTED {
             whole = false;
             break;
+        }
+        if waiting() {
+            return Ok(None);
         }
         let page = budget.call(
             link,
@@ -471,7 +578,69 @@ fn fetch(link: &mut dyn Link, budget: &mut Budget, call: &Call) -> Result<(Value
         whole = false;
     }
     list.truncated |= !whole;
-    Ok((serde_json::to_value(&list).map_err(bad)?, whole))
+    Ok(Some((serde_json::to_value(&list).map_err(bad)?, whole)))
+}
+
+/// Ask how each publish in `lost` went, once each, of a node that offers `publish`
+/// (`offered`). One that ended reaches the window as that publish's own answer, one the node
+/// does not hold (or will not say) as [`Msg::Unknown`], and either is forgotten; one still
+/// running is asked about again. A publish is never sent again.
+fn recover(
+    link: &mut dyn Link,
+    budget: &mut Budget,
+    offered: bool,
+    lost: &mut Vec<Publish>,
+    send: &dyn Fn(Msg) -> bool,
+) -> Asked {
+    let mut i = 0;
+    while i < lost.len() {
+        let outcome = if offered {
+            let status = Call::PublishStatus(PublishStatus {
+                attempt: lost[i].attempt.clone(),
+            });
+            match budget.call(link, &status) {
+                Ok(value) => match serde_json::from_value::<PublishStatusOk>(value) {
+                    Ok(s) if s.running => {
+                        i += 1;
+                        continue;
+                    }
+                    Ok(PublishStatusOk {
+                        a: Some(a),
+                        relays: Some(relays),
+                        ..
+                    }) => serde_json::to_value(PublishOk { a, relays }).ok().map(Ok),
+                    Ok(PublishStatusOk {
+                        error: Some(code),
+                        field,
+                        ..
+                    }) => {
+                        let mut body = ErrorBody::new(code);
+                        body.field = field;
+                        Some(Err(Refusal::from(&Error::Node(body))))
+                    }
+                    // Not one of the three forms: how it went cannot be read.
+                    _ => None,
+                },
+                Err(Error::Node(_)) => None,
+                Err(e) => return Asked::Lost(e.to_string()),
+            }
+        } else {
+            None
+        };
+        let call = Call::Publish(lost.remove(i));
+        let msg = match outcome {
+            Some(result) => Msg::Answer {
+                call,
+                result,
+                polled: false,
+            },
+            None => Msg::Unknown(call),
+        };
+        if !send(msg) {
+            return Asked::Quit;
+        }
+    }
+    Asked::Answered
 }
 
 #[cfg(test)]
@@ -535,7 +704,7 @@ mod tests {
     }
 
     /// A connection to a [`Fake`] that also notes when each request came, and that can be
-    /// made to refuse `settings.get` or lose itself on a method.
+    /// made to refuse `settings.get`, lose itself on a method, or read pages slowly.
     struct Watched {
         link: Box<dyn Link>,
         log: Log,
@@ -543,6 +712,24 @@ mod tests {
         /// `settings.get` answered with an empty object, after the refusals.
         blank_settings: Arc<Mutex<usize>>,
         lose_on: Option<&'static str>,
+        lose_after: Option<&'static str>,
+        slow_pages: Duration,
+    }
+
+    /// How a [`Watched`] connection misbehaves.
+    #[derive(Default)]
+    struct Opts {
+        /// `settings.get` is refused this many times first.
+        refuse_settings: usize,
+        /// Then answered with an empty object this many times.
+        blank_settings: usize,
+        /// The connection is lost on this method, before the node has it.
+        lose_on: Option<&'static str>,
+        /// The connection is lost on this method's answer: the node did it, and its answer
+        /// never came.
+        lose_after: Option<&'static str>,
+        /// Each page of a pass after the first takes this long.
+        slow_pages: Duration,
     }
 
     impl Link for Watched {
@@ -559,6 +746,9 @@ mod tests {
             if self.lose_on == Some(call.method()) {
                 return Err(Error::Io(std::io::ErrorKind::ConnectionReset.into()));
             }
+            if name == "list page" {
+                std::thread::sleep(self.slow_pages);
+            }
             if matches!(call, Call::SettingsGet) {
                 let mut left = self.refuse_settings.lock().unwrap();
                 if *left > 0 {
@@ -573,7 +763,11 @@ mod tests {
                     return Ok(serde_json::json!({}));
                 }
             }
-            self.link.call(call)
+            let answer = self.link.call(call);
+            if self.lose_after == Some(call.method()) {
+                return Err(Error::Io(std::io::ErrorKind::TimedOut.into()));
+            }
+            answer
         }
     }
 
@@ -584,18 +778,20 @@ mod tests {
         refuse_settings: usize,
         lose_on: Option<&'static str>,
     ) -> (Worker, Log) {
-        watched_blank(fake, refuse_settings, 0, lose_on)
+        watch(
+            fake,
+            Opts {
+                refuse_settings,
+                lose_on,
+                ..Opts::default()
+            },
+        )
     }
 
-    fn watched_blank(
-        fake: &Arc<Mutex<Fake>>,
-        refuse_settings: usize,
-        blank_settings: usize,
-        lose_on: Option<&'static str>,
-    ) -> (Worker, Log) {
+    fn watch(fake: &Arc<Mutex<Fake>>, opts: Opts) -> (Worker, Log) {
         let log: Log = Arc::default();
-        let refusals = Arc::new(Mutex::new(refuse_settings));
-        let blanks = Arc::new(Mutex::new(blank_settings));
+        let refusals = Arc::new(Mutex::new(opts.refuse_settings));
+        let blanks = Arc::new(Mutex::new(opts.blank_settings));
         let (shared, noted) = (fake.clone(), log.clone());
         let worker = Worker::spawn(
             Box::new(move || {
@@ -604,7 +800,9 @@ mod tests {
                     log: noted.clone(),
                     refuse_settings: refusals.clone(),
                     blank_settings: blanks.clone(),
-                    lose_on,
+                    lose_on: opts.lose_on,
+                    lose_after: opts.lose_after,
+                    slow_pages: opts.slow_pages,
                 }) as Box<dyn Link>)
             }),
             || {},
@@ -755,7 +953,13 @@ mod tests {
     #[test]
     fn options_that_cannot_be_read_are_asked_for_again_as_after_a_refusal() {
         let fake = Arc::new(Mutex::new(Fake::new()));
-        let (worker, log) = watched_blank(&fake, 0, 2, None);
+        let (worker, log) = watch(
+            &fake,
+            Opts {
+                blank_settings: 2,
+                ..Opts::default()
+            },
+        );
         let mut inbox = Inbox::new(&worker);
         let unreadable = |m: &Msg| {
             matches!(
@@ -922,7 +1126,14 @@ mod tests {
     }
 
     fn read_from(node: &mut dyn Link) -> (ListOk, bool) {
-        let (v, whole) = fetch(node, &mut Budget::new(), &Call::List(List::default())).unwrap();
+        let (v, whole) = fetch(
+            node,
+            &mut Budget::new(),
+            &Call::List(List::default()),
+            &mut || false,
+        )
+        .unwrap()
+        .unwrap();
         (serde_json::from_value(v).unwrap(), whole)
     }
 
@@ -955,6 +1166,7 @@ mod tests {
             true,
             &mut rev,
             &|_| true,
+            &mut || false,
         );
         assert!(matches!(asked, Asked::Answered));
         assert_eq!(rev, None);
@@ -997,6 +1209,7 @@ mod tests {
             true,
             &mut rev,
             &|_| true,
+            &mut || false,
         );
         assert_eq!(rev, None);
         // Exactly the limit, with nothing after it: whole.
@@ -1004,9 +1217,15 @@ mod tests {
         assert_eq!(list.videos.map(|v| v.len()), Some(MAX_LISTED));
         assert!(!list.truncated && whole);
         let mut node = one_page(MAX_LISTED);
-        ask(&mut node, &mut Budget::new(), call, true, &mut rev, &|_| {
-            true
-        });
+        ask(
+            &mut node,
+            &mut Budget::new(),
+            call,
+            true,
+            &mut rev,
+            &|_| true,
+            &mut || false,
+        );
         assert_eq!(rev, Some(7));
     }
 
@@ -1025,6 +1244,7 @@ mod tests {
             true,
             &mut rev,
             &|_| true,
+            &mut || false,
         );
         assert!(matches!(asked, Asked::Lost(ref why) if why.contains("list")));
         assert_eq!(rev, None);
@@ -1044,6 +1264,7 @@ mod tests {
             true,
             &mut rev,
             &|_| true,
+            &mut || false,
         );
         assert_eq!(rev, None);
         // A whole list, then `unchanged` to the revision it had: kept.
@@ -1058,6 +1279,7 @@ mod tests {
             true,
             &mut rev,
             &|_| true,
+            &mut || false,
         );
         assert_eq!(rev, Some(7));
         let sent = Mutex::new(Vec::new());
@@ -1071,6 +1293,7 @@ mod tests {
                 sent.lock().unwrap().push(m);
                 true
             },
+            &mut || false,
         );
         assert!(matches!(asked, Asked::Answered));
         assert_eq!(rev, Some(7));
@@ -1083,6 +1306,7 @@ mod tests {
             true,
             &mut other,
             &|_| true,
+            &mut || false,
         );
         assert_eq!(other, None);
         // Nor by a list read from a cursor, part way through.
@@ -1097,6 +1321,7 @@ mod tests {
             true,
             &mut other,
             &|_| true,
+            &mut || false,
         );
         assert_eq!(other, None);
         let sent = sent.into_inner().unwrap();
@@ -1166,13 +1391,28 @@ mod tests {
         let mut rev = None;
         for call in [Call::SettingsGet, Call::Status] {
             assert!(matches!(
-                ask(&mut node, &mut budget, call, true, &mut rev, &|_| true),
+                ask(
+                    &mut node,
+                    &mut budget,
+                    call,
+                    true,
+                    &mut rev,
+                    &|_| true,
+                    &mut || false
+                ),
                 Asked::Answered
             ));
         }
         // 23 pages, two passes of them, and a request from the window between.
         for _ in 0..2 {
-            let (v, whole) = fetch(&mut node, &mut budget, &Call::List(List::default())).unwrap();
+            let (v, whole) = fetch(
+                &mut node,
+                &mut budget,
+                &Call::List(List::default()),
+                &mut || false,
+            )
+            .unwrap()
+            .unwrap();
             let list: ListOk = serde_json::from_value(v).unwrap();
             assert_eq!(list.videos.map(|v| v.len()), Some(900));
             assert!(whole && !list.truncated);
@@ -1183,12 +1423,239 @@ mod tests {
                     Call::Status,
                     false,
                     &mut rev,
-                    &|_| true
+                    &|_| true,
+                    &mut || false
                 ),
                 Asked::Answered
             ));
         }
         assert_eq!(node.refused, 0);
+    }
+
+    #[test]
+    fn unchanged_keeps_a_revision_only_when_it_is_the_one_the_window_shows() {
+        let at = |rev| Call::List(List { rev, cursor: None });
+        let unchanged = |rev: u64| {
+            Says(
+                HelloOk::default(),
+                serde_json::json!({"rev": rev, "unchanged": true}),
+            )
+        };
+        let asked = |node: &mut Says, call: Call, rev: &mut Option<u64>| {
+            ask(
+                node,
+                &mut Budget::new(),
+                call,
+                false,
+                rev,
+                &|_| true,
+                &mut || false,
+            )
+        };
+        // The window was given revision 7 whole, and itself asks about 9: the node has
+        // nothing new since 9, but the window has 7's rows, so no revision is kept and the
+        // next pass reads the whole list.
+        let mut rev = Some(7);
+        asked(&mut unchanged(9), at(Some(9)), &mut rev);
+        assert_eq!(rev, None);
+        // Nor when the window was given none.
+        asked(&mut unchanged(9), at(Some(9)), &mut rev);
+        assert_eq!(rev, None);
+        // About the revision the window shows: kept.
+        let mut rev = Some(7);
+        asked(&mut unchanged(7), at(Some(7)), &mut rev);
+        assert_eq!(rev, Some(7));
+    }
+
+    #[test]
+    fn a_pass_stopped_for_the_window_shows_nothing_and_keeps_no_revision() {
+        let mut node = Endless(HelloOk::default(), 0, 1);
+        let mut rev = Some(7);
+        let sent = Mutex::new(0);
+        let asked = ask(
+            &mut node,
+            &mut Budget::new(),
+            Call::List(List::default()),
+            true,
+            &mut rev,
+            &|_| {
+                *sent.lock().unwrap() += 1;
+                true
+            },
+            &mut || true,
+        );
+        assert!(matches!(asked, Asked::Interrupted(Call::List(_))));
+        // One page read, nothing handed on, no revision.
+        assert_eq!((node.1, *sent.lock().unwrap(), rev), (1, 0, None));
+    }
+
+    #[test]
+    fn a_request_from_the_window_waits_for_one_page_of_a_pass_not_all_of_it() {
+        let fake = Arc::new(Mutex::new(Fake::new().paging(1)));
+        let pages = fake.lock().unwrap().videos().len() - 1;
+        assert!(pages >= 3, "too few videos to page");
+        let (worker, log) = watch(
+            &fake,
+            Opts {
+                slow_pages: Duration::from_millis(300),
+                ..Opts::default()
+            },
+        );
+        let mut inbox = Inbox::new(&worker);
+        inbox.wait_for(is_list);
+        // A change the worker did not make: the next pass is not `unchanged`, it reads every
+        // page.
+        let first = fake.lock().unwrap().videos()[0].a.clone();
+        fake.lock()
+            .unwrap()
+            .answer(&Call::Resume(VideoRef { a: first }))
+            .unwrap();
+        // The next pass has begun.
+        let until = Instant::now() + Duration::from_secs(10);
+        while times(&log, "list").len() < 2 {
+            assert!(Instant::now() < until, "no second pass");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let a = fake.lock().unwrap().videos()[1].a.clone();
+        worker.send(Call::Pause(VideoRef { a }));
+        let seen = inbox.wait_for(|m| {
+            matches!(
+                m,
+                Msg::Answer {
+                    call: Call::Pause(_),
+                    ..
+                }
+            )
+        });
+        // The pass stopped for it, part way, and none of it reached the window.
+        assert!(!seen.iter().any(is_list), "{seen:?}");
+        let names: Vec<&str> = log.lock().unwrap().iter().map(|(n, _)| *n).collect();
+        let second = names
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| **n == "list")
+            .nth(1)
+            .unwrap()
+            .0;
+        let pause = names.iter().position(|n| *n == "pause").unwrap();
+        let read = names[second..pause]
+            .iter()
+            .filter(|n| **n == "list page")
+            .count();
+        assert!(read < pages, "{names:?}");
+        // Then the pass is read again from the start, whole, with no revision kept from it.
+        let seen = inbox.wait_for(is_list);
+        let Some(Msg::Answer {
+            call:
+                Call::List(List {
+                    rev: None,
+                    cursor: None,
+                }),
+            result: Ok(v),
+            polled: true,
+        }) = seen.last()
+        else {
+            panic!("{seen:?}");
+        };
+        let list: ListOk = serde_json::from_value(v.clone()).unwrap();
+        let videos = list.videos.unwrap();
+        assert_eq!(videos.len(), pages + 1);
+        assert!(videos[1].paused && !list.truncated);
+    }
+
+    fn publish_under(key: &str) -> Publish {
+        Publish {
+            attempt: "5".repeat(crate::proto::ATTEMPT_HEX),
+            package: "/srv/package".into(),
+            key: key.into(),
+            title: "t".into(),
+            description: None,
+            alt: None,
+            tags: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_publish_whose_answer_was_lost_is_read_back_by_its_attempt_and_never_sent_again() {
+        let fake = Arc::new(Mutex::new(Fake::new().publishing_for(2)));
+        let made = fake.lock().unwrap().answer(&Call::KeyCreate).unwrap();
+        let npub = serde_json::from_value::<crate::proto::KeyCreateOk>(made)
+            .unwrap()
+            .npub;
+        let (worker, log) = watch(
+            &fake,
+            Opts {
+                lose_after: Some("publish"),
+                ..Opts::default()
+            },
+        );
+        let mut inbox = Inbox::new(&worker);
+        inbox.wait_for(is_list);
+        let publish = Call::Publish(publish_under(&npub));
+        worker.send(publish.clone());
+        let seen = inbox.wait_for(|m| {
+            matches!(
+                m,
+                Msg::Answer {
+                    call: Call::Publish(_),
+                    ..
+                }
+            )
+        });
+        // Not said to be unknown: it was read back, once connected again.
+        assert!(
+            !seen.iter().any(|m| matches!(m, Msg::Unknown(_))),
+            "{seen:?}"
+        );
+        assert!(seen.iter().any(|m| matches!(m, Msg::Down(_))), "{seen:?}");
+        let Some(Msg::Answer {
+            call,
+            result: Ok(v),
+            polled: false,
+        }) = seen.last()
+        else {
+            panic!("{seen:?}");
+        };
+        assert_eq!(*call, publish);
+        let done: PublishOk = serde_json::from_value(v.clone()).unwrap();
+        assert!(
+            done.a.ends_with(":published") && done.relays == 1,
+            "{done:?}"
+        );
+        assert_eq!(times(&log, "publish").len(), 1);
+        // Running, running, then how it went: a second apart at least.
+        let asked = times(&log, "publish.status");
+        assert_eq!(asked.len(), 3, "{asked:?}");
+        for pair in asked.windows(2) {
+            assert!(pair[1] - pair[0] >= PUBLISH_STATUS_EVERY, "{asked:?}");
+        }
+    }
+
+    #[test]
+    fn a_publish_the_node_does_not_hold_is_said_to_be_unknown_once_asked() {
+        let fake = Arc::new(Mutex::new(Fake::new()));
+        // Lost before the node had it: it holds no outcome to read back.
+        let (worker, log) = watch(
+            &fake,
+            Opts {
+                lose_on: Some("publish"),
+                ..Opts::default()
+            },
+        );
+        let mut inbox = Inbox::new(&worker);
+        inbox.wait_for(is_list);
+        let publish = Call::Publish(publish_under(
+            "npub14w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w4scf6zts",
+        ));
+        worker.send(publish.clone());
+        let seen = inbox.wait_for(|m| matches!(m, Msg::Unknown(_)));
+        assert!(matches!(seen.last(), Some(Msg::Unknown(c)) if *c == publish));
+        // Said once the node was asked, on the next connection, not when the answer was lost.
+        let down = seen.iter().position(|m| matches!(m, Msg::Down(_))).unwrap();
+        let up = seen.iter().rposition(|m| matches!(m, Msg::Up(_))).unwrap();
+        assert!(down < up && up < seen.len() - 1, "{seen:?}");
+        assert_eq!(times(&log, "publish").len(), 1);
+        assert_eq!(times(&log, "publish.status").len(), 1);
     }
 
     #[test]

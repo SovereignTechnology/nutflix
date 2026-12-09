@@ -21,9 +21,13 @@ use serde_json::Value;
 use crate::proto::{self, Call, ErrorBody, ErrorCode, Hello, HelloOk, Reply, Request};
 use crate::text;
 
-/// How long a request may wait for its reply to start. `publish` waits on relays and
-/// `settings.set` restarts the node, so this is well above the protocol's per-frame limit.
+/// How long a request may wait for its reply to start. `settings.set` restarts the node, so
+/// this is well above the protocol's per-frame limit.
 pub const REPLY: Duration = Duration::from_secs(60);
+/// How long a `publish` may wait for its reply to start: it copies and hashes a whole
+/// package and can take minutes (`docs/nfx/control.md` §2). One not answered by then is read
+/// back by its attempt with `publish.status` ([`crate::worker`]), never sent again.
+pub const PUBLISH_REPLY: Duration = Duration::from_secs(10 * 60);
 /// How long a reply may take to arrive whole once its first byte has
 /// (`docs/nfx/control.md` §2).
 pub const FRAME: Duration = Duration::from_secs(proto::FRAME_SECS);
@@ -83,8 +87,10 @@ pub struct Client {
     stream: UnixStream,
     next: u32,
     hello: HelloOk,
-    /// How long a reply has to wait for its start, and then to arrive whole.
+    /// How long a reply has to wait for its start (a `publish`'s, `publish`), and then to
+    /// arrive whole.
     reply: Duration,
+    publish: Duration,
     frame: Duration,
 }
 
@@ -107,6 +113,7 @@ impl Client {
             stream,
             next: 1,
             reply: REPLY,
+            publish: PUBLISH_REPLY,
             frame: FRAME,
             hello: HelloOk {
                 proto: 0,
@@ -147,7 +154,12 @@ impl Client {
             let _ = self.stream.shutdown(Shutdown::Both);
             return Err(e.into());
         }
-        let body = self.read_frame()?;
+        let start = if matches!(call, Call::Publish(_)) {
+            self.publish
+        } else {
+            self.reply
+        };
+        let body = self.read_frame(start)?;
         let reply: Reply =
             proto::decode(&body).map_err(|_| Error::Protocol("a reply that is not one"))?;
         if reply.id != id {
@@ -164,8 +176,8 @@ impl Client {
     /// of it, header and body, must arrive within `frame` all told, however it trickles in.
     /// A reply that does not, or never starts, ends the connection: a late one would
     /// otherwise be read as the answer to the next request.
-    fn read_frame(&mut self) -> Result<Vec<u8>, Error> {
-        let (reply, frame) = (self.reply, self.frame);
+    fn read_frame(&mut self, reply: Duration) -> Result<Vec<u8>, Error> {
+        let frame = self.frame;
         let stream = &mut self.stream;
         let whole = (|| {
             let mut header = [0u8; 4];
@@ -527,6 +539,33 @@ mod tests {
         std::thread::sleep(Duration::from_millis(600));
         match c.call(&Call::Status) {
             Err(Error::Io(e)) => assert_eq!(e.kind(), ErrorKind::BrokenPipe, "{e}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_publish_may_wait_longer_than_any_other_request_for_its_reply_to_start() {
+        let dir = scratch("publish");
+        let path = writing_node(&dir, |request, s| {
+            std::thread::sleep(Duration::from_millis(500));
+            s.write_all(&honest(request))
+        });
+        let mut c = Client::connect(&path).unwrap();
+        c.reply = Duration::from_millis(200);
+        c.publish = Duration::from_secs(5);
+        let publish = Call::Publish(proto::Publish {
+            attempt: "0".repeat(proto::ATTEMPT_HEX),
+            package: "/srv/package".into(),
+            key: "npub14w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w4scf6zts".into(),
+            title: "t".into(),
+            description: None,
+            alt: None,
+            tags: Vec::new(),
+        });
+        c.call(&publish).unwrap();
+        // Any other request still waits no longer than its own limit.
+        match c.call(&Call::Status) {
+            Err(Error::Io(e)) => assert!(e.to_string().contains("did not answer"), "{e}"),
             other => panic!("{other:?}"),
         }
     }

@@ -200,6 +200,11 @@ impl State {
                 self.conn = Some(Conn::Up);
                 self.hello = Some(clean_hello(hello));
                 self.stopped = false;
+                // The options are this connection's node's to give: it may have restarted
+                // with others. Until it gives them there is no form; a save whose outcome is
+                // in doubt still waits for them.
+                self.settings = None;
+                self.settings_refused = None;
             }
             Msg::Down(why) => {
                 // Whatever was in flight is lost with the connection.
@@ -230,6 +235,12 @@ impl State {
                 self.pending.remove(&key(&call));
                 self.resync |= matches!(call, Call::SettingsSet(_));
                 let text = match call.class() {
+                    // Said once the node no longer holds how it went (`docs/nfx/control.md`
+                    // §4.9).
+                    _ if matches!(call, Call::Publish(_)) => format!(
+                        "{}: whether it was done is not known; the node's log has the cause, if there was one",
+                        action(&call)
+                    ),
                     Class::Read => format!("{} failed: the connection was lost", action(&call)),
                     Class::Change | Class::Destructive => format!(
                         "{}: the connection was lost before the node answered, so whether it was done is not known",
@@ -666,6 +677,53 @@ mod tests {
         assert_eq!(
             s.settings_refused.as_deref(),
             Some("the node's answer could not be read")
+        );
+    }
+
+    #[test]
+    fn a_new_connection_forgets_the_options_and_a_save_in_doubt_still_waits() {
+        let mut fake = Fake::new();
+        let mut s = listed(&mut fake);
+        s.reduce(answer(&mut fake, Call::SettingsGet));
+        let save = Call::SettingsSet(proto::SettingsSet::default());
+        s.begin(&save);
+        s.reduce(Msg::Unknown(save));
+        s.reduce(Msg::Down("gone".into()));
+        assert!(s.settings.is_some() && s.saving());
+        let hello = s.hello.clone().unwrap();
+        s.reduce(Msg::Up(hello));
+        assert!(s.settings.is_none() && s.settings_refused.is_none());
+        assert!(s.saving());
+        s.reduce(Msg::Answer {
+            call: Call::SettingsGet,
+            result: Err(Refusal {
+                code: Some(ErrorCode::Unavailable),
+                text: "the node cannot do it now".into(),
+            }),
+            polled: true,
+        });
+        assert!(s.settings.is_none() && s.saving());
+        s.reduce(answer(&mut fake, Call::SettingsGet));
+        assert!(s.settings.is_some() && !s.saving());
+    }
+
+    #[test]
+    fn a_publish_whose_outcome_the_node_no_longer_holds_says_where_to_look() {
+        let mut s = State::new();
+        s.reduce(Msg::Unknown(Call::Publish(proto::Publish {
+            attempt: "0".repeat(proto::ATTEMPT_HEX),
+            package: "/srv/package".into(),
+            key: "npub1".into(),
+            title: "t".into(),
+            description: None,
+            alt: None,
+            tags: Vec::new(),
+        })));
+        let n = s.notices.back().unwrap();
+        assert!(n.bad);
+        assert_eq!(
+            n.text,
+            "Publishing: whether it was done is not known; the node's log has the cause, if there was one"
         );
     }
 

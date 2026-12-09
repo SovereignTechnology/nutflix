@@ -421,6 +421,55 @@ fn the_own_node_form_checks_relays_and_refuses_a_secret_key() {
 }
 
 #[test]
+fn a_setup_the_node_would_refuse_never_replaces_the_one_kept() {
+    let dir = std::env::temp_dir().join(format!(
+        "nutflix-manager-ui-relative-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    nutflix_manager::node::private_dir(&dir).unwrap();
+    let kept = nutflix_manager::node::Setup {
+        store: "/srv/videos".into(),
+        relays: vec!["wss://relay.example".into()],
+    };
+    nutflix_manager::node::save(&dir, &kept).unwrap();
+    let app = App::detached(Target::Own(dir.clone()), Hardened::default());
+    let mut h = harness(app);
+    assert_eq!(h.state().start.store, "/srv/videos");
+    h.state_mut().start.store = "relative".into();
+    h.run();
+    h.get_by_label("Start my node").click();
+    h.run();
+    h.get_by_label_contains("must be an absolute path");
+    // The setup kept is the one the node took, for the next window to fill the form from.
+    assert_eq!(nutflix_manager::node::load(&dir), Some(kept));
+    assert!(!dir.join("run").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn options_from_before_a_reconnect_are_not_shown_as_the_node_s() {
+    let (mut app, _) = connected(Fake::new(), Tab::Options);
+    assert!(app.state.settings.is_some());
+    // The node came back, perhaps restarted with other options, and refused the first read.
+    let hello = app.state.hello.clone().unwrap();
+    app.state.reduce(Msg::Down("gone".into()));
+    app.state.reduce(Msg::Up(hello));
+    app.state.reduce(Msg::Answer {
+        call: Call::SettingsGet,
+        result: Err(nutflix_manager::worker::Refusal {
+            code: Some(proto::ErrorCode::Unavailable),
+            text: "the node cannot do it now".into(),
+        }),
+        polled: true,
+    });
+    let h = harness(app);
+    h.get_by_label("The node did not give its options (the node cannot do it now); asking again.");
+    assert!(h.query_by_label("Save and restart node").is_none());
+    assert!(h.query_by_label("Seed what this node holds").is_none());
+}
+
+#[test]
 fn a_node_that_ends_before_it_is_up_says_how_and_can_be_started_again() {
     let dir = std::env::temp_dir().join(format!("nutflix-manager-ui-ended-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

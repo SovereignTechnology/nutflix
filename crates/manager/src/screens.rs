@@ -155,7 +155,9 @@ fn start_form(app: &mut App, ui: &mut egui::Ui, dir: &std::path::Path) {
             relays,
         };
         let ctx = ui.ctx().clone();
-        let started = node::check_relays(&setup.relays)
+        // Checked whole before it is saved: one the node would refuse never replaces the
+        // setup kept from an earlier start.
+        let started = node::check_setup(&setup)
             .and_then(|()| node::save(dir, &setup))
             .and_then(|()| node::start(dir, &setup, move || ctx.request_repaint()));
         match started {
