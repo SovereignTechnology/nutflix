@@ -73,6 +73,7 @@ import {
   hashListLevels,
   mayServe,
   originOrder,
+  peerChoice,
   probeOrder,
   sameWait,
   sessionRenditions,
@@ -87,6 +88,7 @@ import {
   PeerBook,
   PlayIntent,
   type ProbeConnection,
+  ReloadResume,
   SegmentBytes,
   checkSegmentSource,
   meshConfig,
@@ -646,6 +648,17 @@ eq('probeOrder: ids the list lacks are ignored', probeOrder(['720p'], ['4320p', 
   eq('same wait: a new stall', sameWait(then, { ...then, since: 9_000 }, false), false);
   eq('same wait: another segment', sameWait(then, { ...then, segment: 'u/b.m4s' }, false), false);
   eq('same wait: after the restore, a byte of it ends it', [sameWait(then, { ...then, bytes: 41 }, true), sameWait(then, { ...then }, true)], [false, true]);
+}
+// Which verified renditions are offered, by the claims as they stand once the probes are done
+// (NFX-10 §6.10 "Which levels"): W verified, but the one `have` naming it in `whole` was ignored
+// after a `missing`; a second peer delivered W's files though it names only P, in `part`.
+{
+  const verified = ['W', 'P'];
+  eq('peer choice: a withdrawn whole claim no longer counts: the part one is offered', peerChoice(verified, { whole: [], part: ['P'] }, false), { chosen: ['P'], inPart: true });
+  eq('peer choice: a whole claim that stands is still preferred', peerChoice(verified, { whole: ['W'], part: ['P'] }, false), { chosen: ['W'], inPart: false });
+  eq('peer choice: no claim left: nothing offered', peerChoice(verified, { whole: [], part: [] }, false), { chosen: [], inPart: false });
+  eq('peer choice: after the restore, each verified one a have names, whole or part', peerChoice(['W', 'P', 'Q'], { whole: ['Q'], part: ['P'] }, true), { chosen: ['P', 'Q'], inPart: false });
+  eq('peer choice: a claimed one that did not verify is not offered', peerChoice(['P'], { whole: ['W'], part: ['P'] }, false), { chosen: ['P'], inPart: true });
 }
 // What peers sent of each segment, by URL: after the restore, the set-aside wait counts only the one playback needs.
 {
@@ -2180,6 +2193,39 @@ refuses('httpWindow beside peers only', () => checkSegmentSource({ segmentSource
   manual.played();
   manual.paused();
   eq('intent: play then pause', manual.wanted, false);
+}
+// A reload for other levels plays on when the new manifest is parsed, unless the viewer paused
+// meanwhile. The swap pauses the element with no `pause` event, so a viewer's pause during the
+// reload follows a `play`; a `pause` with none before it is not the viewer's.
+{
+  const r = new ReloadResume();
+  eq('reload: none under way: nothing to play on', [r.pending, r.end()], [false, false]);
+  r.begin(true);
+  eq('reload: playing as it began: plays on', [r.pending, r.end(), r.pending], [true, true, false]);
+  r.begin(true);
+  r.played();
+  r.paused();
+  eq('reload: the viewer played, then paused, during it: no play()', r.end(), false);
+  r.begin(true);
+  r.paused();
+  eq('reload: a pause with no play before it (the swap\'s) is not the viewer\'s', r.end(), true);
+  r.begin(false);
+  eq('reload: paused as it began (a pause the swap swallowed): no play()', r.end(), false);
+  r.begin(false);
+  r.played();
+  eq('reload: paused as it began, then played: plays on', r.end(), true);
+  r.begin(true);
+  r.played();
+  r.paused();
+  r.played();
+  eq('reload: paused, then played again: plays on', r.end(), true);
+  r.begin(true);
+  r.begin(false);
+  eq('reload: one under way keeps what it began with', r.end(), true);
+  r.played();
+  r.paused();
+  r.begin(true);
+  eq('reload: events between reloads count for none', r.end(), true);
 }
 
 // ---- probeWebRtc: can this browser's WebRTC reach anyone? (stand-in connections) ------------

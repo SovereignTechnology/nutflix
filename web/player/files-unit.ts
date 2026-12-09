@@ -97,11 +97,17 @@ class Server {
   constructor(
     readonly ch: End,
     readonly files: Map<string, Uint8Array>,
-    readonly o: { mode?: Mode; have?: fc.Have; delayMs?: number; flags?: number } = {},
+    readonly o: { mode?: Mode; have?: fc.Have; delayMs?: number; flags?: number; helloAfterMs?: number } = {},
   ) {
     ch.binaryType = 'arraybuffer';
     ch.addEventListener('message', (e) => this.#read(new Uint8Array(e.data as ArrayBuffer)));
-    if (o.mode !== 'no-hello') ch.send(fc.encode({ t: 'hello', version: 1, flags: o.flags ?? fc.FLAG_FILES }));
+    const hello = (): void => {
+      if (ch.readyState === 'open') ch.send(fc.encode({ t: 'hello', version: 1, flags: o.flags ?? fc.FLAG_FILES }));
+    };
+    if (o.mode !== 'no-hello') {
+      if (o.helloAfterMs === undefined) hello();
+      else setTimeout(hello, o.helloAfterMs);
+    }
   }
   #read(m: Uint8Array): void {
     let r: fc.Read;
@@ -264,6 +270,26 @@ class Server {
     threw = true;
   }
   eq('beacons: an event with a negative created_at is refused', threw, true);
+}
+{
+  // Sparse tag arrays are refused before anything is written (`every` would skip an empty slot,
+  // and `JSON.stringify` would write it as null, which the reader refuses): in a tag, or in the
+  // tag list. Empty arrays and arrays of strings still go, and read back.
+  const ev = (tags: unknown) => ({ id: 'a'.repeat(64), pubkey: 'b'.repeat(64), created_at: 1, kind: 20464, tags, content: '', sig: 'c'.repeat(128) });
+  const refused = (e: unknown): boolean => {
+    try {
+      fc.beaconsAnswer([e as never]);
+      return false;
+    } catch {
+      return true;
+    }
+  };
+  const holeAfter = ['e'];
+  holeAfter.length = 2;
+  eq('beacons: a sparse tag is refused', [refused(ev([new Array(1)])), refused(ev([holeAfter]))], [true, true]);
+  eq('beacons: a sparse tag list is refused', refused(ev(new Array(1))), true);
+  eq('beacons: empty tags, an empty tag, a tag of strings still go', [refused(ev([])), refused(ev([[]])), refused(ev([['e', 'x']]))], [false, false, false]);
+  eq('beacons: and read back', fc.readBeaconsAnswer(fc.beaconsAnswer([ev([['e', 'x'], []]) as never]))[0]?.tags, [['e', 'x'], []]);
 }
 {
   // No hello: ready rejects, the channel closes.
@@ -695,6 +721,107 @@ const all = new Map([
   prov.destroy();
 }
 {
+  // The other way round: a stream-room channel serving nothing (flags 0) displaces no serving
+  // video-room channel. It is closed; the video-room one keeps its `have`, and serves.
+  const prov = new FileChannelProvider({ root, ...fast });
+  const [vpage, vsrv] = pair();
+  const video = new Server(vsrv, all, { have: { whole: [1], part: [] } });
+  prov.add('v', vpage, 'video');
+  await sleep(5);
+  await prov.haveFromAll(1000, new AbortController().signal);
+  prov.learnHashList(['720p', '480p'], new Map());
+  const [spage, ssrv] = pair();
+  new Server(ssrv, all, { flags: 0 });
+  prov.add('v', spage, 'stream');
+  await sleep(5);
+  eq('provider: a stream-room channel serving nothing displaces no serving video-room one', [spage.readyState, vpage.readyState, prov.has('v'), prov.ready, prov.levels(['720p', '480p'])], ['closed', 'open', true, 1, { whole: ['480p'], part: [] }]);
+  const got = await prov.get(want(sha(init)), checks(sha(init)), new AbortController().signal);
+  eq('provider: the video-room one still serves', [got === null ? null : sha(got), video.gets], [sha(init), 1]);
+  prov.destroy();
+}
+{
+  // A stream-room channel whose `hello` has not come yet: the video-room one goes on serving;
+  // once that `hello` says it serves, the stream-room one takes over, and the idle video-room one
+  // closes.
+  const prov = new FileChannelProvider({ root, ...fast });
+  const [vpage, vsrv] = pair();
+  const video = new Server(vsrv, all, { have: { whole: [1], part: [] } });
+  prov.add('w', vpage, 'video');
+  await sleep(5);
+  const [spage, ssrv] = pair();
+  const stream = new Server(ssrv, all, { have: { whole: [0], part: [] }, helloAfterMs: 150 });
+  prov.add('w', spage, 'stream');
+  await sleep(5);
+  const got = await prov.get(want(sha(init)), checks(sha(init)), new AbortController().signal);
+  eq('provider: the stream-room hello not come: the video-room one still serves', [got === null ? null : sha(got), video.gets, stream.gets, vpage.readyState, spage.readyState, prov.has('w')], [sha(init), 1, 0, 'open', 'open', true]);
+  await sleep(200);
+  eq('provider: its hello serves: it takes over, the idle video-room one closes', [vpage.readyState, spage.readyState, prov.has('w'), prov.ready, stream.lists], ['closed', 'open', true, 1, 1]);
+  prov.destroy();
+}
+{
+  // No video room (a bare root) and no peer ready: a start-up file the provider holds (HTTPS
+  // delivered it, `delivered`) is not declined but answered at once; one it does not hold, and
+  // every segment, still are.
+  const prov = new FileChannelProvider({ root, ...fast, findsPeers: false });
+  const w = want(sha(init));
+  eq('provider: no peer, no video room, nothing held: declined', prov.declines(w), true);
+  prov.delivered(w, init);
+  const t0 = performance.now();
+  const got = await prov.get(w, checks(sha(init)), new AbortController().signal);
+  eq('provider: no peer, held: answered at once', [prov.declines(w), got === null ? null : sha(got), performance.now() - t0 < 50], [false, sha(init), true]);
+  eq('provider: a segment, or a file not held: still declined', [prov.declines(want(sha(init), 'segment')), prov.declines(want('9'.repeat(64)))], [true, true]);
+  prov.destroy();
+}
+{
+  // An `end` before the size the hash list gives is a mismatch (§6.10 "Receiver duties"), though
+  // the bytes hash to the listed sha256: the peer is dropped, the session told.
+  const dropped: string[] = [];
+  const short = bytes(99, 31);
+  const prov = new FileChannelProvider({ root, ...fast, onMismatch: (k) => dropped.push(k) });
+  serverFor(prov, 'short', new Map([[sha(short), short]]));
+  await sleep(5);
+  const got = await prov.get({ ...want(sha(short)), maxBytes: 100, size: 100 }, checks(sha(short)), new AbortController().signal);
+  eq('provider: an end before the listed size is a mismatch: dropped, told', [got, dropped, prov.has('short')], [null, ['short'], false]);
+  prov.destroy();
+  // The hash list has no listed size: its limit alone bounds it, and a shorter one is taken.
+  const prov2 = new FileChannelProvider({ root, ...fast });
+  serverFor(prov2, 'list', all);
+  await sleep(5);
+  const hl = await prov2.get({ ...want(root, 'hashlist', false, null), maxBytes: list.length + 1000, size: null }, checks(root), new AbortController().signal);
+  eq('provider: the hash list, under its limit, no size listed: taken', hl === null ? null : sha(hl), root);
+  prov2.destroy();
+}
+{
+  // A start-up file whose copy came over HTTPS (another tier, `delivered`) answers for playback
+  // with no peer asked, but confirms nothing of the peers: `confirm` asks a peer for it, and only
+  // a peer's transfer counts. Once one has, it is not asked again (§6.10 "Which levels").
+  const prov = new FileChannelProvider({ root, ...fast });
+  const s = serverFor(prov, 'c', all);
+  await sleep(5);
+  const w = want(sha(init));
+  prov.delivered(w, init);
+  const before = s.gets;
+  const played = await prov.get(w, checks(sha(init)), new AbortController().signal);
+  eq('confirm: a copy over HTTPS plays, no peer asked, from no peer', [played === null ? null : sha(played), s.gets - before, prov.fromPeer(sha(init))], [sha(init), 0, false]);
+  const first = await prov.confirm(w, checks(sha(init)), new AbortController().signal);
+  eq('confirm: a peer is asked for it, and its transfer confirms', [first, s.gets - before, prov.fromPeer(sha(init))], [true, 1, true]);
+  const again = await prov.confirm(w, checks(sha(init)), new AbortController().signal);
+  eq('confirm: once only: not asked again', [again, s.gets - before], [true, 1]);
+  prov.destroy();
+}
+{
+  // A peer that answers `missing`: the copy over HTTPS alone confirms nothing, and still plays.
+  const prov = new FileChannelProvider({ root, ...fast });
+  serverFor(prov, 'm', all, { mode: 'missing' });
+  await sleep(5);
+  const w = want(sha(init));
+  prov.delivered(w, init);
+  const ok = await prov.confirm(w, checks(sha(init)), new AbortController().signal);
+  const played = await prov.get(w, checks(sha(init)), new AbortController().signal);
+  eq('confirm: no peer sends it: not confirmed, the copy still plays', [ok, prov.fromPeer(sha(init)), played === null ? null : sha(played)], [false, false, sha(init)]);
+  prov.destroy();
+}
+{
   // Looking for peers wants files (the video room offers only then) and asks for more of them,
   // until a new peer is ready or the wait ends (§6.10 "Starting from a manifest").
   let more = 0;
@@ -974,6 +1101,35 @@ function slowServer(prov: FileChannelProvider, key: string, files: Map<string, U
     await sleep(5);
     eq('sources: HTTP back on: the round under way asks the origin, which rescues the file', [source, asked.length], ['https://o.test', 1]);
     eq('sources: and the file channel stops waiting', prov.wanting, false);
+    prov.destroy();
+  }
+  {
+    // HTTPS rescued a start-up file (no peer within the wait): the session's first copy came over
+    // HTTPS (`fromProvider` false), and the file channel answers that copy after; a peer that comes
+    // later confirms it with a transfer of its own (`confirm`, as lib.ts's probe asks).
+    const t0 = clk.now();
+    const prov = new FileChannelProvider({ root, ...clk, firstPeerWaitMs: 1_000 });
+    const asked: number[] = [];
+    const src = sessionOf(prov, asked, t0);
+    const one = await src.get(path, checks(sha(init)));
+    serverFor(prov, 'later', all);
+    await sleep(5);
+    const two = await src.get(path, checks(sha(init)));
+    eq('sources: HTTPS first, then the file channel\'s copy: from no peer', [one.source, two.source, asked.length, src.fromProvider(path)], ['https://o.test', 'file-channel:', 1, false]);
+    const w = src.want(path, undefined);
+    eq('sources: a peer that came later confirms it', [w === null ? null : await prov.confirm(w, checks(sha(init)), never), prov.stats.files, asked.length], [true, 1, 1]);
+    prov.destroy();
+  }
+  {
+    // A bare root (no video room) and no peer: HTTPS delivers a start-up file once, and the file
+    // channel, which keeps it, answers it after with still no peer: the origin is asked once.
+    const t0 = clk.now();
+    const prov = new FileChannelProvider({ root, ...clk, findsPeers: false });
+    const asked: number[] = [];
+    const src = sessionOf(prov, asked, t0);
+    const one = await src.get(path, checks(sha(init)));
+    const two = await src.get(path, checks(sha(init)));
+    eq('sources: no peer, no video room: the kept copy answers, the origin asked once', [one.source, two.source, asked.length], ['https://o.test', 'file-channel:', 1]);
     prov.destroy();
   }
 }

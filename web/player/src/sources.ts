@@ -265,6 +265,28 @@ export class SourceSet {
     return [...this.#sources.values()].some((s) => this.#eligible(s, plan, now));
   }
 
+  /**
+   * When a source could next be asked for a file, as `any` says: `now` when one can be now, null
+   * when none can without news (every source is out for the session, or there is none). A source
+   * resting after its strikes can be once its rest is over (§4.3); an open host new to the
+   * session, once the budget for new hosts holds one again (§4.2).
+   */
+  eligibleAt(rendition: string | null, now: number): number | null {
+    if (this.any(rendition, now)) return now;
+    let best: number | null = null;
+    for (const s of this.#sources.values()) {
+      if (s.bad || this.#badHosts.has(s.host)) continue;
+      let at = now;
+      if (s.stoppedAt !== null && now - s.stoppedAt < REST_MS) at = Math.max(at, s.stoppedAt + REST_MS);
+      // Past the first six, the budget earns one host each 30 s after the sixth was asked.
+      if (this.#isNew(s) && this.#newBudget(now) <= 0 && this.#sixthAt !== null) {
+        at = Math.max(at, this.#sixthAt + (this.#newUsed - NEW_OPEN_HOSTS + 1) * NEW_OPEN_HOST_EVERY_MS);
+      }
+      if (best === null || at < best) best = at;
+    }
+    return best;
+  }
+
   /** The next source to ask for the plan's file, marked as asked; null when none is left now. */
   next(plan: FilePlan, now: number): SourceInfo | null {
     const s = this.#ordered(plan, now)[0];

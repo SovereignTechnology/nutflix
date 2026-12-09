@@ -118,6 +118,21 @@ export interface FetchDeps {
   onReject?: (source: string) => void;
   /** Reject once every source has failed the file, instead of waiting and trying again. */
   once?: boolean;
+  /**
+   * Whether a new request may start now (default: always), asked before each one, a hedge
+   * included. While it says no (NFX-10 §7.3: `peers-only` asks no origin) none starts, and a
+   * request already under way goes on to its end; with none under way, `fetchFile` rejects with
+   * `HttpOff` when `once`, and otherwise waits and asks again.
+   */
+  allowed?: () => boolean;
+}
+
+/** `fetchFile` stopped with nothing under way because no new request may start (`FetchDeps.allowed`). */
+export class HttpOff extends Error {
+  constructor(path: string) {
+    super(`${path}: no new HTTP request now (peers only)`);
+    this.name = 'HttpOff';
+  }
 }
 
 interface Attempt {
@@ -150,6 +165,7 @@ export async function fetchFile(
   signal?: AbortSignal,
 ): Promise<FetchResult> {
   const { sources, meter } = deps;
+  const may = deps.allowed ?? ((): boolean => true);
   const began = deps.now();
   const fileRate = file.size !== null && file.mediaTime !== null && file.mediaTime > 0 ? (file.size * 8) / file.mediaTime : null;
   let plan: FilePlan = sources.plan(file.rendition);
@@ -279,9 +295,10 @@ export async function fetchFile(
         }
       }
 
-      // Hedges: a request that has run 2 s, slow or silent, is joined by another source.
+      // Hedges: a request that has run 2 s, slow or silent, is joined by another source, when a
+      // new request may start (`allowed`): the one under way is let finish either way.
       const newest = live[live.length - 1];
-      if (newest && live.length < MAX_IN_FLIGHT && now - lastStart >= HEDGE_AFTER_MS) {
+      if (newest && live.length < MAX_IN_FLIGHT && now - lastStart >= HEDGE_AFTER_MS && may()) {
         const silent = now - newest.lastByte >= HEDGE_AFTER_MS;
         const rate = meter.requestRate(newest.id, now);
         const share = link === null ? null : link / live.length;
@@ -293,6 +310,12 @@ export async function fetchFile(
         }
       }
 
+      // Nothing in flight and no new request may start: with `once` that ends it, else a wait.
+      if (live.length === 0 && !may()) {
+        if (deps.once) throw new HttpOff(file.path);
+        await pause(ALL_FAILED_WAIT_MS);
+        continue;
+      }
       // Nothing in flight: the next source, or, when none is left, wait and start again.
       if (live.length === 0) {
         const next = sources.next(plan, now);

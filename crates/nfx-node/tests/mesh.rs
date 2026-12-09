@@ -520,7 +520,7 @@ async fn a_browser_fetches_a_segment(browser_offers: bool, public: Option<Socket
     .unwrap();
     assert_eq!(mesh.public_addr(), public);
     let ids = mesh
-        .serve(&v.manifest.a_tag(), &v.list, &*store, None)
+        .serve(&v.manifest, &v.list, &*store, None)
         .await
         .unwrap();
     assert_eq!(ids, vec!["720p".to_owned()]);
@@ -652,7 +652,7 @@ async fn a_browser_with_only_the_manifest_takes_the_start_up_files_in_the_video_
     let (store, v) = common::vector_store(&d);
     let store = Arc::new(store);
     let mesh = Mesh::start(store.clone(), config(&url)).await.unwrap();
-    mesh.serve(&v.manifest.a_tag(), &v.list, &*store, None)
+    mesh.serve(&v.manifest, &v.list, &*store, None)
         .await
         .unwrap();
     until(&mesh, "the stream room is joined", |s| {
@@ -660,9 +660,7 @@ async fn a_browser_with_only_the_manifest_takes_the_start_up_files_in_the_video_
     })
     .await;
     let a = v.manifest.a_tag();
-    mesh.serve_files(&a, &v.manifest.root_hex(), &v.list)
-        .await
-        .unwrap();
+    mesh.serve_files(&v.manifest, &v.list).await.unwrap();
     until(&mesh, "the video room is joined", |s| {
         s.rooms == 1 && s.video_rooms == 1
     })
@@ -692,7 +690,7 @@ async fn a_browser_with_only_the_manifest_takes_the_start_up_files_in_the_video_
     );
 
     // Forgotten: it leaves the video room.
-    mesh.forget_files(&a).await.unwrap();
+    mesh.forget_files(&v.manifest).await.unwrap();
     until(&mesh, "the video room is left", |s| {
         s.rooms == 1 && s.video_rooms == 0
     })
@@ -711,12 +709,10 @@ async fn the_endpoint_that_offers_opens_the_file_channel_after_the_first() {
     let (store, v) = common::vector_store(&d);
     let store = Arc::new(store);
     let mesh = Mesh::start(store.clone(), config(&url)).await.unwrap();
-    mesh.serve(&v.manifest.a_tag(), &v.list, &*store, None)
+    mesh.serve(&v.manifest, &v.list, &*store, None)
         .await
         .unwrap();
-    mesh.serve_files(&v.manifest.a_tag(), &v.manifest.root_hex(), &v.list)
-        .await
-        .unwrap();
+    mesh.serve_files(&v.manifest, &v.list).await.unwrap();
     until(&mesh, "both rooms are joined", |s| {
         s.gathered && s.rooms == 1 && s.video_rooms == 1
     })
@@ -801,12 +797,8 @@ async fn two_endpoints_in_one_room_find_and_connect_to_each_other() {
     let (sa, sb) = (Arc::new(sa), Arc::new(sb));
     let a = Mesh::start(sa.clone(), config(&url)).await.unwrap();
     let b = Mesh::start(sb.clone(), config(&url)).await.unwrap();
-    a.serve(&v.manifest.a_tag(), &v.list, &*sa, None)
-        .await
-        .unwrap();
-    b.serve(&v.manifest.a_tag(), &v.list, &*sb, None)
-        .await
-        .unwrap();
+    a.serve(&v.manifest, &v.list, &*sa, None).await.unwrap();
+    b.serve(&v.manifest, &v.list, &*sb, None).await.unwrap();
     let sa_ = until(&a, "a connects", |s| s.open >= 1).await;
     let sb_ = until(&b, "b connects", |s| s.open >= 1).await;
     // Exactly one side offered: the lower key's.
@@ -881,7 +873,7 @@ async fn joining_another_room_keeps_each_rooms_presence_10_s_apart() {
     let key = mesh.session_key().to_owned();
     let mut got = Vec::new();
 
-    mesh.serve(&v.manifest.a_tag(), &v.list, &*store, None)
+    mesh.serve(&v.manifest, &v.list, &*store, None)
         .await
         .unwrap();
     let deadline = Instant::now() + WAIT;
@@ -890,11 +882,11 @@ async fn joining_another_room_keeps_each_rooms_presence_10_s_apart() {
         let end = Instant::now() + Duration::from_millis(500);
         connects_until(&mut notes, &key, end, &mut got).await;
     }
-    let other_a = v
-        .manifest
-        .a_tag()
-        .replace("salt-flats-dusk", "salt-flats-dawn");
-    mesh.serve(&other_a, &other, &*store, None).await.unwrap();
+    let mut other_manifest = (*v.manifest).clone();
+    other_manifest.addr = VideoAddr::parse(&other.video).unwrap();
+    mesh.serve(&other_manifest, &other, &*store, None)
+        .await
+        .unwrap();
     until(&mesh, "the second room is joined", |s| s.rooms == 2).await;
     let end = Instant::now() + Duration::from_secs(12);
     connects_until(&mut notes, &key, end, &mut got).await;
@@ -1097,7 +1089,7 @@ async fn a_lying_stun_server_costs_a_candidate_and_the_browser_still_connects() 
     )
     .await
     .unwrap();
-    mesh.serve(&v.manifest.a_tag(), &v.list, &*store, None)
+    mesh.serve(&v.manifest, &v.list, &*store, None)
         .await
         .unwrap();
     let s = until(&mesh, "both servers answered", |s| {

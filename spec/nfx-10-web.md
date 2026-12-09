@@ -929,7 +929,9 @@ name the roles in one exchange.
   renditions (NFX-05 §2), so a `have` can name every one. `whole` names the renditions whose
   media playlist the server holds with every file that playlist names (its init and every
   segment); `part` names those whose media playlist and init it holds with at least one
-  segment but not all. Both arrays are empty when it holds neither. A server answers
+  segment but not all. Both arrays are empty when it holds neither. A server names only
+  renditions whose segments it also serves in their stream rooms (§§2, 6.1); one it holds but
+  does not serve it names in neither array. A server answers
   `missing` for a hash list it does not hold, and for one of another video even when it
   holds it, as for `get` (below). Whether a `have` is malformed never depends on the list's
   length: it is malformed when it is not such an object, one naming an index over 31 or an
@@ -1398,3 +1400,6 @@ and, where the session asks origins, over HTTP (§1).
   the vectors `file-channel.json` and `file-channel-invalid.json`, their generator
   `filechan.py`, and `mesh-signal.json`'s `video_rooms` are in, so §§6.9 and 6.10 no longer
   call them pending. No rule changes.
+- Draft 2026-12-09 (§6.10): a `have` names only renditions whose segments the server also
+  serves in their stream rooms, so a page is never offered a rendition whose start-up files
+  a server holds but whose segments it does not send.

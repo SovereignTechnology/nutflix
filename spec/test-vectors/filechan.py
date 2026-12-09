@@ -101,6 +101,8 @@ def filechan_vectors(keypair, schnorr_id_pubkey, nostr_event, *, namespace, a_ta
          "read_only": True, "hex": msg("have", 2, b'{"whole":[1.0],"part":[]}').hex()},
         {"name": "have-with-a-deeply-nested-member", "req": 2, "whole": [0], "part": [],
          "read_only": True, "hex": msg("have", 2, have_deep).hex()},
+        {"name": "have-last-member-wins", "req": 2, "whole": [2], "part": [],
+         "read_only": True, "hex": msg("have", 2, b'{"whole":[1e400],"part":[],"whole":[2]}').hex()},
         {"name": "beacons", "req": 3, "hex": msg("beacons", 3).hex()},
         {"name": "end-req-max", "req": 0xFFFFFFFF, "hex": msg("end", 0xFFFFFFFF).hex()},
     ]
@@ -169,7 +171,8 @@ def filechan_vectors(keypair, schnorr_id_pubkey, nostr_event, *, namespace, a_ta
                        "little endian. 'messages' MUST be read as named, and a writer writes each byte "
                        "for byte, except those marked 'read_only' ('have' names renditions by their index in the "
                        "hash list, 0 to 31; its members other than whole "
-                       "and part are ignored, however deeply nested; hello flag bits other than 0 "
+                       "and part are ignored, however deeply nested, and of a name given twice the "
+                       "last is read, as JSON.parse reads it; hello flag bits other than 0 "
                        "and 1 are ignored, and sent as 0). 'transfers' are a requester's get, then the "
                        "server's data messages (at most 16,384 bytes each, file bytes in order) and "
                        "end; 'three_data_messages' pins a 32,858-byte file by its rule, and each "
@@ -231,6 +234,7 @@ def filechan_vectors(keypair, schnorr_id_pubkey, nostr_event, *, namespace, a_ta
         ("have-fraction", msg("have", 2, b'{"whole":[1.5],"part":[]}')),
         ("have-a-rendition-id", msg("have", 2, have_json(["720p"], []))),
         ("have-over-2048-bytes", msg("have", 2, long_have)),
+        ("have-not-utf-8", msg("have", 2, b'{"whole":[],"part":[],"x":"\xff"}')),
     ]
 
     def seq(name, reason, sent):

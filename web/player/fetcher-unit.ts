@@ -5,7 +5,7 @@
  * while the buffer is low is given up, the third place goes to a configured source, and a
  * file every source failed is tried again after 10 s.
  */
-import { ALL_FAILED_WAIT_MS, type FetchDeps, type FileSpec, Meter, TICK_MS, fetchFile } from './src/fetcher';
+import { ALL_FAILED_WAIT_MS, type FetchDeps, type FileSpec, HttpOff, Meter, TICK_MS, fetchFile } from './src/fetcher';
 import { type SourceInfo, SourceSet, type Tier } from './src/sources';
 
 let bad = 0;
@@ -269,6 +269,65 @@ async function run(
   );
   eq('a slow link still gets its file', r.source, 'https://only.example');
   eq('without a give-up', r.set.list(r.ms).find((s) => s.url === 'https://only.example')?.stopped, false);
+}
+
+{
+  // No new request once `allowed` says no (NFX-10 §7.3: a switch to `peers-only`): a request
+  // under way is let finish, but no second source joins it, not even at the 2 s hedge.
+  const go = async (o: { offAt?: number; onAt?: number; startOff?: boolean; scripts: [string, Script][]; once?: boolean; until?: number }) => {
+    const clock = new Clock();
+    let n = 0;
+    const set = new SourceSet(() => (n += 1) / 1000);
+    set.update([src('https://a.example', 3), src('https://b.example', 3)], 0);
+    const asked: string[] = [];
+    let on = o.startOff !== true;
+    if (o.offAt !== undefined) clock.at(o.offAt, () => (on = false));
+    if (o.onAt !== undefined) clock.at(o.onAt, () => (on = true));
+    const deps: FetchDeps = {
+      sources: set,
+      meter: new Meter(),
+      fetch: scriptedFetch(clock, new Map(o.scripts), asked),
+      now: clock.now,
+      sleep: clock.sleep,
+      bufferAhead: () => 30,
+      verify: (b) => b.byteLength === FILE.byteLength && b.every((x) => x === 7),
+      once: o.once ?? false,
+      allowed: () => on,
+    };
+    let result: { source: string } | null = null;
+    let error: unknown = null;
+    const when: number[] = [];
+    const fetch = deps.fetch;
+    deps.fetch = (url, init) => (when.push(clock.t), fetch(url, init));
+    const p = fetchFile(spec, deps).then(
+      (r) => (result = r),
+      (e: unknown) => (error = e),
+    );
+    while (result === null && error === null && clock.t < (o.until ?? 10_000)) await clock.advance(TICK_MS);
+    void p;
+    return { source: (result as { source: string } | null)?.source ?? null, error, asked: asked.map((u) => u.slice(0, u.indexOf('/root/'))), when };
+  };
+  // a.example sends the whole file at 2.5 s, silent before: the hedge to b.example comes at 2 s.
+  const slowA: [string, Script][] = [
+    ['https://a.example', whole(2_500)],
+    ['https://b.example', whole(100)],
+  ];
+  const hedged = await go({ scripts: slowA });
+  eq('allowed: on, a silent request is hedged at 2 s', [hedged.source, hedged.asked], ['https://b.example', ['https://a.example', 'https://b.example']]);
+  const kept = await go({ scripts: slowA, offAt: 1_000 });
+  eq('allowed: off after the request began: no hedge, the request under way finishes', [kept.source, kept.asked], ['https://a.example', ['https://a.example']]);
+  // a.example fails after the switch: with `once`, nothing more is asked, `HttpOff`.
+  const failA: [string, Script][] = [
+    ['https://a.example', { status: 503 }],
+    ['https://b.example', whole(100)],
+  ];
+  const off = await go({ scripts: failA, offAt: 1, once: true });
+  eq('allowed: off, the request under way failed: none more, HttpOff', [off.source, off.error instanceof HttpOff, off.asked], [null, true, ['https://a.example']]);
+  const never = await go({ scripts: failA, startOff: true, once: true });
+  eq('allowed: off from the start: nothing asked', [never.error instanceof HttpOff, never.asked], [true, []]);
+  // Without `once` it waits, asking nothing, and asks the next source once allowed again.
+  const back = await go({ scripts: failA, offAt: 1, onAt: 5_000, until: 30_000 });
+  eq('allowed: off, then on again: the next source after the switch back', [back.source, back.asked, (back.when[1] ?? 0) >= 5_000], ['https://b.example', ['https://a.example', 'https://b.example'], true]);
 }
 
 console.log(`fetcher: ${ran - bad}/${ran} passed`);

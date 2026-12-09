@@ -247,6 +247,56 @@ export class PlayIntent {
   }
 }
 
+/**
+ * Whether a reload for other levels (./lib.ts `reload`) plays on once the new manifest is parsed.
+ * Replacing the MediaSource runs the media element's load algorithm, which sets `paused` with no
+ * `pause` event and drops one still queued (HTML, "media element load algorithm"): the element
+ * stays paused through the reload whatever the viewer does, and the swap says nothing. So it plays
+ * on only when it was playing as the reload began (asked to, and not paused then: a pause the
+ * swap swallowed shows there), and no viewer has paused it since. A viewer can pause the paused
+ * element only after playing it, so a `pause` counts once a `play` has come since the reload
+ * began: one with none before it (a browser that fires one for the swap) is not the viewer's.
+ */
+export class ReloadResume {
+  #pending = false;
+  #playing = false;
+  #played = false;
+  #paused = false;
+
+  /** A reload begins; `playing`: the element was asked to play and is not paused. */
+  begin(playing: boolean): void {
+    if (this.#pending) return; // one under way already: what it began with holds
+    this.#pending = true;
+    this.#playing = playing;
+    this.#played = false;
+    this.#paused = false;
+  }
+
+  /** The element's `play` event. */
+  played(): void {
+    if (!this.#pending) return;
+    this.#played = true;
+    this.#paused = false;
+  }
+
+  /** Its `pause` event: the viewer's once a `play` has come since the reload began. */
+  paused(): void {
+    if (this.#pending && this.#played) this.#paused = true;
+  }
+
+  /** Whether a reload is under way (its manifest not parsed yet). */
+  get pending(): boolean {
+    return this.#pending;
+  }
+
+  /** The new manifest is parsed: whether to play on. The reload is over. */
+  end(): boolean {
+    const on = this.#pending && (this.#paused ? false : this.#playing || this.#played);
+    this.#pending = false;
+    return on;
+  }
+}
+
 /** What `probeWebRtc` found. */
 export interface WebRtcProbe {
   /** At least one UDP candidate was gathered: a peer can be reached. */

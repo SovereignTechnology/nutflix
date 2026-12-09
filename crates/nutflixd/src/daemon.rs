@@ -457,33 +457,33 @@ impl Shared {
         // The mesh joins the rooms of the renditions held, as the bridge their swarms, and
         // counts the STUN servers the video's beacons name (NFX-10 §1). Beside a stream room
         // of the video, it serves the start-up files in its video room and on its file
-        // channels (§§6.9-6.10), so a page can start with no origin.
+        // channels (§§6.9-6.10), so a page can start with no origin: the whole hash list, so
+        // its root verifies, but a `have` names only the renditions it serves in a stream room.
         if let Some(mesh) = &self.mesh {
-            if let Ok(joined) = mesh
-                .serve(&manifest.a_tag(), &list, &*self.store, only)
-                .await
+            if let Ok(joined) = mesh.serve(manifest, &list, &*self.store, only).await
                 && !joined.is_empty()
             {
-                let _ = mesh
-                    .serve_files(&manifest.a_tag(), &manifest.root_hex(), &list)
-                    .await;
+                let _ = mesh.serve_files(manifest, &list).await;
             }
             let _ = mesh.stun_from_beacons_of(&manifest.a_tag()).await;
         }
     }
 
-    /// Close them again (the creator deleted the video, NFX-02 §6).
+    /// Close them again (the creator deleted the video, NFX-02 §6). The mesh withdraws this
+    /// revision and the older ones at its address, never one published after the deletion,
+    /// and needs no hash list for it: its rooms and files go even when the list can no longer
+    /// be read or verified.
     async fn forget_swarms(&self, manifest: &Verified<Manifest>) {
+        if let Some(mesh) = &self.mesh {
+            let _ = mesh.forget_files(manifest).await;
+            let _ = mesh.forget(manifest).await;
+        }
         let Ok(bytes) = self.store.get(&manifest.root_hex()) else {
             return;
         };
         let Ok(list) = HashList::verify_for(&bytes, manifest) else {
             return;
         };
-        if let Some(mesh) = &self.mesh {
-            let _ = mesh.forget_files(&manifest.a_tag()).await;
-            let _ = mesh.forget(&manifest.a_tag(), &list).await;
-        }
         if let Some(tracker) = &self.tracker {
             if let Some(bridge) = &self.bridge {
                 let _ = bridge.forget(&list).await;

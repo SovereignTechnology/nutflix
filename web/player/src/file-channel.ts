@@ -287,6 +287,15 @@ export function beaconsAnswer(beacons: readonly NostrEvent[]): Uint8Array {
 
 const isU = (x: unknown, max: number): boolean => typeof x === 'number' && Number.isSafeInteger(x) && x >= 0 && x <= max;
 
+/**
+ * Whether every slot of `a`, from 0 to its length, holds a value `ok` takes: an empty slot of a
+ * sparse array included, which `every` would skip and `JSON.stringify` writes as `null`.
+ */
+function everySlot(a: readonly unknown[], ok: (x: unknown) => boolean): boolean {
+  for (let i = 0; i < a.length; i++) if (!(i in a) || !ok(a[i])) return false;
+  return true;
+}
+
 /** Every NIP-01 member, of its type (as nfx-proto's `Event` takes it: `kind` a u16). */
 function isEventShape(e: unknown): e is NostrEvent {
   if (typeof e !== 'object' || e === null || Array.isArray(e)) return false;
@@ -297,7 +306,7 @@ function isEventShape(e: unknown): e is NostrEvent {
     isU(o.created_at, Number.MAX_SAFE_INTEGER) &&
     isU(o.kind, 0xffff) &&
     Array.isArray(o.tags) &&
-    o.tags.every((t) => Array.isArray(t) && t.every((x) => typeof x === 'string')) &&
+    everySlot(o.tags, (t) => Array.isArray(t) && everySlot(t, (x) => typeof x === 'string')) &&
     typeof o.content === 'string' &&
     typeof o.sig === 'string'
   );

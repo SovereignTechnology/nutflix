@@ -77,13 +77,14 @@ import {
   selectStun as selectStunServers,
   selectStunFallback as selectFallbackServers,
 } from './endpoints';
-import { MAX_RENDITIONS as LEVELS_MAX_RENDITIONS, SetAside, type WaitMark, checkRenditions, cutMaster, originOrder, sameWait, sessionRenditions } from './levels';
+import { MAX_RENDITIONS as LEVELS_MAX_RENDITIONS, SetAside, type WaitMark, checkRenditions, cutMaster, originOrder, peerChoice, sameWait, sessionRenditions } from './levels';
 import {
   MAX_RELAYS as MESH_MAX_RELAYS,
   MAX_TRACKERS as MESH_MAX_TRACKERS,
   type MeshTuning,
   PeerBook,
   PlayIntent,
+  ReloadResume,
   SegmentBytes,
   checkSegmentSource,
   meshConfig,
@@ -686,9 +687,12 @@ async function openFrom(
  * The renditions peers hold (NFX-10 §6.10 "Which levels", steps 3 and 4): of the allowed ones,
  * those their `have` names in `whole` and then those it names only in `part` are probed, each
  * by its media playlist and init fetched through the session's tiers and verified, 6 at a time
- * and 8 s in all; the verified `whole` ones are offered, or the verified `part` ones when none
- * of those verified. A rendition is verified only when both files' bytes came from a peer (or
- * the keep store, §7.3): HTTPS may rescue them for the session, but confirms nothing here. Null
+ * and 8 s in all; of the verified ones, those a `have` names in `whole` once the probes are
+ * done are offered, or those one then names in `part` when none is (a `have` withdrawn meanwhile,
+ * by a `missing`, or by its peer leaving, names nothing). A rendition is verified only when both
+ * files' bytes came from a peer (or the keep store, §7.3): HTTPS may rescue them for the session,
+ * but confirms nothing here, so a file whose first copy came over HTTPS is asked of a peer too
+ * (`FileChannelProvider.confirm`: once per file, the copy over HTTPS kept for playback). Null
  * when none is confirmed, unless `forever` (peers alone: no origin, or `peers-only`), when it
  * waits for more peers and asks again until one is and the master playlist has verified too
  * (./peer-start.ts), or `signal` aborts.
@@ -733,9 +737,16 @@ async function peerLevels(
         await sources.get(initPath, verifies(loaded, init), probeSignal, true);
         // HTTPS may rescue either file, but only bytes that came from a peer confirm that peers
         // hold the rendition (§6.10 "Which levels": verified "from any peer"), or from the keep
-        // store, whose renditions may be offered as an origin's are (§7.3). Without that the
-        // rendition is not the peers'; when none is, the origins' answers choose (above).
-        if (!sources.fromProvider(playlistPath) || !sources.fromProvider(initPath)) throw new Error('its playlist or init came over HTTPS, not from a peer');
+        // store, whose renditions may be offered as an origin's are (§7.3). A file whose first
+        // copy came over HTTPS is asked of a peer as well (that copy still plays): a peer's
+        // transfer of it confirms, the copy alone never does. Without that the rendition is not
+        // the peers'; when none is, the origins' answers choose (above).
+        const byPeer = async (path: string, url: string): Promise<boolean> => {
+          if (sources.fromProvider(path)) return true;
+          const want = sources.want(path, undefined);
+          return want !== null && (await files.confirm(want, verifies(loaded, url), probeSignal));
+        };
+        if (!(await byPeer(playlistPath, playlistUrl)) || !(await byPeer(initPath, init))) throw new Error('its playlist or init came over HTTPS, and no peer has sent it');
         return 200;
       };
       // Two queues side by side in the one 8 s window, half the probes each (all of them for
@@ -755,11 +766,13 @@ async function peerLevels(
       }
       const verified = sessionRenditions(ids, wanted, [...outcomes].filter(([, o]) => o.held).map(([id]) => id));
       const summary = describeProbes(outcomes);
-      const whole = verified.filter((id) => named.whole.includes(id));
-      // After the restore every verified one is offered, whole or in part (§6.10 "Which levels").
-      const chosen = every ? verified : whole.length > 0 ? whole : verified.filter((id) => named.part.includes(id));
+      // The claims as they stand now, not as they stood before the probes: a `have` answered by
+      // `missing` for its rendition's playlist or init is ignored from then on, and one whose peer
+      // left counts no more (§6.10 "Which levels"), so a rendition it alone named is not offered.
+      // After the restore every verified one a `have` names is offered, whole or in part.
+      const { chosen, inPart } = peerChoice(verified, files.levels(left(sessionRenditions(ids, wanted, null))), every);
       if (chosen.length > 0) {
-        log(`peers hold ${chosen.join(', ')} of the allowed renditions${every || whole.length > 0 ? '' : ', in part'} (${summary})`);
+        log(`peers hold ${chosen.join(', ')} of the allowed renditions${inPart ? ', in part' : ''} (${summary})`);
         return chosen;
       }
       log(`no peer confirmed an allowed rendition (${summary})`);
@@ -1067,12 +1080,19 @@ function start(
   // then its last play or pause). An element left paused, or paused before its first frame,
   // waits for no one.
   const intent = new PlayIntent(o.autoplay);
-  const onPlay = (): void => intent.played();
-  const onPause = (): void => intent.paused();
+  // A reload for other levels plays on unless the viewer paused meanwhile (`ReloadResume`).
+  const resume = new ReloadResume();
+  const onPlay = (): void => {
+    intent.played();
+    resume.played();
+  };
+  const onPause = (): void => {
+    intent.paused();
+    resume.paused();
+  };
   el.addEventListener('play', onPlay);
   el.addEventListener('pause', onPause);
   let waitTimer: ReturnType<typeof setInterval> | undefined;
-  let resuming = false;
   let plays = 0;
   const aside = new SetAside();
   let repicking = false;
@@ -1092,7 +1112,9 @@ function start(
   const reload = (next: string[], start: string | null): void => {
     offer(next);
     levels = [];
-    resuming = true;
+    // Playing as it begins (the swap below pauses the element, silently): it plays on after,
+    // unless the viewer pauses it meanwhile.
+    resume.begin(intent.wanted && !el.paused);
     moveTo = start;
     plays += 1;
     hls.config.startPosition = el.currentTime;
@@ -1201,15 +1223,16 @@ function start(
       return;
     }
     levels = d.levels.map((l, index) => ({ index, id: ids[index] ?? '', width: l.width, height: l.height, bitrate: l.bitrate }));
-    // Levels picked again: the element was asked to play, and the new MediaSource paused it.
-    const resume = resuming;
-    resuming = false;
+    // Levels picked again: the new MediaSource paused the element. It plays on if it was playing
+    // as the reload began and the viewer has not paused it since (`ReloadResume`).
+    const reloaded = resume.pending;
+    const playOn = resume.end();
     // Only with the level choice on auto are levels picked again, so it stays on auto.
     const start = moveTo === null ? -1 : ids.indexOf(moveTo);
     moveTo = null;
-    if (!resume && o.level !== undefined && o.level < d.levels.length) hls.currentLevel = o.level;
+    if (!reloaded && o.level !== undefined && o.level < d.levels.length) hls.currentLevel = o.level;
     // Moved on after a wait (§6.10): start on the rendition picked, ABR still on.
-    else if (resume && start >= 0) hls.startLevel = start;
+    else if (reloaded && start >= 0) hls.startLevel = start;
     else if (o.preferStart) {
       // The first of the caller's renditions that hls.js kept; ABR stays on (startLevel, not currentLevel).
       const first = renditions.map((id) => ids.indexOf(id)).find((i) => i >= 0);
@@ -1217,7 +1240,8 @@ function start(
     }
     emit({ type: 'levels', levels: levels.map((l) => ({ ...l })) });
     log(`levels: ${levels.map((l) => `${l.id} (${l.height}p)`).join(' ')}`);
-    if (o.autoplay || resume) {
+    // `autoplay` is for the first manifest; after a reload, only what the viewer wants now.
+    if (reloaded ? playOn : o.autoplay) {
       plays += 1;
       const mine = plays;
       el.play().catch((e: unknown) => {

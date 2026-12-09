@@ -23,6 +23,9 @@ pub(crate) const HELLO_TIMEOUT: Duration = Duration::from_millis(fc::HELLO_TIMEO
 /// A video-room connection is closed this long after its last answer had gone (or after it
 /// opened, when it was asked nothing).
 pub(crate) const VIDEO_ROOM_IDLE: Duration = Duration::from_secs(20);
+/// Every this many counts (5 min at the mesh's 10 s refresh), a [`Holdings`] count looks again
+/// for every file it had found, so one gone behind the store's back is seen.
+pub(crate) const RECHECK_EVERY: u32 = 30;
 
 /// The verified hash lists of one video, by root: what its channels may serve, and the answer
 /// to `list` for each, as last counted ([`Holdings`]).
@@ -54,6 +57,17 @@ impl VideoFiles {
 
     pub(crate) fn insert(&mut self, root: String, list: Arc<HashList>) {
         self.lists.insert(root, list);
+    }
+
+    /// No longer serve the hash list `root`.
+    pub(crate) fn remove(&mut self, root: &str) {
+        self.lists.remove(root);
+        self.haves.remove(root);
+    }
+
+    /// The roots of its hash lists.
+    pub(crate) fn roots(&self) -> impl Iterator<Item = &String> {
+        self.lists.keys()
     }
 
     /// Whether `root` is one of its hash lists.
@@ -110,11 +124,18 @@ impl VideoFiles {
 /// count looks only for the init and the segments still missing: a rendition held whole costs
 /// one look, and a `list` none.
 ///
-/// The store tells no one when it changes, so a file that arrives is named at the next count,
-/// and a segment removed after it was found is not seen until the list is served again (the
-/// node removes a file only when it no longer verifies, and pulls it again at once).
+/// A file that arrives is named at the next count. One that goes is seen too: when the store
+/// has removed a file since the last count ([`ContentStore::removals`]: the origin drops one
+/// that no longer verifies), the count looks again for every file it had found, playlists
+/// included; and so does every [`RECHECK_EVERY`]th count, for a file gone behind the store's
+/// back.
 pub(crate) struct Holdings {
     renditions: Vec<Held>,
+    /// The store's [`ContentStore::removals`] at the last count.
+    removals: u64,
+    /// Counts made, from a phase ([`Holdings::staggered`]): every [`RECHECK_EVERY`]th looks
+    /// again for every file found.
+    counts: u32,
 }
 
 /// One rendition, as last counted.
@@ -123,8 +144,10 @@ enum Held {
     Never,
     /// Its media playlist (this sha256) has not been read: not held, or not intact, yet.
     Unread(String),
-    /// Its media playlist's init, how many segments it names, and those not found yet.
+    /// Its media playlist (this sha256) read: its init, how many segments it names, and those
+    /// not found yet.
     Read {
+        playlist: String,
         init: Option<String>,
         segments: usize,
         missing: Vec<String>,
@@ -146,13 +169,36 @@ impl Holdings {
                     .map_or(Held::Never, |f| Held::Unread(f.sha256.clone()))
             })
             .collect();
-        Self { renditions }
+        Self {
+            renditions,
+            removals: 0,
+            counts: 0,
+        }
+    }
+
+    /// The same, its every [`RECHECK_EVERY`]th count shifted by `n`: the lists a node serves
+    /// do not all look again for every file at one refresh.
+    pub(crate) fn staggered(mut self, n: usize) -> Self {
+        self.counts = u32::try_from(n % RECHECK_EVERY as usize).unwrap_or(0);
+        self
     }
 
     /// Count again what the store holds, and return the `have` for it: `whole` the renditions
     /// whose media playlist, init and every segment it holds, `part` those with the playlist,
     /// the init and some segments but not all.
     pub(crate) fn count(&mut self, store: &dyn ContentStore) -> fc::Have {
+        self.counts = self.counts.wrapping_add(1);
+        let removals = store.removals();
+        if removals != self.removals || self.counts.is_multiple_of(RECHECK_EVERY) {
+            // A file may have gone: every one found is looked for again, from its playlist.
+            self.removals = removals;
+            for held in &mut self.renditions {
+                if let Held::Read { playlist, .. } = held {
+                    let playlist = std::mem::take(playlist);
+                    *held = Held::Unread(playlist);
+                }
+            }
+        }
         let mut have = fc::Have::default();
         for (i, held) in self.renditions.iter_mut().enumerate() {
             if let Held::Unread(sha) = held {
@@ -164,10 +210,12 @@ impl Holdings {
                 let Ok(bytes) = store.get(sha) else {
                     continue;
                 };
+                let playlist = std::mem::take(sha);
                 *held = match String::from_utf8(bytes) {
                     Ok(text) => {
                         let (init, segments) = media_files(&text);
                         Held::Read {
+                            playlist,
                             init,
                             segments: segments.len(),
                             missing: segments,
@@ -180,6 +228,7 @@ impl Holdings {
                 init,
                 segments,
                 missing,
+                ..
             } = held
             else {
                 continue;
@@ -261,6 +310,8 @@ pub(crate) struct FileChan {
     /// The most file bytes in one `data` message: [`fc::MAX_DATA`], less for a peer whose
     /// `max-message-size` is lower (RFC 8841 §6.1).
     pub max_data: usize,
+    /// Our `hello` set the files bit: the channel answers `get` and `list`.
+    answers: bool,
 }
 
 impl FileChan {
@@ -293,7 +344,13 @@ impl FileChan {
             working: false,
             served: 0,
             max_data: max_message.saturating_sub(5).clamp(1, fc::MAX_DATA),
+            answers,
         }
+    }
+
+    /// Whether our `hello` set the files bit (the room answered when the channel opened).
+    pub(crate) fn answers(&self) -> bool {
+        self.answers
     }
 
     /// When the peer's `hello` is late, if it has not come.
@@ -347,10 +404,9 @@ impl FileChan {
         }
         self.last_answer = now;
         if admit == Admit::Missing {
-            // Answered twice already: `missing`, and the book never held it open.
-            if let Ok(b) = (Message::Missing { req }).encode() {
-                self.out.push_back((Some(req), Bytes::from(b)));
-            }
+            // Sent twice already: `missing`. The book holds the request open, one of the 8,
+            // until that is written ([`FileChan::pop_sent`]) or the peer cancels it.
+            self.answer(req, &Message::Missing { req });
             return Verdict::Fine;
         }
         if !global() {
@@ -505,13 +561,15 @@ mod tests {
     use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use nfx_proto::file_channel::{Message, data_messages};
 
     use super::*;
 
+    /// A store in memory, which counts the files it removes.
     #[derive(Default)]
-    struct Mem(Mutex<HashMap<String, Vec<u8>>>);
+    struct Mem(Mutex<HashMap<String, Vec<u8>>>, AtomicU64);
 
     impl ContentStore for Mem {
         fn has(&self, sha256: &str) -> bool {
@@ -530,11 +588,16 @@ mod tests {
             Ok(())
         }
         fn remove(&self, sha256: &str) -> crate::Result<()> {
-            self.0.lock().unwrap().remove(sha256);
+            if self.0.lock().unwrap().remove(sha256).is_some() {
+                self.1.fetch_add(1, Ordering::Relaxed);
+            }
             Ok(())
         }
         fn path_of(&self, _: &str) -> Option<PathBuf> {
             None
+        }
+        fn removals(&self) -> u64 {
+            self.1.load(Ordering::Relaxed)
         }
     }
 
@@ -687,6 +750,145 @@ mod tests {
         assert!(x.files.have(&x.root, &x.store).is_none());
     }
 
+    #[test]
+    fn a_count_sees_a_file_that_went() {
+        // `whole` names a rendition held with every file its playlist names (NFX-10 §6.10). A
+        // file gone after it was counted is seen: at the next count when the store removed it
+        // (the origin drops a file that no longer verifies), and at the next recheck when it went
+        // behind the store's back.
+        let x = fixture();
+        let list = x.files.lists[&x.root].clone();
+        let mut held = Holdings::new(&list);
+        assert_eq!(held.count(&x.store).whole, [0]);
+        let seg_a0 = hex::encode(nfx_proto::sha256(b"seg a0"));
+        x.store.remove(&seg_a0).unwrap();
+        let have = held.count(&x.store);
+        assert_eq!((have.whole, have.part), (vec![], vec![0, 1]), "a in part");
+        x.store.put(b"seg a0").unwrap();
+        assert_eq!(held.count(&x.store).whole, [0], "whole again");
+        // Its media playlist removed: a is named no more, and again once it is back.
+        let pa = list
+            .files
+            .iter()
+            .find(|f| f.name == "a.m3u8")
+            .unwrap()
+            .sha256
+            .clone();
+        let playlist = x.store.get(&pa).unwrap();
+        x.store.remove(&pa).unwrap();
+        let have = held.count(&x.store);
+        assert!(!have.whole.contains(&0) && !have.part.contains(&0));
+        x.store.put(&playlist).unwrap();
+        assert_eq!(held.count(&x.store).whole, [0]);
+        // Gone behind the store's back, no removal counted: seen at the next recheck.
+        x.store.0.lock().unwrap().remove(&seg_a0);
+        let mut counts = 0;
+        while held.count(&x.store).whole == [0] {
+            counts += 1;
+            assert!(counts < RECHECK_EVERY, "seen within {RECHECK_EVERY} counts");
+        }
+        assert_eq!(held.counts % RECHECK_EVERY, 0, "at the recheck");
+        // A list counted for another phase rechecks at another count.
+        let mut other = Holdings::new(&list).staggered(RECHECK_EVERY as usize - 1);
+        other.count(&x.store);
+        assert_eq!(
+            other.counts % RECHECK_EVERY,
+            0,
+            "its first recheck is its first count"
+        );
+        assert_eq!(other.count(&x.store).part, [0, 1]);
+    }
+
+    #[test]
+    fn a_get_answered_missing_holds_its_request_until_that_is_written() {
+        // NFX-10 §6.10: a request is open for its server until it sends its last answer. A `get`
+        // of a file sent twice is answered `missing`, and holds one of the 8 open requests until
+        // that `missing` is written: with seven others open, one more closes the channel.
+        let x = fixture();
+        let mut f = chan(Instant::now());
+        let ask = |f: &mut FileChan, m: Message<'static>| {
+            f.read(
+                &m.encode().unwrap(),
+                &x.files,
+                &x.store,
+                Instant::now(),
+                &mut || true,
+                &mut || true,
+            )
+        };
+        let hello = Message::Hello {
+            version: fc::VERSION,
+            flags: 0,
+        };
+        assert_eq!(ask(&mut f, hello), Verdict::Fine);
+        let init_a = sha(&x.init_a);
+        for req in [1, 2] {
+            assert_eq!(
+                ask(&mut f, Message::Get { req, sha: init_a }),
+                Verdict::Fine
+            );
+            drain(&mut f, &x.files, &x.store);
+        }
+        // Seven open: two files waiting their turn, five answers queued and not written.
+        for m in [
+            Message::Get {
+                req: 3,
+                sha: sha(&x.root),
+            },
+            Message::Get {
+                req: 4,
+                sha: sha(&x.big_sha),
+            },
+            Message::Get {
+                req: 5,
+                sha: sha(&x.other),
+            },
+            Message::Get {
+                req: 6,
+                sha: sha(&x.seg_b1),
+            },
+            Message::List {
+                req: 7,
+                root: sha(&x.root),
+            },
+            Message::List {
+                req: 8,
+                root: sha(&x.other),
+            },
+            Message::Beacons { req: 9 },
+        ] {
+            assert_eq!(ask(&mut f, m), Verdict::Fine);
+        }
+        assert_eq!(f.book.requests().open_count(), 7);
+        assert_eq!(
+            ask(
+                &mut f,
+                Message::Get {
+                    req: 10,
+                    sha: init_a
+                }
+            ),
+            Verdict::Fine
+        );
+        assert!(matches!(
+            Message::decode(&f.out.back().unwrap().1).unwrap(),
+            Message::Missing { req: 10 }
+        ));
+        assert!(f.book.requests().is_open(10), "open until written");
+        assert_eq!(
+            ask(&mut f, Message::Beacons { req: 11 }),
+            Verdict::Close,
+            "a ninth"
+        );
+        // Written, it closes; so do the queued answers before it.
+        while !f.out.is_empty() {
+            f.pop_sent();
+        }
+        assert!(!f.book.requests().is_open(10));
+        assert_eq!(f.book.requests().open_count(), 2, "the two files waiting");
+        assert_eq!(ask(&mut f, Message::Beacons { req: 12 }), Verdict::Fine);
+    }
+
     /// A store that counts its looks.
     struct Counting<'a>(&'a Mem, std::sync::atomic::AtomicUsize);
 
@@ -707,6 +909,9 @@ mod tests {
         }
         fn path_of(&self, _: &str) -> Option<PathBuf> {
             None
+        }
+        fn removals(&self) -> u64 {
+            self.0.removals()
         }
     }
 

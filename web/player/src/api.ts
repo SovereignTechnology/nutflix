@@ -815,8 +815,11 @@ export interface Session {
    * for `peers-only` and ignores the others. A session opened with no origin is `peers-only`
    * whatever it was given, and ignores a switch to another source until `addSources` adds an
    * origin. Start-up files follow the switch in a session with the file channel
-   * (`OpenCommon.origins`): under `peers-only` it asks no origin for any file, and back under
-   * `peers-then-https` an origin may rescue one again. A session without it (opened
+   * (`OpenCommon.origins`): under `peers-only` it starts no new request to an origin for any
+   * file, neither the HTTPS rescue of a file whose turn comes after the switch nor a second
+   * origin joining a request already under way, which is let finish. Back under
+   * `peers-then-https` an origin may rescue one again, a rescue held back at the switch
+   * included, and an origin resting after its failures joins once its rest is over. A session without it (opened
    * `https-first`, or with trackers) takes them over HTTPS whatever the source.
    */
   setSegmentSource(source: SegmentSource): void;

@@ -317,9 +317,10 @@ impl Conn {
         self.files.as_ref().map_or(0, FileChan::queued)
     }
 
-    /// Close the file channel: a protocol error, or no `hello`. A video-room connection, which
-    /// exists to carry it, closes with it.
-    fn close_files(&mut self) {
+    /// Close the file channel: a protocol error, no `hello`, or a stream room turned silent
+    /// after its `hello` said it answers. A video-room connection, which exists to carry it,
+    /// closes with it.
+    pub(crate) fn close_files(&mut self) {
         if let Some(f) = self.files.take() {
             self.rtc.direct_api().close_data_channel(f.id);
         }

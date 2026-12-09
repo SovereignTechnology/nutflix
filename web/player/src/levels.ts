@@ -324,3 +324,22 @@ export function sameWait(then: WaitMark, now: WaitMark, restored: boolean): bool
     (!restored || now.bytes === then.bytes)
   );
 }
+
+/**
+ * The renditions to offer of those whose playlist and init verified from peers (`verified`, in
+ * the session's order), by what connected peers' `have`s claim once the probes are done (NFX-10
+ * §6.10 "Which levels"): those named in `whole`, or those named in `part` when none is; after the
+ * restore (`every`), each named either way. A rendition no `have` names now is not offered,
+ * though it verified: the `have` that named it was withdrawn meanwhile (a `missing` for its
+ * playlist or init) or its peer has gone. `inPart` says the offer is of `part` ones alone.
+ */
+export function peerChoice(
+  verified: readonly string[],
+  claims: { readonly whole: readonly string[]; readonly part: readonly string[] },
+  every: boolean,
+): { chosen: string[]; inPart: boolean } {
+  const whole = verified.filter((id) => claims.whole.includes(id));
+  const part = verified.filter((id) => claims.part.includes(id));
+  if (every) return { chosen: verified.filter((id) => whole.includes(id) || part.includes(id)), inPart: false };
+  return whole.length > 0 ? { chosen: whole, inPart: false } : { chosen: part, inPart: part.length > 0 };
+}

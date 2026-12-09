@@ -21,7 +21,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde::de::{self, Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::{
+    self, Deserialize, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor,
+};
 
 use crate::event::Event;
 use crate::{Error, KIND_BEACON, Result};
@@ -283,11 +285,22 @@ impl Have {
             .all(|&i| usize::from(i) < renditions)
     }
 
-    /// Read a `have` body. Members other than `whole` and `part` are ignored: skipped, never
-    /// built, so no depth of nesting in them refuses a `have` that a browser takes.
+    /// Read a `have` body: UTF-8 JSON as a whole (§6.10), checked before any of it is read, so
+    /// bytes that are not UTF-8 refuse it wherever they are, as a browser's strict decoder does.
+    /// Members other than `whole` and `part` are ignored: skipped, never built, so no depth of
+    /// nesting in them refuses a `have` that a browser takes. Of a name given more than once
+    /// the last is the one read, as `JSON.parse` reads it, and the others are skipped unread:
+    /// an earlier `whole` holding a number out of range refuses nothing.
     pub fn parse(json: &[u8]) -> Result<Self> {
-        let body: HaveBody =
-            serde_json::from_slice(json).map_err(|_| bad("`have` is not a JSON object"))?;
+        let text = core::str::from_utf8(json).map_err(|_| bad("`have` is not UTF-8"))?;
+        let not_object = |_: serde_json::Error| bad("`have` is not a JSON object");
+        // Two passes: how often each name comes, then the last of each read.
+        let names: HaveNames = serde_json::from_str(text).map_err(not_object)?;
+        let mut de = serde_json::Deserializer::from_str(text);
+        let body = LastOf(names)
+            .deserialize(&mut de)
+            .and_then(|body| de.end().map(|()| body))
+            .map_err(not_object)?;
         let list = |key: &str, member: Option<HaveMember>| -> Result<Vec<u8>> {
             member
                 .and_then(|m| m.0)
@@ -327,13 +340,25 @@ impl Have {
     }
 }
 
-/// A `have` object as [`Have::parse`] reads it: `whole` and `part`, the last of each name as a
-/// JavaScript reader takes it; every other member skipped by [`IgnoredAny`], which never builds
-/// a value (so serde_json's limit on nesting never applies to them).
+/// A `have` object as [`Have::parse`] reads it: the last `whole` and the last `part`, as a
+/// JavaScript reader takes them.
 struct HaveBody {
     whole: Option<HaveMember>,
     part: Option<HaveMember>,
 }
+
+/// How many times a `have` object names `whole` and `part`; every value skipped by
+/// [`IgnoredAny`], which never builds one (so serde_json's limit on nesting never applies, and
+/// no number in them is read).
+#[derive(Clone, Copy, Default)]
+struct HaveNames {
+    whole: usize,
+    part: usize,
+}
+
+/// Reads a `have` object's last `whole` and last `part`, given how often each comes, and skips
+/// every other member, the earlier `whole`s and `part`s included, with [`IgnoredAny`].
+struct LastOf(HaveNames);
 
 /// A member of a `have` object: its elements when it is an array, `None` when it is anything
 /// else (skipped).
@@ -344,35 +369,72 @@ struct HaveMember(Option<Vec<HaveIndex>>);
 /// and strings are not); `None` for anything else (skipped).
 struct HaveIndex(Option<u8>);
 
-impl<'de> Deserialize<'de> for HaveBody {
+impl<'de> Deserialize<'de> for HaveNames {
     fn deserialize<D: Deserializer<'de>>(d: D) -> core::result::Result<Self, D::Error> {
         struct V;
         impl<'de> Visitor<'de> for V {
-            type Value = HaveBody;
+            type Value = HaveNames;
             fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
                 f.write_str("a `have` object")
             }
             fn visit_map<A: MapAccess<'de>>(
                 self,
                 mut map: A,
-            ) -> core::result::Result<HaveBody, A::Error> {
-                let mut body = HaveBody {
-                    whole: None,
-                    part: None,
-                };
+            ) -> core::result::Result<HaveNames, A::Error> {
+                let mut names = HaveNames::default();
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
-                        "whole" => body.whole = Some(map.next_value()?),
-                        "part" => body.part = Some(map.next_value()?),
-                        _ => {
-                            map.next_value::<IgnoredAny>()?;
-                        }
+                        "whole" => names.whole += 1,
+                        "part" => names.part += 1,
+                        _ => {}
                     }
+                    map.next_value::<IgnoredAny>()?;
                 }
-                Ok(body)
+                Ok(names)
             }
         }
         d.deserialize_map(V)
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for LastOf {
+    type Value = HaveBody;
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> core::result::Result<HaveBody, D::Error> {
+        d.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for LastOf {
+    type Value = HaveBody;
+    fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("a `have` object")
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> core::result::Result<HaveBody, A::Error> {
+        let mut body = HaveBody {
+            whole: None,
+            part: None,
+        };
+        let mut seen = HaveNames::default();
+        while let Some(key) = map.next_key::<String>()? {
+            let slot = match key.as_str() {
+                "whole" => {
+                    seen.whole += 1;
+                    (seen.whole == self.0.whole).then_some(&mut body.whole)
+                }
+                "part" => {
+                    seen.part += 1;
+                    (seen.part == self.0.part).then_some(&mut body.part)
+                }
+                _ => None,
+            };
+            match slot {
+                Some(slot) => *slot = Some(map.next_value()?),
+                None => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(body)
     }
 }
 
@@ -547,7 +609,8 @@ pub enum Asked {
 pub enum Admit {
     /// Serve it (if it holds and may serve it).
     Serve,
-    /// Answer `missing` now: the file was sent twice on this channel already.
+    /// Answer `missing`: the file was sent twice on this channel already. The request is open
+    /// until that `missing` is sent ([`Requests::close`]), as any other.
     Missing,
 }
 
@@ -578,7 +641,9 @@ impl Requests {
                 return Err(bad("two open requests for one file"));
             }
             if self.answered.get(&sha).copied().unwrap_or(0) >= MAX_ANSWERS_PER_FILE {
-                // Answered at once, so it is never open.
+                // Open until its `missing` is sent (§6.10), so it counts toward the 8: one queued
+                // behind other answers still holds its slot.
+                self.open.insert(req, asked);
                 return Ok(Admit::Missing);
             }
         }
@@ -781,13 +846,43 @@ mod tests {
             "]".repeat(256)
         );
         assert_eq!(Have::parse(deep.as_bytes()).unwrap().whole, [3]);
-        // The last member of a name is the one read, as `JSON.parse` reads it.
+        // The last member of a name is the one read, as `JSON.parse` reads it, and the earlier
+        // ones are skipped unread: a number out of range there refuses nothing.
+        fn read(json: &[u8]) -> (Vec<u8>, Vec<u8>) {
+            let have = Have::parse(json).unwrap();
+            (have.whole, have.part)
+        }
         assert_eq!(
-            Have::parse(br#"{"whole":["x"],"part":[],"whole":[2]}"#)
-                .unwrap()
-                .whole,
-            [2]
+            read(br#"{"whole":["x"],"part":[],"whole":[2]}"#),
+            (vec![2], vec![])
         );
+        assert_eq!(
+            read(br#"{"whole":[1e400],"part":[],"whole":[2]}"#),
+            (vec![2], vec![])
+        );
+        assert_eq!(
+            read(br#"{"part":[1e400],"whole":[0],"part":[1]}"#),
+            (vec![0], vec![1])
+        );
+        assert_eq!(
+            read(br#"{"whole":[1],"part":[1],"part":[]}"#),
+            (vec![1], vec![])
+        );
+        // The last one still decides: out of range there, or two `whole`s that never end.
+        for bad in [
+            &br#"{"whole":[2],"part":[],"whole":[1e400]}"#[..],
+            br#"{"whole":[2],"part":[],"whole":[1],"part":[1]}"#,
+            br#"{"whole":[2],"part":[],"whole":"#,
+        ] {
+            assert!(
+                Have::parse(bad).is_err(),
+                "{}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+        // The whole body is UTF-8 (§6.10), the members skipped unread included.
+        assert!(Have::parse(b"{\"whole\":[],\"part\":[],\"x\":\"\xff\"}").is_err());
+        assert!(Have::parse(b"{\"whole\":[],\"part\":[],\"x\":\"\xc3\xa9\"}").is_ok());
         let deep_index = format!(
             r#"{{"whole":[{}{}],"part":[]}}"#,
             "[".repeat(256),
@@ -925,7 +1020,8 @@ mod tests {
             book.arrive(11, Asked::File([0; 32])).unwrap(),
             Admit::Missing
         );
-        assert!(!book.is_open(11));
+        assert!(book.is_open(11), "open until its `missing` is sent");
+        assert!(book.close(11));
         // File 2: asked and cancelled before its turn, three times; none of them counts.
         assert!(book.close(2));
         for req in [12, 13, 14] {
@@ -944,6 +1040,44 @@ mod tests {
             book.arrive(16, Asked::File([2; 32])).unwrap(),
             Admit::Missing
         );
+    }
+
+    #[test]
+    fn a_get_answered_missing_holds_its_slot_until_that_is_sent() {
+        // NFX-10 §6.10: a request is open for its server until it sends its last answer, a
+        // `missing` for a file sent twice included. With seven open, that `get` is the eighth,
+        // and a ninth closes the channel until the `missing` has gone.
+        let mut book = Requests::default();
+        book.begin([9; 32]);
+        book.begin([9; 32]);
+        for req in 0..7 {
+            assert_eq!(
+                book.arrive(req, Asked::File([req as u8; 32])).unwrap(),
+                Admit::Serve
+            );
+        }
+        assert_eq!(
+            book.arrive(7, Asked::File([9; 32])).unwrap(),
+            Admit::Missing
+        );
+        assert_eq!(book.open_count(), 8);
+        assert!(book.arrive(8, Asked::Beacons).is_err(), "a ninth");
+        // One of the others ends: the file still has a request open, its `missing` unsent.
+        assert!(book.close(0));
+        assert!(
+            book.arrive(8, Asked::File([9; 32])).is_err(),
+            "two open requests for one file"
+        );
+        assert!(book.close(7), "its `missing` is sent");
+        assert_eq!(book.arrive(8, Asked::Beacons).unwrap(), Admit::Serve);
+        assert_eq!(
+            book.arrive(9, Asked::File([9; 32])).unwrap(),
+            Admit::Missing
+        );
+        assert_eq!(book.open_count(), 8);
+        // A `cancel` that comes before the `missing` is sent closes it too.
+        assert!(book.close(9));
+        assert!(!book.is_open(9));
     }
 
     #[test]

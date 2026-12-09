@@ -20,22 +20,27 @@
  * - when every peer has failed a file, it asks for more peers (`morePeers`: the video room
  *   offers, §6.9) and waits for a new one or 10 s, then tries again; a tier that is not the
  *   last with a chance hands on (null) after one such wait;
- * - bytes that do not verify, or more than the file may have, drop the peer for the session
- *   (NFX-05 §4): its file channel closes, `onMismatch` is told (to close every other connection
- *   to it), and it is never asked again;
+ * - bytes that do not verify, more than the file may have, or (for a file whose size the hash
+ *   list gives) an `end` at any other size, drop the peer for the session (NFX-05 §4, NFX-10
+ *   §6.10 "Receiver duties"): its file channel closes, `onMismatch` is told (to close every
+ *   other connection to it), and it is never asked again;
  * - every start-up file it delivered, or another tier did (`delivered`), is kept for the
  *   session (at most `CACHE_BYTES`), so hls.js loading a file the session already probed costs
- *   nothing (§6.10 "Starting from a manifest", step 5);
+ *   nothing (§6.10 "Starting from a manifest", step 5). Which of them a peer delivered is kept
+ *   too: a copy another tier delivered confirms nothing of the peers (`confirm`);
  * - a video-room connection closes 30 s after our last request on it, with none open (§6.9
  *   "Ending a connection"); a stream-room one lives as long as its connection. One file
- *   channel per peer: a stream-room one replaces a video-room one, which closes once idle.
+ *   channel per peer: a stream-room one replaces a video-room one, which closes once idle, but
+ *   only once its `hello` says it serves files (bit 0): until then the video-room one goes on
+ *   serving, and a stream-room one that serves nothing is closed and displaces nothing.
  *   What a channel said (its `have`) and when it last sent a byte are that channel's: a
  *   replacement starts with neither.
  *
- * Segments are declined: they never travel on the file channel. So is every file while no
- * peer is ready and the session is in no video room (`findsPeers` false): its peers then
- * come only from stream rooms, joined once the hash list has verified, and a page with
- * origins must not wait for them. The types are those of
+ * Segments are declined: they never travel on the file channel. So is every file it does not
+ * hold while no peer is ready and the session is in no video room (`findsPeers` false): its
+ * peers then come only from stream rooms, joined once the hash list has verified, and a page
+ * with origins must not wait for them. A start-up file it holds is answered all the same. The
+ * types are those of
  * ./session-sources.ts's `FileProvider` (structurally: this module needs no more of them).
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
@@ -52,6 +57,8 @@ export interface WantLike {
   readonly role: string;
   readonly rendition: string | null;
   readonly maxBytes: number;
+  /** Its size from the hash list: an `end` at another is a mismatch. Null or absent: none given. */
+  readonly size?: number | null;
   readonly lastChance: boolean;
 }
 
@@ -126,6 +133,11 @@ export class FileChannelProvider {
   /** Channels whose `list` has been answered (`have` or not). */
   readonly #listed = new WeakSet<FilePeer>();
   readonly #peers = new Map<string, FilePeer>();
+  /**
+   * A stream-room channel whose `hello` has not come yet, by peer, while that peer's video-room
+   * channel, which serves or may, is held: it replaces that one only once it says it serves.
+   */
+  readonly #incoming = new Map<string, FilePeer>();
   readonly #rooms = new Map<string, RoomKind>();
   readonly #cache = new Map<string, Uint8Array>();
   #cached = 0;
@@ -134,6 +146,8 @@ export class FileChannelProvider {
   #destroyed = false;
   readonly stats: FileChannelStats = { peers: 0, files: 0, bytes: 0, videoRoom: false };
   readonly #delivered = new Set<string>();
+  /** The files (by sha256) a peer delivered in this session, verified: not those another tier did. */
+  readonly #fromPeer = new Set<string>();
   readonly #dropped = new Set<string>();
   /** Each channel's `have`: what that channel claimed, never a replacement's. */
   readonly #haves = new WeakMap<FilePeer, Have>();
@@ -185,17 +199,27 @@ export class FileChannelProvider {
     const held = this.#peers.get(peer);
     if (held !== undefined && !held.closed) {
       // One per peer. A stream-room channel lives as long as its connection, so it replaces a
-      // video-room one, which finishes what it carries. A video-room one replaces a stream-room
-      // one whose peer serves nothing there (§6.9: a node serving that `<namespace>:<video-id>`
-      // for two creators serves each video in its video room). Any other second channel is closed.
+      // video-room one, which finishes what it carries; but one that serves, or may (its `hello`
+      // has not come), goes on serving until the new one's `hello` says it serves (`#await`). A
+      // video-room one replaces a stream-room one whose peer serves nothing there (§6.9: a node
+      // serving that `<namespace>:<video-id>` for two creators serves each video in its video
+      // room). Any other second channel is closed.
       const was = this.#rooms.get(peer);
+      if (room === 'stream' && was === 'video' && (held.flags === null || serves(held))) {
+        this.#await(peer, channel);
+        return;
+      }
       if (!(room === 'stream' && was === 'video') && !(room === 'video' && was === 'stream' && !serves(held))) {
         channel.close();
         return;
       }
       held.closeWhenIdle();
     }
-    const p = new FilePeer(peer, channel, (why) => this.#o.log(`file channel ${peer.slice(0, 12)}…: ${why}`));
+    this.#take(peer, new FilePeer(peer, channel, (why) => this.#o.log(`file channel ${peer.slice(0, 12)}…: ${why}`)), room);
+  }
+
+  /** `p` is the peer's channel from now on. */
+  #take(peer: string, p: FilePeer, room: RoomKind): void {
     this.#peers.set(peer, p);
     this.#rooms.set(peer, room);
     if (room === 'video' && this.#sweep === undefined) this.#sweep = setInterval(() => this.sweep(), 5_000);
@@ -213,6 +237,40 @@ export class FileChannelProvider {
         });
       },
       () => {},
+    );
+  }
+
+  /**
+   * A stream-room channel from a peer whose video-room channel serves, or may: that one goes on
+   * serving until this one's `hello` comes. If it serves (bit 0, §6.10) it takes over, and the
+   * video-room one closes once idle; if it serves nothing, or never says, it is closed and the
+   * video-room one stays. One waits at a time; a second is closed.
+   */
+  #await(peer: string, channel: ConstructorParameters<typeof FilePeer>[1]): void {
+    if (this.#incoming.has(peer)) {
+      channel.close();
+      return;
+    }
+    const p = new FilePeer(peer, channel, (why) => this.#o.log(`file channel ${peer.slice(0, 12)}…: ${why}`));
+    this.#incoming.set(peer, p);
+    const gone = (): boolean => {
+      if (this.#incoming.get(peer) !== p) return true;
+      this.#incoming.delete(peer);
+      return false;
+    };
+    void p.ready.then(
+      () => {
+        if (gone()) return;
+        if (this.#destroyed || this.#dropped.has(peer) || !serves(p)) {
+          if (!this.#destroyed && !this.#dropped.has(peer)) this.#o.log(`file channel ${peer.slice(0, 12)}…: its stream-room channel serves nothing; the video-room one stays`);
+          p.close();
+          return;
+        }
+        const old = this.#peers.get(peer);
+        if (old !== undefined && !old.closed) old.closeWhenIdle();
+        this.#take(peer, p, 'stream');
+      },
+      () => void gone(),
     );
   }
 
@@ -269,6 +327,11 @@ export class FileChannelProvider {
   #forget(k: string): void {
     this.#peers.delete(k);
     this.#rooms.delete(k);
+  }
+
+  /** Whether a peer delivered the file `sha256` in this session (its bytes verified). */
+  fromPeer(sha256: string): boolean {
+    return this.#fromPeer.has(sha256);
   }
 
   /** Resolves once every ready peer has answered `list`, or after `ms`, or when `signal` aborts. */
@@ -383,8 +446,12 @@ export class FileChannelProvider {
     return { ...this.stats, peers: this.ready, videoRoom };
   }
 
+  /**
+   * Segments, always; and with no peer ready while the session finds none itself, every file but
+   * a start-up file it holds (which `get` answers at once, with no peer).
+   */
   declines(want: WantLike): boolean {
-    return want.role === 'segment' || (!this.#o.findsPeers && this.ready === 0);
+    return want.role === 'segment' || (!this.#o.findsPeers && this.ready === 0 && !this.#cache.has(want.sha256));
   }
 
   /** Close every file channel (the session ended). */
@@ -392,8 +459,9 @@ export class FileChannelProvider {
     this.#destroyed = true;
     if (this.#sweep !== undefined) clearInterval(this.#sweep);
     this.#sweep = undefined;
-    for (const p of this.#peers.values()) p.close();
+    for (const p of [...this.#peers.values(), ...this.#incoming.values()]) p.close();
     this.#peers.clear();
+    this.#incoming.clear();
     this.#rooms.clear();
     this.#cache.clear();
     this.#cached = 0;
@@ -437,13 +505,34 @@ export class FileChannelProvider {
   }
 
   async get(want: WantLike, verify: (bytes: Uint8Array) => boolean, signal: AbortSignal): Promise<Uint8Array | null> {
-    if (this.declines(want) || this.#destroyed) return null;
+    if (want.role === 'segment' || this.#destroyed) return null;
+    // A start-up file held is answered first, with a peer or none (`declines`).
     const held = this.#cache.get(want.sha256);
     if (held !== undefined) {
       if (verify(held)) return held;
       this.#cache.delete(want.sha256);
       this.#cached -= held.byteLength;
     }
+    if (this.declines(want)) return null;
+    return this.#fromPeers(want, verify, signal);
+  }
+
+  /**
+   * Whether a peer has delivered the file in this session, asking one for it when none has: the
+   * page's own copy may have come over HTTPS, and only a peer's bytes confirm that peers hold a
+   * rendition (§6.10 "Which levels": its playlist and init verified "from any peer"). The copy
+   * held is left as it is. Once a peer has delivered a file, it is never asked again for this:
+   * at most one peer transfer per file confirms it. As a tier that is not the last with a chance,
+   * it gives up after one wait for a new peer (or when `signal` aborts).
+   */
+  async confirm(want: WantLike, verify: (bytes: Uint8Array) => boolean, signal: AbortSignal): Promise<boolean> {
+    if (this.#fromPeer.has(want.sha256)) return true;
+    if (want.role === 'segment' || this.#destroyed || (!this.#o.findsPeers && this.ready === 0)) return false;
+    return (await this.#fromPeers({ ...want, lastChance: false }, verify, signal)) !== null;
+  }
+
+  /** The file from a peer, whatever is held: the waits and rounds `get` describes. */
+  async #fromPeers(want: WantLike, verify: (bytes: Uint8Array) => boolean, signal: AbortSignal): Promise<Uint8Array | null> {
     this.#inFlight += 1;
     try {
       const tried = new Set<string>();
@@ -463,6 +552,7 @@ export class FileChannelProvider {
         if (got !== null) {
           this.stats.files += 1;
           this.stats.bytes += got.byteLength;
+          this.#fromPeer.add(want.sha256);
           this.#keep(want, got);
           return got;
         }
@@ -582,6 +672,13 @@ export class FileChannelProvider {
     }
     switch (a.t) {
       case 'file':
+        // More bytes than the limit settled `mismatch` already; an `end` before the listed size,
+        // or past it, is one too (§6.10 "Receiver duties"), whatever the bytes hash to. The hash
+        // list, whose size no list gives, is bounded by its limit alone.
+        if (want.size !== undefined && want.size !== null && a.bytes.byteLength !== want.size) {
+          this.#drop(k, `${want.path}: ${a.bytes.byteLength} bytes, not the ${want.size} the hash list gives`);
+          return null;
+        }
         if (!verify(a.bytes)) {
           this.#drop(k, `${want.path}: bytes that do not verify`);
           return null;
@@ -624,6 +721,8 @@ export class FileChannelProvider {
     this.#dropped.add(k);
     this.#o.log(`${this.name} dropped ${k.slice(0, 12)}… for the session: ${why}`);
     this.#peers.get(k)?.close();
+    this.#incoming.get(k)?.close();
+    this.#incoming.delete(k);
     this.#forget(k);
     try {
       this.#o.onMismatch(k);
