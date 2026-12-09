@@ -31,6 +31,7 @@ import initWasm, {
   verifyStunAnnouncement,
 } from './out/wasm/nfx_wasm.js';
 import type { MeshStats, OriginSource, RemoteCandidates, Signaling } from './src/api';
+import * as fc from './src/file-channel';
 import {
   EndpointBook,
   MAX_ICE_SERVERS,
@@ -63,13 +64,18 @@ import { RelayStunBook } from './src/relay-stun';
 import { StunFallbackBook } from './src/stun-fallback';
 import {
   MAX_RENDITIONS,
+  SET_ASIDE_AFTER_MS,
+  SetAside,
+  type WaitMark,
   checkRenditions,
   contentHash,
   cutMaster,
   hashListLevels,
   mayServe,
   originOrder,
+  peerChoice,
   probeOrder,
+  sameWait,
   sessionRenditions,
 } from './src/levels';
 import {
@@ -82,6 +88,8 @@ import {
   PeerBook,
   PlayIntent,
   type ProbeConnection,
+  ReloadResume,
+  SegmentBytes,
   checkSegmentSource,
   meshConfig,
   printable,
@@ -104,6 +112,7 @@ import {
 } from './src/probe';
 import { MAX_REMOTE_CANDIDATES, filterRemoteSdp, filterRemoteSdpCounted } from './src/remote-sdp';
 import {
+  DroppedPeers,
   LIMITS,
   OfferBackoff,
   PresenceBook,
@@ -111,6 +120,8 @@ import {
   PresenceClock,
   SeenIds,
   SenderLimiter,
+  closeConnection,
+  endsWithConnection,
   eventHead,
   eventId,
   isServerReflexive,
@@ -595,6 +606,94 @@ eq('probeOrder: ids the list lacks are ignored', probeOrder(['720p'], ['4320p', 
   eq('probeOrder: the hinted ones survive the cap, in the caller order', probeOrder(many, ['r39', 'r38']).slice(0, 3), ['r38', 'r39', 'r0']);
 }
 
+// A rendition whose segments no peer gives is set aside, once (NFX-10 §6.10).
+{
+  const s = new SetAside();
+  const W = SET_ASIDE_AFTER_MS;
+  eq('set aside: starved from now', s.stuck(true, 'a', 0, 1_000), false);
+  eq('set aside: not yet', s.stuck(true, 'a', 0, 1_000 + W - 1), false);
+  eq('set aside: after the wait', s.stuck(true, 'a', 0, 1_000 + W), true);
+  eq('set aside: bytes of that segment do not start the wait again', s.stuck(true, 'a', 7, 1_000 + W + 500), true);
+  eq('set aside: another segment needed starts it again', [s.stuck(true, 'b', 0, 1_000 + 2 * W), s.stuck(true, 'b', 0, 1_000 + 3 * W)], [false, true]);
+  eq('set aside: playing again ends the wait', [s.stuck(false, '', 0, 60_000), s.stuck(true, 'c', 0, 61_000), s.stuck(true, 'c', 0, 61_000 + W)], [false, false, true]);
+  eq('set aside: each once', [s.add('720p'), s.add('720p'), s.left(['720p', '480p'])], [true, false, ['480p']]);
+  eq('set aside: the wait starts again', [s.stuck(true, 'c', 0, 80_000), s.stuck(true, 'c', 0, 80_000 + W)], [false, true]);
+  s.undo('720p');
+  eq('set aside: undone', [s.left(['720p', '480p']), s.add('720p')], [['720p', '480p'], true]);
+  eq('set aside: not restored yet', s.restored, false);
+  s.takeBack();
+  eq('set aside: taken back, none set aside again', [s.restored, s.left(['720p', '480p']), s.add('480p')], [true, ['720p', '480p'], false]);
+  // After the restore the wait still ends, and moves playback instead (§6.10 "Which levels").
+  eq('restored: the wait still ends', [s.stuck(true, 'd', 0, 100_000), s.stuck(true, 'd', 0, 100_000 + W)], [false, true]);
+  eq('restored: a byte of the segment starts the wait again', [s.stuck(true, 'd', 3, 100_000 + W), s.stuck(true, 'd', 3, 100_000 + 2 * W - 1), s.stuck(true, 'd', 3, 100_000 + 2 * W)], [false, false, true]);
+  eq('restored: first one not waited for since the restore, in the offered order', s.next('720p', ['720p', '480p', '360p'], 100_000 + W), '480p');
+  eq('restored: the wait starts again', [s.stuck(true, 'd', 0, 116_000), s.stuck(true, 'd', 0, 116_000 + W - 1)], [false, false]);
+  eq('restored: then the one not yet waited for', s.next('480p', ['720p', '480p', '360p'], 131_000), '360p');
+  eq('restored: then the one waited for least recently', s.next('360p', ['720p', '480p', '360p'], 146_000), '720p');
+  eq('restored: a rendition a later peer names comes first', s.next('720p', ['720p', '480p', '360p', '240p'], 161_000), '240p');
+  eq('restored: one offered alone is the one', s.next('240p', ['240p'], 176_000), '240p');
+  eq('restored: none offered, none to move to', s.next('240p', [], 191_000), undefined);
+  eq('set aside: longer than the 10 s between presences', W > 10_000, true);
+}
+// A re-pick acts only for the wait that asked for it (NFX-10 §6.10 "Which levels").
+{
+  const then: WaitMark = { since: 1_000, changes: 2, peersOnly: true, segment: 'u/a.m4s', bytes: 40 };
+  eq('same wait: nothing changed', sameWait(then, { ...then }, false), true);
+  eq('same wait: the source unchanged, more bytes before the restore', sameWait(then, { ...then, bytes: 90 }, false), true);
+  // `peers-only`, then `peers-then-https`, then `peers-only` again while playback stood still on
+  // the same segment with no new byte: back under `peers-only`, but the wait was interrupted.
+  eq('same wait: a round trip through another source ends it', sameWait(then, { ...then, changes: 4 }, false), false);
+  eq('same wait: another source now', sameWait(then, { ...then, changes: 3, peersOnly: false }, false), false);
+  eq('same wait: playing on', sameWait(then, { ...then, since: null }, false), false);
+  eq('same wait: a new stall', sameWait(then, { ...then, since: 9_000 }, false), false);
+  eq('same wait: another segment', sameWait(then, { ...then, segment: 'u/b.m4s' }, false), false);
+  eq('same wait: after the restore, a byte of it ends it', [sameWait(then, { ...then, bytes: 41 }, true), sameWait(then, { ...then }, true)], [false, true]);
+}
+// Which verified renditions are offered, by the claims as they stand once the probes are done
+// (NFX-10 §6.10 "Which levels"): W verified, but the one `have` naming it in `whole` was ignored
+// after a `missing`; a second peer delivered W's files though it names only P, in `part`.
+{
+  const verified = ['W', 'P'];
+  eq('peer choice: a withdrawn whole claim no longer counts: the part one is offered', peerChoice(verified, { whole: [], part: ['P'] }, false), { chosen: ['P'], inPart: true });
+  eq('peer choice: a whole claim that stands is still preferred', peerChoice(verified, { whole: ['W'], part: ['P'] }, false), { chosen: ['W'], inPart: false });
+  eq('peer choice: no claim left: nothing offered', peerChoice(verified, { whole: [], part: [] }, false), { chosen: [], inPart: false });
+  eq('peer choice: after the restore, each verified one a have names, whole or part', peerChoice(['W', 'P', 'Q'], { whole: ['Q'], part: ['P'] }, true), { chosen: ['P', 'Q'], inPart: false });
+  eq('peer choice: a claimed one that did not verify is not offered', peerChoice(['P'], { whole: ['W'], part: ['P'] }, false), { chosen: ['P'], inPart: true });
+}
+// What peers sent of each segment, by URL: after the restore, the set-aside wait counts only the one playback needs.
+{
+  const b = new SegmentBytes();
+  b.started('p1', 'u/a.m4s');
+  b.received('p1', 100);
+  b.started('p2', 'u/b.m4s');
+  b.received('p2', 50);
+  b.received('p1', 20);
+  eq('segment bytes: each peer\'s chunks are its segment\'s', [b.of('u/a.m4s'), b.of('u/b.m4s'), b.of('u/c.m4s')], [120, 50, 0]);
+  b.ended('p1');
+  b.received('p1', 999);
+  eq('segment bytes: none after the download ended', b.of('u/a.m4s'), 120);
+  b.received('p3', 7);
+  eq('segment bytes: a peer with no download counts for none', [b.of('u/a.m4s'), b.of('u/b.m4s')], [120, 50]);
+  b.started('p1', 'u/a.m4s');
+  b.received('p1', 5);
+  eq('segment bytes: a second download of one segment adds to it', b.of('u/a.m4s'), 125);
+  b.started('p4', 'u/x.m4s', 's1');
+  b.started('p4', 'u/y.m4s', 's2');
+  b.received('p4', 3, 's1');
+  b.received('p4', 4, 's2');
+  b.ended('p4', 's1');
+  b.received('p4', 6, 's2');
+  b.received('p4', 8, 's1');
+  eq('segment bytes: one peer in two swarms: each its own, ended apart', [b.of('u/x.m4s'), b.of('u/y.m4s')], [3, 10]);
+  const many = new SegmentBytes();
+  many.started('p', 'first');
+  many.received('p', 1);
+  for (let i = 0; i < 256; i++) {
+    many.started('p', `s${i}`);
+    many.received('p', 1);
+  }
+  eq('segment bytes: the newest 256 are kept', [many.of('first'), many.of('s0'), many.of('s255')], [0, 1, 1]);
+}
 eq('every rendition, every one held', sessionRenditions(ladder, null, null), ladder);
 eq('the caller order', sessionRenditions(ladder, ['360p', '1080p'], null), ['360p', '1080p']);
 eq('cut to what the origin holds', sessionRenditions(ladder, ['360p', '1080p'], ['1080p', '720p']), ['1080p']);
@@ -1012,6 +1111,125 @@ throws('nine relays', () => checkRelays(Array.from({ length: 9 }, (_, i) => `wss
   eq('room once a window ends', lim.take('z', 2500), true);
   eq('reference limits', [LIMITS.directedPerSender, LIMITS.directedWindowMs, LIMITS.peersPerRoom], [8, 30_000, 256]);
 }
+{
+  // A peer dropped for the session (NFX-10 §6.10): every connection held to it closes, in every
+  // room, and one made with it later is closed at once; other peers' are untouched.
+  const conn = (state = 'connected') => ({
+    connectionState: state,
+    closed: 0,
+    close() {
+      this.closed += 1;
+    },
+  });
+  const d = new DroppedPeers<ReturnType<typeof conn>>();
+  const a1 = conn();
+  const a2 = conn();
+  const b1 = conn();
+  eq('dropped: connections held', [d.track('a', a1), d.track('a', a2), d.track('b', b1)], [true, true, true]);
+  d.drop('a');
+  eq('dropped: every connection to it closed, none other', [a1.closed, a2.closed, b1.closed, d.has('a'), d.has('b')], [1, 1, 0, true, false]);
+  const a3 = conn('new');
+  eq('dropped: a later connection with it is closed at once', [d.track('a', a3), a3.closed], [false, 1]);
+  // Ended connections are let go: a peer's failed one is not closed again on a drop.
+  const c1 = conn();
+  d.track('c', c1);
+  c1.connectionState = 'failed';
+  d.track('e', conn());
+  d.drop('c');
+  eq('dropped: an ended connection is no longer held', c1.closed, 0);
+}
+{
+  // A file channel ends with its connection's terminal failure (WebRTC closes no data channel
+  // for that): closed, and its `close` listeners told now. `disconnected` may recover: left alone.
+  const pc = Object.assign(new EventTarget(), { connectionState: 'connected' });
+  const channel = Object.assign(new EventTarget(), {
+    readyState: 'open',
+    close() {
+      this.readyState = 'closed';
+    },
+  });
+  let closes = 0;
+  channel.addEventListener('close', () => (closes += 1));
+  endsWithConnection(pc as never, channel);
+  pc.connectionState = 'disconnected';
+  pc.dispatchEvent(new Event('connectionstatechange'));
+  eq('ends with: disconnected is left alone', [channel.readyState, closes], ['open', 0]);
+  pc.connectionState = 'failed';
+  pc.dispatchEvent(new Event('connectionstatechange'));
+  eq('ends with: failed closes it and tells its listeners', [channel.readyState, closes], ['closed', 1]);
+  pc.connectionState = 'closed';
+  pc.dispatchEvent(new Event('connectionstatechange'));
+  eq('ends with: once only', closes, 1);
+  // A connection the page closes: the browser tells no watcher, so `closeConnection` does, and
+  // the file channel on it ends too (the engine reads the ICE state, `endsWithConnection` the other).
+  const pc2 = Object.assign(new EventTarget(), {
+    connectionState: 'connected',
+    iceConnectionState: 'connected',
+    close() {
+      this.connectionState = 'closed';
+      this.iceConnectionState = 'closed';
+    },
+  });
+  const ch2 = Object.assign(new EventTarget(), {
+    readyState: 'open',
+    close() {
+      this.readyState = 'closed';
+    },
+  });
+  const seen: string[] = [];
+  pc2.addEventListener('iceconnectionstatechange', () => seen.push(`ice:${pc2.iceConnectionState}`));
+  ch2.addEventListener('close', () => seen.push('channel closed'));
+  endsWithConnection(pc2 as never, ch2);
+  closeConnection(pc2);
+  eq('close connection: its watchers are told', seen, ['ice:closed', 'channel closed']);
+}
+{
+  // The watch ends with the channel: a connection that lives on for media after its file channel
+  // closed (a provider that took no second channel, or an idle close) holds no listener of it,
+  // and its later failure tells the closed channel nothing. While the channel is open it is held.
+  class Pc extends EventTarget {
+    connectionState = 'connected';
+    readonly held = new Set<unknown>();
+    override addEventListener(type: string, f: EventListenerOrEventListenerObject | null, o?: AddEventListenerOptions | boolean): void {
+      if (type === 'connectionstatechange') this.held.add(f);
+      super.addEventListener(type, f, o);
+    }
+    override removeEventListener(type: string, f: EventListenerOrEventListenerObject | null, o?: EventListenerOptions | boolean): void {
+      if (type === 'connectionstatechange') this.held.delete(f);
+      super.removeEventListener(type, f, o);
+    }
+  }
+  class Ch extends EventTarget {
+    readyState = 'open';
+    close(): void {
+      // As a browser does for a channel the page closes: `close` comes once it has.
+      this.readyState = 'closed';
+      queueMicrotask(() => this.dispatchEvent(new Event('close')));
+    }
+  }
+  const channel = (): Ch => new Ch();
+  const pc = new Pc();
+  const open = channel();
+  endsWithConnection(pc as never, open);
+  eq('ends with: held while the channel is open', pc.held.size, 1);
+  const refused = channel();
+  endsWithConnection(pc as never, refused);
+  refused.close();
+  await new Promise((r) => setTimeout(r, 0));
+  eq('ends with: a refused second channel, once closed, is no longer watched', pc.held.size, 1);
+  let told = 0;
+  open.addEventListener('close', () => (told += 1));
+  open.close();
+  await new Promise((r) => setTimeout(r, 0));
+  eq('ends with: a channel that closed by itself is no longer watched', [pc.held.size, told], [0, 1]);
+  pc.connectionState = 'failed';
+  pc.dispatchEvent(new Event('connectionstatechange'));
+  eq('ends with: its connection failing later tells it nothing', told, 1);
+  const shut = channel();
+  shut.readyState = 'closed';
+  endsWithConnection(pc as never, shut);
+  eq('ends with: a channel closed already is not watched', pc.held.size, 0);
+}
 eq('eventId', [eventId('{"id":"' + 'a'.repeat(64) + '"}'), eventId('{"id":"A"}'), eventId('nope'), eventId('{"id":7}')], [
   'a'.repeat(64),
   null,
@@ -1170,6 +1388,18 @@ throws('vector beacon past its expiration', () => verifyBeacon(JSON.stringify(ve
   };
   const room = new MeshRoom(v.room.stream_swarm_id);
   eq('room key', room.pubkey, v.room.pubkey);
+  {
+    const vr = v as unknown as {
+      video_rooms: { address: string; video_room_id: string; pubkey: string }[];
+      video_room_refused: { name: string; address: string }[];
+    };
+    for (const r of vr.video_rooms) {
+      eq(`video room id of ${r.address.slice(0, 12)}…`, MeshRoom.videoRoomId(r.address), r.video_room_id);
+      eq(`video room key of ${r.address.slice(0, 12)}…`, MeshRoom.forVideo(r.address).pubkey, r.pubkey);
+      eq('a video room is the room of its id', new MeshRoom(r.video_room_id).pubkey, r.pubkey);
+    }
+    for (const r of vr.video_room_refused) throws(`video room refused: ${r.name}`, () => MeshRoom.forVideo(r.address));
+  }
   const session = (role: 'offerer' | 'answerer') =>
     new MeshSession(hex(v.secret_keys_DO_NOT_USE[role]!), hex(v.sessions[role].session_id));
   const off = session('offerer');
@@ -1772,9 +2002,7 @@ interface VerifiedStunAnnouncement {
     '1280x720', '720p (2500 kb/s)', '12.34 Mb/s', '12.3 s', '3 of 900',
   ]);
   const key = 'cd'.repeat(32);
-  const meshed = nerdView({
-    ...base,
-    mesh: {
+  const meshStats: MeshStats = {
       signaling: 'nostr', trackers: [], relays: ['wss://relay.example', 'wss://r2.example'], swarms: [],
       bytes: { http: 1000, p2p: 3000 }, uploaded: 500, peers: 3, rejected: [], connected: 2,
       segments: { http: 1, p2p: 3 },
@@ -1785,8 +2013,8 @@ interface VerifiedStunAnnouncement {
       signal: { open: 1, sent: 4, received: 9, offers: 1, answers: 1 },
       source: 'peers-then-https', rescues: 1, waiting: false, webrtc: 'ok',
       startup: { peerMs: 900, peerSegmentMs: 1400, segmentMs: 1400 },
-    },
-  }, sample, null);
+  };
+  const meshed = nerdView({ ...base, mesh: meshStats }, sample, null);
   eq('panel: where segments come from', meshed.rows.find(([k]) => k === 'Segment source')?.[1], 'peers, then HTTPS (1 rescued)');
   eq('panel: WebRTC', meshed.rows.find(([k]) => k === 'WebRTC')?.[1], 'ok');
   eq('panel: share from peers', meshed.rows.find(([k]) => k === 'From peers')?.[1], '75% (2.93 KiB of 3.91 KiB of segments)');
@@ -1796,6 +2024,9 @@ interface VerifiedStunAnnouncement {
     ['webrtc', 'cdcdcdcd', 'peer', 'nostr', 3000, 0, true],
     ['webrtc', '-NX0100-abcdefghijkl', 'nutflixd bridge?', 'tracker.example', 0, 500, false],
   ]);
+  const peersOnly = nerdView({ ...base, origin: null, mesh: { ...meshStats, files: { peers: 2, files: 4, bytes: 2048, videoRoom: true } } }, sample, null);
+  eq('panel: no origin, no origin row', peersOnly.sources.map((x) => x.kind), ['webrtc', 'webrtc']);
+  eq('panel: start-up files from peers', peersOnly.rows.find(([k]) => k === 'Start-up files from peers')?.[1], '4 (2.00 KiB), 2 with a file channel, in the video room');
   eq('shortId: a session key', shortId(key), 'cdcdcdcd');
   eq('shortId: anything else', shortId('x'.repeat(40)).length, 20);
   eq('formatBytes', [0, 1023, 1024, 10 * 1024 * 1024, -1].map(formatBytes), ['0 B', '1023 B', '1.00 KiB', '10.0 MiB', '–']);
@@ -1905,6 +2136,37 @@ refuses('httpWindow beside peers only', () => checkSegmentSource({ segmentSource
   fire('onSegmentStart', { downloadSource: 'p2p', segment: seg('g') });
   fire('onSegmentLoaded', { downloadSource: 'p2p', peerId: 'p1', segment: seg('g') });
   eq('rescues: a segment from a peer is never one', counted.rescues, 3);
+  // A peer's chunks count for the segment it is sending (one at a time), until its download ends.
+  const sb = new SegmentBytes();
+  const cfg3 = meshConfig({} as never, trackers, [], blank(), () => undefined, { segmentSource: 'peers-only', segmentBytes: sb });
+  const h3 = new Map<string, (...a: never[]) => void>();
+  cfg3.p2p.onHlsJsCreated({ p2pEngine: { addEventListener: (name, h) => void h3.set(name, h) } });
+  const fire3 = (name: string, ...a: unknown[]): void => (h3.get(name) as ((...x: unknown[]) => void) | undefined)?.(...a);
+  // p2p-media-loader-core 4.0.0 names the swarm (`infoHash`) in each of these events, the
+  // chunk's as its 5th argument.
+  fire3('onSegmentStart', { downloadSource: 'p2p', peerId: 'p1', infoHash: 'sa', segment: seg('h') });
+  fire3('onSegmentStart', { downloadSource: 'p2p', peerId: 'p2', infoHash: 'sa', segment: seg('i') });
+  fire3('onChunkDownloaded', 10, 'p2p', 'p1', 'main', 'sa');
+  fire3('onChunkDownloaded', 30, 'p2p', 'p2', 'main', 'sa');
+  fire3('onChunkDownloaded', 99, 'http', undefined, 'main', 'sa');
+  eq('segment bytes: from the engine\'s events', [sb.of(seg('h').url), sb.of(seg('i').url)], [10, 30]);
+  fire3('onSegmentLoaded', { downloadSource: 'p2p', peerId: 'p1', infoHash: 'sa', segment: seg('h') });
+  fire3('onSegmentAbort', { downloadSource: 'p2p', peerId: 'p2', infoHash: 'sa', segment: seg('i') });
+  fire3('onChunkDownloaded', 5, 'p2p', 'p1', 'main', 'sa');
+  fire3('onChunkDownloaded', 5, 'p2p', 'p2', 'main', 'sa');
+  eq('segment bytes: loaded or aborted, a peer\'s later chunks count for none', [sb.of(seg('h').url), sb.of(seg('i').url)], [10, 30]);
+  fire3('onSegmentStart', { downloadSource: 'p2p', peerId: 'p1', infoHash: 'sa', segment: seg('j') });
+  fire3('onPeerClose', { peerId: 'p1', infoHash: 'sa' });
+  fire3('onChunkDownloaded', 5, 'p2p', 'p1', 'main', 'sa');
+  eq('segment bytes: a closed peer\'s download ends', sb.of(seg('j').url), 0);
+  // One peer in two renditions' swarms (after a level switch, the old loader lingers): the close
+  // of the old swarm's connection ends nothing in the new one, and each swarm's chunks are its own.
+  fire3('onSegmentStart', { downloadSource: 'p2p', peerId: 'p3', infoHash: 'old', segment: seg('k') });
+  fire3('onSegmentStart', { downloadSource: 'p2p', peerId: 'p3', infoHash: 'new', segment: seg('l') });
+  fire3('onPeerClose', { peerId: 'p3', infoHash: 'old' });
+  fire3('onChunkDownloaded', 40, 'p2p', 'p3', 'main', 'new');
+  fire3('onChunkDownloaded', 9, 'p2p', 'p3', 'main', 'old');
+  eq('segment bytes: an old swarm\'s close leaves the new swarm\'s download', [sb.of(seg('k').url), sb.of(seg('l').url)], [0, 40]);
   eq('startup: the first peer and the first segments are timed', [counted.startup.peerMs, counted.startup.peerSegmentMs, counted.startup.segmentMs].map((x) => typeof x === 'number' && x >= 0), [true, true, true]);
   const plain = blank();
   const cfg2 = meshConfig({} as never, trackers, [], plain, () => undefined, {});
@@ -1931,6 +2193,39 @@ refuses('httpWindow beside peers only', () => checkSegmentSource({ segmentSource
   manual.played();
   manual.paused();
   eq('intent: play then pause', manual.wanted, false);
+}
+// A reload for other levels plays on when the new manifest is parsed, unless the viewer paused
+// meanwhile. The swap pauses the element with no `pause` event, so a viewer's pause during the
+// reload follows a `play`; a `pause` with none before it is not the viewer's.
+{
+  const r = new ReloadResume();
+  eq('reload: none under way: nothing to play on', [r.pending, r.end()], [false, false]);
+  r.begin(true);
+  eq('reload: playing as it began: plays on', [r.pending, r.end(), r.pending], [true, true, false]);
+  r.begin(true);
+  r.played();
+  r.paused();
+  eq('reload: the viewer played, then paused, during it: no play()', r.end(), false);
+  r.begin(true);
+  r.paused();
+  eq('reload: a pause with no play before it (the swap\'s) is not the viewer\'s', r.end(), true);
+  r.begin(false);
+  eq('reload: paused as it began (a pause the swap swallowed): no play()', r.end(), false);
+  r.begin(false);
+  r.played();
+  eq('reload: paused as it began, then played: plays on', r.end(), true);
+  r.begin(true);
+  r.played();
+  r.paused();
+  r.played();
+  eq('reload: paused, then played again: plays on', r.end(), true);
+  r.begin(true);
+  r.begin(false);
+  eq('reload: one under way keeps what it began with', r.end(), true);
+  r.played();
+  r.paused();
+  r.begin(true);
+  eq('reload: events between reloads count for none', r.end(), true);
 }
 
 // ---- probeWebRtc: can this browser's WebRTC reach anyone? (stand-in connections) ------------
@@ -2060,6 +2355,123 @@ refuses('httpWindow beside peers only', () => checkSegmentSource({ segmentSource
   gone.abort();
   eq('probe: already aborted', (await probeWebRtc([], 60_000, standIn([], { hang: true }).C, gone.signal)).ok, false);
   eq('probe: an empty candidate ends gathering (older engines)', (await probeWebRtc([], 5000, standIn([host, { candidate: '' }], { hang: true }).C)).udp, 1);
+}
+
+// ---- the file channel (NFX-10 §6.10) --------------------------------------------------------
+{
+  const hex = (h: string): Uint8Array => Uint8Array.from(h.match(/../g) ?? [], (b) => parseInt(b, 16));
+  const toHex = (b: Uint8Array): string => Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+  type Msg = { name: string; hex: string; req?: number; sha256?: string; root?: string; bytes_hex?: string; flags?: number; reads_as_flags?: number; whole?: number[]; part?: number[]; read_only?: boolean };
+  const v = JSON.parse(readFileSync(join(here, '../../spec/test-vectors/file-channel.json'), 'utf8')) as {
+    label: string;
+    limits: Record<string, number>;
+    root: string;
+    messages: Msg[];
+    transfers: Record<'hash_list' | 'init', { sha256: string; size: number; messages: string[] }> & {
+      three_data_messages: { size: number; sha256: string; req: number; get_hex: string; messages: { length: number; head_hex: string; sha256: string }[] };
+    };
+    beacons_answer: { events: fc.NostrEvent[]; text: string; messages: string[] };
+  };
+  eq('file channel: label', v.label, fc.LABEL);
+  eq('file channel: limits', [v.limits.max_message, v.limits.max_data, v.limits.max_open_requests, v.limits.max_have_json, v.limits.max_have_ids, v.limits.max_beacons, v.limits.max_beacons_answer], [fc.MAX_MESSAGE, fc.MAX_DATA, fc.MAX_OPEN_REQUESTS, fc.MAX_HAVE_JSON, fc.MAX_HAVE_IDS, fc.MAX_BEACONS, fc.MAX_BEACONS_ANSWER]);
+  for (const m of v.messages) {
+    const bytes = hex(m.hex);
+    let got: fc.Message;
+    try {
+      got = fc.decode(bytes);
+    } catch (e) {
+      eq(`file channel: ${m.name} reads`, String(e), 'no error');
+      continue;
+    }
+    eq(`file channel: ${m.name} type`, got.t, m.name.split('-')[0]);
+    if (m.req !== undefined && 'req' in got) eq(`file channel: ${m.name} req`, got.req, m.req);
+    if (got.t === 'get') eq(`file channel: ${m.name} sha`, got.sha, m.sha256);
+    if (got.t === 'list') eq(`file channel: ${m.name} root`, got.root, m.root);
+    if (got.t === 'data') eq(`file channel: ${m.name} bytes`, toHex(got.bytes), m.bytes_hex);
+    if (got.t === 'hello') eq(`file channel: ${m.name} flags`, got.flags & (fc.FLAG_FILES | fc.FLAG_BEACONS), m.reads_as_flags ?? m.flags);
+    if (got.t === 'have') eq(`file channel: ${m.name} indices`, [got.have.whole, got.have.part], [m.whole, m.part]);
+    if (!m.read_only) eq(`file channel: ${m.name} written as read`, toHex(fc.encode(got)), m.hex);
+  }
+  // A writer clears the reserved bits (§6.10: sent as 0), whatever flags it is handed; a reader
+  // still takes a `hello` that sets them.
+  eq('file channel: hello written with bits 0 and 1 only', [...fc.encode({ t: 'hello', version: 1, flags: 0x05 })], [4, 1, 1]);
+  eq('file channel: hello with every bit written as 0x03', [...fc.encode({ t: 'hello', version: 1, flags: 0xff })], [4, 1, 3]);
+  eq('file channel: a hello with reserved bits still reads', (() => {
+    const m = fc.decode(Uint8Array.of(4, 1, 0x05));
+    return m.t === 'hello' ? m.flags & (fc.FLAG_FILES | fc.FLAG_BEACONS) : m.t;
+  })(), 1);
+  const received = (msgs: Uint8Array[]): { req: number; sha: string; file: Uint8Array } => {
+    const first = fc.decode(msgs[0]!);
+    if (first.t !== 'get') throw new Error('a transfer begins with get');
+    const parts: Uint8Array[] = [];
+    msgs.slice(1).forEach((m, i) => {
+      const d = fc.decode(m);
+      if (d.t === 'data' && d.req === first.req) parts.push(d.bytes);
+      else if (d.t === 'end' && d.req === first.req) eq('file channel: end comes last', i, msgs.length - 2);
+      else eq('file channel: an unexpected message in a transfer', d.t, 'data or end');
+    });
+    const file = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+    let at = 0;
+    for (const p of parts) {
+      file.set(p, at);
+      at += p.length;
+    }
+    return { req: first.req, sha: first.sha, file };
+  };
+  for (const key of ['hash_list', 'init'] as const) {
+    const t = v.transfers[key];
+    const msgs = t.messages.map(hex);
+    const { req, sha, file } = received(msgs);
+    eq(`file channel: ${key} transfer`, [sha, sha256Hex(file), file.length], [t.sha256, t.sha256, t.size]);
+    eq(`file channel: ${key} written as sent`, fc.dataMessages(req, file).map(toHex), t.messages.slice(1));
+  }
+  eq('file channel: the hash list is asked for by the root', v.transfers.hash_list.sha256, v.root);
+  const big = v.transfers.three_data_messages;
+  const bigFile = Uint8Array.from({ length: big.size }, (_, i) => i % 251);
+  eq('file channel: the three-message file', sha256Hex(bigFile), big.sha256);
+  const bigMsgs = fc.dataMessages(big.req, bigFile);
+  eq('file channel: three data messages, then end', bigMsgs.map((m) => [m.length, toHex(m.subarray(0, 16)), sha256Hex(m)]), big.messages.map((m) => [m.length, m.head_hex, m.sha256]));
+  const ba = v.beacons_answer;
+  eq('file channel: a beacons answer is written as the vector', new TextDecoder().decode(fc.beaconsAnswer(ba.events)), ba.text);
+  eq('file channel: and read back', fc.readBeaconsAnswer(new TextEncoder().encode(ba.text)), ba.events);
+  eq('file channel: its messages', ba.messages, [toHex(fc.encode({ t: 'beacons', req: 3 })), ...fc.dataMessages(3, new TextEncoder().encode(ba.text)).map(toHex)]);
+
+  const bad = JSON.parse(readFileSync(join(here, '../../spec/test-vectors/file-channel-invalid.json'), 'utf8')) as {
+    messages: { name: string; hex: string }[];
+    sequences: { name: string; sent: string[] }[];
+    beacons_refused: { name: string; text: string }[];
+  };
+  for (const m of bad.messages) throws(`file channel refuses ${m.name}`, () => fc.decode(hex(m.hex)));
+  for (const s of bad.sequences) {
+    const ch = new fc.Channel();
+    const sent = s.sent.map(hex);
+    let early = '';
+    sent.slice(0, -1).forEach((m, i) => {
+      try {
+        ch.read(m);
+      } catch (e) {
+        early ||= `message ${i}: ${String(e)}`;
+      }
+    });
+    eq(`file channel: ${s.name} reads up to its last message`, early, '');
+    throws(`file channel: ${s.name} closes the channel`, () => ch.read(sent[sent.length - 1]!));
+  }
+  for (const b of bad.beacons_refused) throws(`file channel refuses the beacons answer ${b.name}`, () => fc.readBeaconsAnswer(new TextEncoder().encode(b.text)));
+  // The book: once a file's first `data` has been written twice, a third get of it is answered
+  // missing at once, and is never open (NFX-10 §6.10).
+  const ch = new fc.Channel();
+  ch.read(Uint8Array.of(4, 1, 0));
+  const get = (req: number) => fc.encode({ t: 'get', req, sha: v.root });
+  for (const [req, want] of [[1, 'serve'], [2, 'serve'], [3, 'missing']] as const) {
+    const r = ch.read(get(req));
+    eq(`file channel: get ${req} of one file`, r.t === 'request' ? r.admit : r.t, want);
+    if (want !== 'serve') continue;
+    ch.begin(v.root);
+    eq('file channel: its answer closes it', ch.answered(req), true);
+  }
+  eq('file channel: nothing open after', ch.openCount, 0);
+  throws('file channel: a req that is not a u32', () => fc.encode({ t: 'end', req: 2 ** 32 }));
+  eq('file channel: an empty file is its end alone', fc.dataMessages(1, new Uint8Array(0)).map(toHex), [toHex(fc.encode({ t: 'end', req: 1 }))]);
 }
 
 console.log(`unit: ${ran - bad}/${ran} ok`);

@@ -6,6 +6,9 @@
 //! Neither downloads from browsers: they serve from the node's content store, which
 //! re-verifies every file on read, and ignore the segment data and announcements peers send.
 //!
+//! The mesh's connections also carry the file channel (NFX-10 §6.10, [`crate::file_serve`])
+//! when [`Conn::files_allowed`] is set: the bridge's never do.
+//!
 //! Per connection: requests are budgeted ([`PEER_BURST`], [`PEER_RATE`]; a peer over its
 //! budget is dropped), queued bytes are capped ([`MAX_QUEUED`]; a peer that does not read is
 //! dropped), and a new request cancels the upload in progress, as the protocol requires. Per
@@ -18,20 +21,26 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use nfx_proto::file_channel as fc;
 use nfx_proto::hashlist::{HashList, Role};
-use str0m::channel::ChannelId;
+use str0m::channel::{ChannelConfig, ChannelId};
 use str0m::net::{Protocol, Receive};
 use str0m::{Event, IceConnectionState, Input, Output, Rtc};
 use tokio::net::UdpSocket;
 
+use crate::file_serve::{FileChan, Verdict, VideoFiles};
 use crate::p2pml::{self, Command, Reassembler};
 use crate::store::ContentStore;
 
 /// An open connection that asks for nothing for this long is dropped.
+/// The smallest peer `max-message-size` the file channel runs over: its largest `have` with
+/// its header (NFX-10 §6.10). Below it the channel is closed when it opens.
+pub const MIN_FILES_MESSAGE: usize = 5 + fc::MAX_HAVE_JSON;
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Segment bytes per data-channel message.
 const CHUNK: usize = 16 * 1024;
-/// Bytes queued for one peer; beyond this it is dropped (it is not reading).
+/// Bytes queued for one peer, on both channels together (NFX-10 §6.10); beyond this it is
+/// dropped (it is not reading). The file channel takes only what this leaves it.
 pub const MAX_QUEUED: usize = 16 << 20;
 /// Verified segment bytes kept in memory, so repeated requests cost no re-read.
 const CACHE_BYTES: usize = 64 << 20;
@@ -210,6 +219,15 @@ impl Cache {
     }
 }
 
+/// The segment upload in progress on a connection.
+struct Upload {
+    /// The request it answers.
+    request: u64,
+    /// The segment: its id in the swarm, and its sha256.
+    id: u64,
+    sha: String,
+}
+
 /// One WebRTC connection with a remote peer in one swarm, and what it has queued.
 pub(crate) struct Conn {
     pub rtc: Rtc,
@@ -222,7 +240,7 @@ pub(crate) struct Conn {
     /// Messages to send, each tagged with the upload (request id) it belongs to.
     out: VecDeque<(Option<u64>, Bytes)>,
     queued: usize,
-    upload: Option<u64>,
+    upload: Option<Upload>,
     budget: Bucket,
     pub wake: Instant,
     pub born: Instant,
@@ -234,6 +252,20 @@ pub(crate) struct Conn {
     /// ICE found a working pair, and DTLS is up on it.
     pub ice_up: bool,
     pub dtls_up: bool,
+    /// The file channel may open on this connection (a mesh connection: NFX-10 §6.10).
+    pub files_allowed: bool,
+    /// A video-room connection (§6.9): the file channel is its only channel.
+    pub files_only: bool,
+    /// The open file channel.
+    pub files: Option<FileChan>,
+    /// We opened the file channel (the offerer of a stream-room connection), or tried to.
+    pub files_asked: bool,
+    /// The peer's `max-message-size` (RFC 8841 §6), from its SDP: no message we send is larger.
+    pub max_message: usize,
+    /// The file channel writes first in the next pass: the channel that wrote last yields, so
+    /// when the transport has room for one message at a time the two take turns, and a segment
+    /// upload never holds a start-up file back for its whole length.
+    files_turn: bool,
 }
 
 impl Conn {
@@ -255,6 +287,82 @@ impl Conn {
             served: 0,
             ice_up: false,
             dtls_up: false,
+            files_allowed: false,
+            files_only: false,
+            files: None,
+            files_asked: false,
+            max_message: 65_536,
+            files_turn: false,
+        }
+    }
+
+    /// The offerer of a stream-room connection opens the file channel once the first channel
+    /// is open, never with the offer (§6.10): a peer that predates it takes the first channel
+    /// that opens as p2p-media-loader's.
+    pub(crate) fn open_files_channel(&mut self) {
+        if self.files_allowed && !self.files_only && !self.files_asked && self.channel.is_some() {
+            self.files_asked = true;
+            self.rtc.direct_api().create_data_channel(ChannelConfig {
+                label: fc::LABEL.into(),
+                ..Default::default()
+            });
+        }
+    }
+
+    /// How long the file channel has had no work ([`FileChan::idle_for`]), the bytes its
+    /// transport still holds included; `None` without one. Looked at after every pump too, so
+    /// the moment its last answer drains is seen as it comes.
+    pub(crate) fn files_idle_for(&mut self, now: Instant) -> Option<Duration> {
+        let f = self.files.as_mut()?;
+        let buffered = self
+            .rtc
+            .channel(f.id)
+            .map_or(0, |mut c| c.buffered_amount());
+        Some(f.idle_for(now, buffered))
+    }
+
+    /// Bytes waiting in the file channel's queue.
+    fn files_queued(&self) -> usize {
+        self.files.as_ref().map_or(0, FileChan::queued)
+    }
+
+    /// The swarm serves `segments` now (the revision it served was withdrawn, NFX-02 §6, or
+    /// another was admitted and is served there last): an upload of a segment they no longer
+    /// name at its id ends. Its messages not yet written are dropped and the request is answered
+    /// `Absent`, which p2p-media-loader takes at any point of a transfer: it cancels that
+    /// download and asks elsewhere. An upload whose segment is still named there, or whose last
+    /// message has been written, is left as it is.
+    pub(crate) fn remapped(&mut self, segments: &[String]) {
+        let Some(u) = &self.upload else {
+            return;
+        };
+        let at = usize::try_from(u.id).ok().and_then(|i| segments.get(i));
+        if at == Some(&u.sha) {
+            return;
+        }
+        let (id, request) = (u.id, u.request);
+        let under_way = self.out.iter().any(|(tag, _)| *tag == Some(request));
+        cancel(self);
+        if under_way {
+            queue(self, None, &Command::Absent { id, request });
+        }
+    }
+
+    /// The segment channel's queue, each message with the upload it belongs to.
+    #[cfg(test)]
+    pub(crate) fn queued_messages(&self) -> Vec<(Option<u64>, Bytes)> {
+        self.out.iter().cloned().collect()
+    }
+
+    /// Close the file channel: a protocol error, no `hello`, or a stream room turned silent
+    /// after its `hello` said it answers. A video-room connection, which exists to carry it,
+    /// closes with it.
+    pub(crate) fn close_files(&mut self) {
+        if let Some(f) = self.files.take() {
+            self.rtc.direct_api().close_data_channel(f.id);
+        }
+        if self.files_only {
+            self.dead = true;
         }
     }
 }
@@ -296,6 +404,18 @@ impl Uploader {
     /// write while its send buffer is full; the rest waits for network input (the peer's
     /// acknowledgements), which is what frees the buffer. `swarm` is the connection's.
     pub(crate) fn pump(&mut self, p: &mut Conn, swarm: Option<&Swarm>, now: Instant) {
+        self.pump_with(p, swarm, None, now);
+    }
+
+    /// [`pump`](Self::pump), with what the connection's file channel may serve: the hash
+    /// lists of its room's video.
+    pub(crate) fn pump_with(
+        &mut self,
+        p: &mut Conn,
+        swarm: Option<&Swarm>,
+        files: Option<&VideoFiles>,
+        now: Instant,
+    ) {
         loop {
             loop {
                 match p.rtc.poll_output() {
@@ -306,7 +426,7 @@ impl Uploader {
                     Ok(Output::Transmit(t)) => {
                         let _ = self.socket.try_send_to(&t.contents, t.destination);
                     }
-                    Ok(Output::Event(e)) => self.event(p, e, swarm, now),
+                    Ok(Output::Event(e)) => self.event(p, e, swarm, files, now),
                     Err(_) => {
                         p.dead = true;
                         return;
@@ -316,20 +436,100 @@ impl Uploader {
             if p.dead {
                 return;
             }
-            let (Some(id), Some((_, msg))) = (p.channel, p.out.front()) else {
-                return;
+            let mut wrote = false;
+            let order = if p.files_turn {
+                [true, false]
+            } else {
+                [false, true]
             };
-            match p.rtc.channel(id).map(|mut c| c.write(true, msg)) {
-                Some(Ok(true)) => {
-                    if let Some((_, m)) = p.out.pop_front() {
-                        p.queued -= m.len();
-                    }
-                }
-                Some(Ok(false)) => return,
-                _ => {
-                    p.dead = true;
+            for files_now in order {
+                let one = if files_now {
+                    self.write_files(p, files)
+                } else {
+                    self.write_main(p)
+                };
+                if p.dead {
                     return;
                 }
+                if one {
+                    p.files_turn = !files_now;
+                    wrote = true;
+                }
+            }
+            if !wrote {
+                break;
+            }
+        }
+        // Seen at every pump: a video-room connection's idle time counts from when its last
+        // answer has drained (§6.9), not from the last idle check.
+        let _ = p.files_idle_for(now);
+        if let Some(due) = p.files.as_ref().and_then(FileChan::hello_due) {
+            if now >= due {
+                p.close_files();
+            } else {
+                p.wake = p.wake.min(due);
+            }
+        }
+    }
+
+    /// Write the next message of the segment channel. Whether one went.
+    fn write_main(&mut self, p: &mut Conn) -> bool {
+        let (Some(id), Some((_, msg))) = (p.channel, p.out.front()) else {
+            return false;
+        };
+        match p.rtc.channel(id).map(|mut c| c.write(true, msg)) {
+            Some(Ok(true)) => {
+                if let Some((_, m)) = p.out.pop_front() {
+                    p.queued -= m.len();
+                }
+                true
+            }
+            Some(Ok(false)) => false,
+            _ => {
+                p.dead = true;
+                false
+            }
+        }
+    }
+
+    /// Write the next message of the file channel, reading the next file's bytes in while the
+    /// channel holds less than 256 KiB and the connection's queues less than [`MAX_QUEUED`].
+    /// `files` is what the channel serves now. Whether one went.
+    fn write_files(&mut self, p: &mut Conn, files: Option<&VideoFiles>) -> bool {
+        let Conn {
+            rtc,
+            files: chan,
+            queued,
+            ..
+        } = p;
+        let Some(f) = chan else {
+            return false;
+        };
+        let Some(mut ch) = rtc.channel(f.id) else {
+            return false;
+        };
+        let (cache, store) = (&mut self.cache, &*self.store);
+        let empty = VideoFiles::default();
+        let room = MAX_QUEUED.saturating_sub(*queued);
+        f.refill(
+            ch.buffered_amount(),
+            room,
+            files.unwrap_or(&empty),
+            store,
+            &mut |sha| cache.get(sha, store),
+        );
+        let Some((_, msg)) = f.out.front() else {
+            return false;
+        };
+        match ch.write(true, msg) {
+            Ok(true) => {
+                f.pop_sent();
+                true
+            }
+            Ok(false) => false,
+            Err(_) => {
+                p.close_files();
+                false
             }
         }
     }
@@ -349,21 +549,80 @@ impl Uploader {
         }
     }
 
-    fn event(&mut self, p: &mut Conn, e: Event, swarm: Option<&Swarm>, now: Instant) {
+    fn event(
+        &mut self,
+        p: &mut Conn,
+        e: Event,
+        swarm: Option<&Swarm>,
+        files: Option<&VideoFiles>,
+        now: Instant,
+    ) {
         match e {
-            // One data channel per connection: a second open is ignored.
-            Event::ChannelOpen(id, _) if p.channel.is_none() => {
-                p.channel = Some(id);
-                p.active = now;
-                let loaded = swarm.map(|s| announceable(&s.loaded)).unwrap_or_default();
-                queue(
-                    p,
-                    None,
-                    &Command::Announcement {
-                        loaded,
-                        loading: vec![],
-                    },
+            // A mesh connection takes the file channel by its label alone (one), the first
+            // other channel as p2p-media-loader's (none on a video-room connection), and closes
+            // any other.
+            Event::ChannelOpen(id, label) if p.files_allowed => {
+                if label == fc::LABEL && p.files.is_none() && p.max_message >= MIN_FILES_MESSAGE {
+                    let answers = files.is_none_or(VideoFiles::answers);
+                    p.files = Some(FileChan::new(id, now, p.max_message, answers));
+                    p.active = now;
+                } else if label != fc::LABEL && p.channel.is_none() && !p.files_only {
+                    self.open_main(p, id, swarm, now);
+                } else {
+                    p.rtc.direct_api().close_data_channel(id);
+                    // A video-room connection exists to carry the file channel (§6.9). One it
+                    // cannot use (the peer takes messages below 2,053 bytes, §6.10) ends it, so
+                    // it holds no video-room slot until its opening deadline; unless a file
+                    // channel is already open on it, beside which this one is only an extra.
+                    if p.files_only && label == fc::LABEL && p.files.is_none() {
+                        p.dead = true;
+                    }
+                }
+            }
+            // One data channel per bridge connection: a second open is ignored.
+            Event::ChannelOpen(id, _) if p.channel.is_none() => self.open_main(p, id, swarm, now),
+            Event::ChannelData(d) if p.files.as_ref().is_some_and(|f| f.id == d.id) => {
+                // Every message on it is sent as binary (§6.10): a text one is a protocol error,
+                // whatever its bytes.
+                if !d.binary {
+                    p.close_files();
+                    return;
+                }
+                let empty = VideoFiles::default();
+                let files = files.unwrap_or(&empty);
+                let store = &*self.store;
+                let global = &mut self.budget;
+                let Conn {
+                    files: chan,
+                    budget,
+                    ..
+                } = p;
+                let Some(f) = chan else {
+                    return;
+                };
+                let before = f.last_answer;
+                let verdict = f.read(
+                    &d.data,
+                    files,
+                    store,
+                    now,
+                    &mut || budget.take(now, PEER_BURST, PEER_RATE),
+                    &mut || global.take(now, GLOBAL_BURST, GLOBAL_RATE),
                 );
+                if f.last_answer != before {
+                    p.active = now;
+                }
+                match verdict {
+                    Verdict::Fine => {}
+                    Verdict::Close => p.close_files(),
+                    Verdict::Drop => p.dead = true,
+                }
+            }
+            Event::ChannelClose(id) if p.files.as_ref().is_some_and(|f| f.id == id) => {
+                p.files = None;
+                if p.files_only {
+                    p.dead = true;
+                }
             }
             Event::ChannelData(d) if Some(d.id) == p.channel => {
                 // Raw segment data would only follow a request of ours, and nothing here
@@ -388,7 +647,28 @@ impl Uploader {
         }
     }
 
-    fn command(&mut self, p: &mut Conn, cmd: Command, swarm: Option<&Swarm>, now: Instant) {
+    /// The segment channel opened: announce what the swarm holds.
+    fn open_main(&mut self, p: &mut Conn, id: ChannelId, swarm: Option<&Swarm>, now: Instant) {
+        p.channel = Some(id);
+        p.active = now;
+        let loaded = swarm.map(|s| announceable(&s.loaded)).unwrap_or_default();
+        queue(
+            p,
+            None,
+            &Command::Announcement {
+                loaded,
+                loading: vec![],
+            },
+        );
+    }
+
+    pub(crate) fn command(
+        &mut self,
+        p: &mut Conn,
+        cmd: Command,
+        swarm: Option<&Swarm>,
+        now: Instant,
+    ) {
         match cmd {
             Command::Request { id, request, from } => {
                 p.active = now;
@@ -401,9 +681,9 @@ impl Uploader {
                 let sha = usize::try_from(id)
                     .ok()
                     .and_then(|i| swarm?.segments.get(i).cloned());
-                let bytes = match sha {
+                let bytes = match &sha {
                     Some(sha) if self.budget.take(now, GLOBAL_BURST, GLOBAL_RATE) => {
-                        self.cache.get(&sha, &*self.store)
+                        self.cache.get(sha, &*self.store)
                     }
                     _ => None,
                 };
@@ -411,7 +691,7 @@ impl Uploader {
                 match bytes {
                     Some(bytes) if from <= bytes.len() => {
                         let data = bytes.slice(from..);
-                        p.upload = Some(request);
+                        p.upload = sha.map(|sha| Upload { request, id, sha });
                         p.served += 1;
                         let tag = Some(request);
                         queue(
@@ -434,7 +714,7 @@ impl Uploader {
             }
             Command::Cancel { request, .. } => {
                 p.active = now;
-                if p.upload == Some(request) {
+                if p.upload.as_ref().is_some_and(|u| u.request == request) {
                     cancel(p);
                 }
             }
@@ -452,7 +732,7 @@ fn cancel(p: &mut Conn) {
     if let Some(old) = p.upload.take() {
         let mut freed = 0;
         p.out.retain(|(tag, m)| {
-            let keep = *tag != Some(old);
+            let keep = *tag != Some(old.request);
             if !keep {
                 freed += m.len();
             }
@@ -465,7 +745,8 @@ fn cancel(p: &mut Conn) {
 fn push(p: &mut Conn, tag: Option<u64>, m: Bytes) {
     p.queued += m.len();
     p.out.push_back((tag, m));
-    if p.queued > MAX_QUEUED {
+    // Both channels' queues together (NFX-10 §6.10).
+    if p.queued + p.files_queued() > MAX_QUEUED {
         p.dead = true;
     }
 }
@@ -484,7 +765,157 @@ pub(crate) fn queue(p: &mut Conn, tag: Option<u64>, cmd: &Command) {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use str0m::channel::ChannelData;
+
     use super::*;
+
+    /// An uploader on loopback over an empty store, and a mesh connection (`files_only`: a
+    /// video-room one) to a peer that takes messages of at most `max_message` bytes; with three
+    /// channel ids of it.
+    async fn mesh_conn(
+        name: &str,
+        files_only: bool,
+        max_message: usize,
+    ) -> (Uploader, Conn, [ChannelId; 3]) {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let dir = std::env::temp_dir().join(format!(
+            "nfx-rtc-serve-unit-{}-{name}-{files_only}-{max_message}",
+            std::process::id()
+        ));
+        let store = Arc::new(crate::store::FsStore::open(&dir).unwrap());
+        let now = Instant::now();
+        let mut p = Conn::new(Rtc::builder().build(now), "room".into(), "peer".into(), now);
+        p.files_allowed = true;
+        p.files_only = files_only;
+        p.max_message = max_message;
+        let ids = {
+            let mut api = p.rtc.sdp_api();
+            [
+                api.add_channel("a".into()),
+                api.add_channel("b".into()),
+                api.add_channel("c".into()),
+            ]
+        };
+        (Uploader::new(socket, store, now), p, ids)
+    }
+
+    fn open(up: &mut Uploader, p: &mut Conn, id: ChannelId, label: &str) {
+        up.event(
+            p,
+            Event::ChannelOpen(id, label.into()),
+            None,
+            None,
+            Instant::now(),
+        );
+    }
+
+    #[tokio::test]
+    async fn a_video_room_connection_whose_file_channel_is_refused_ends() {
+        // NFX-10 §6.10: a peer that takes messages below 2,053 bytes gets no file channel. On a
+        // video-room connection, which exists only to carry it (§6.9), that ends the connection.
+        let (mut up, mut p, [id, ..]) = mesh_conn("refused", true, 1_200).await;
+        open(&mut up, &mut p, id, fc::LABEL);
+        assert!(p.files.is_none() && p.dead, "video room: ended");
+        // A stream-room connection keeps its segment channel.
+        let (mut up, mut p, [id, ..]) = mesh_conn("refused", false, 1_200).await;
+        open(&mut up, &mut p, id, fc::LABEL);
+        assert!(p.files.is_none() && !p.dead, "stream room: kept");
+        // An extra file channel beside an open one is only closed.
+        let (mut up, mut p, [first, extra, other]) = mesh_conn("refused", true, 65_536).await;
+        open(&mut up, &mut p, first, fc::LABEL);
+        assert!(p.files.is_some());
+        open(&mut up, &mut p, extra, fc::LABEL);
+        assert!(!p.dead && p.files.as_ref().is_some_and(|f| f.id == first));
+        // So is a channel of another label, as before.
+        open(&mut up, &mut p, other, "webtorrent");
+        assert!(!p.dead && p.channel.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_text_message_on_the_file_channel_closes_it() {
+        // NFX-10 §6.10: every message is sent as binary. A text one is a protocol error, even
+        // when its bytes read as a timely `hello`.
+        let hello = fc::Message::Hello {
+            version: fc::VERSION,
+            flags: 0,
+        }
+        .encode()
+        .unwrap();
+        let data = |id, binary| {
+            Event::ChannelData(ChannelData {
+                id,
+                binary,
+                data: hello.clone(),
+            })
+        };
+        for files_only in [true, false] {
+            let (mut up, mut p, [id, ..]) = mesh_conn("text", files_only, 65_536).await;
+            open(&mut up, &mut p, id, fc::LABEL);
+            up.event(&mut p, data(id, false), None, None, Instant::now());
+            assert!(p.files.is_none(), "closed");
+            assert_eq!(p.dead, files_only, "a video-room connection with it");
+            // Binary, the same bytes are its `hello`.
+            let (mut up, mut p, [id, ..]) = mesh_conn("binary", files_only, 65_536).await;
+            open(&mut up, &mut p, id, fc::LABEL);
+            up.event(&mut p, data(id, true), None, None, Instant::now());
+            assert!(p.files.as_ref().is_some_and(|f| f.hello_due().is_none()) && !p.dead);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_upload_ends_absent_only_when_its_segment_is_served_no_more() {
+        // The revision a swarm served is withdrawn (NFX-02 §6) and another's segments are served
+        // there now: an upload of a segment no longer named at its id ends, `Absent` instead of the
+        // rest of it. One still named there, or one written whole already, is left as it is.
+        let (mut up, mut p, [id, ..]) = mesh_conn("remap", false, 65_536).await;
+        open(&mut up, &mut p, id, "segments");
+        let bytes = vec![7u8; 3 * CHUNK];
+        let seg = up.store.put(&bytes).unwrap();
+        let other = up.store.put(b"another revision's segment").unwrap();
+        let swarm = Swarm {
+            segments: vec![seg.clone()],
+            loaded: vec![0],
+        };
+        let ask = |up: &mut Uploader, p: &mut Conn, request| {
+            let cmd = Command::Request {
+                id: 0,
+                request,
+                from: 0,
+            };
+            up.command(p, cmd, Some(&swarm), Instant::now());
+        };
+        let clear = |p: &mut Conn| {
+            p.out.clear();
+            p.queued = 0;
+        };
+        clear(&mut p);
+        ask(&mut up, &mut p, 1);
+        let whole = p.out.len();
+        assert!(whole >= 5, "Data, three chunks, Completed");
+        p.remapped(std::slice::from_ref(&seg));
+        assert_eq!(p.out.len(), whole, "still served there: it goes on");
+        // Its Data command and first bytes written: the rest is dropped, `Absent` instead.
+        for _ in 0..2 {
+            let (_, m) = p.out.pop_front().unwrap();
+            p.queued -= m.len();
+        }
+        p.remapped(std::slice::from_ref(&other));
+        let got: Vec<Vec<u8>> = p.out.iter().map(|(_, m)| m.to_vec()).collect();
+        assert_eq!(
+            got,
+            p2pml::encode(&Command::Absent { id: 0, request: 1 }).unwrap()
+        );
+        assert_eq!(p.queued, p.out.iter().map(|(_, m)| m.len()).sum::<usize>());
+        assert!(p.upload.is_none() && !p.dead);
+        // Written whole before the switch: nothing to end.
+        clear(&mut p);
+        ask(&mut up, &mut p, 2);
+        clear(&mut p);
+        p.remapped(&[other]);
+        assert!(p.out.is_empty() && p.upload.is_none());
+    }
 
     #[test]
     fn segments_are_numbered_as_hls_js_numbers_them() {

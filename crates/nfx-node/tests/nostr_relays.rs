@@ -237,7 +237,7 @@ async fn readers_honour_deletions_even_on_a_relay_that_keeps_the_manifest() {
         client.manifests(&query, WAIT).await.unwrap(),
         vec![m.clone()]
     );
-    assert!(!client.deleted(&m, WAIT).await.unwrap());
+    assert_eq!(client.deleted(&m, WAIT).await.unwrap(), None);
 
     // Someone else cannot delete it: not a valid NFX deletion, never counted.
     assert!(
@@ -254,7 +254,14 @@ async fn readers_honour_deletions_even_on_a_relay_that_keeps_the_manifest() {
         client.manifests(&query, WAIT).await.unwrap().is_empty(),
         "deleted"
     );
-    assert!(client.deleted(&m, WAIT).await.unwrap());
+    assert_eq!(client.deleted(&m, WAIT).await.unwrap(), Some(now - 30));
+    // Of two deletions, the latest says how far the withdrawal reaches (NFX-02 §6): a later
+    // revision the caller holds is withdrawn too when that one covers it.
+    let del = sign_deletion(&creator, &[m.a_tag()], now - 20)
+        .await
+        .unwrap();
+    client.publish(&del).await.unwrap();
+    assert_eq!(client.deleted(&m, WAIT).await.unwrap(), Some(now - 20));
 
     // A later revision republishes the video (NIP-09).
     let (ev, back) = sign_manifest(&creator, &vector, now - 10).await.unwrap();
@@ -263,7 +270,7 @@ async fn readers_honour_deletions_even_on_a_relay_that_keeps_the_manifest() {
         client.manifests(&query, WAIT).await.unwrap(),
         vec![back.clone()]
     );
-    assert!(!client.deleted(&back, WAIT).await.unwrap());
+    assert_eq!(client.deleted(&back, WAIT).await.unwrap(), None);
     client.shutdown().await;
     relay.shutdown();
 }

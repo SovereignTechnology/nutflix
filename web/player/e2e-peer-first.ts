@@ -7,9 +7,11 @@
  *   ffmpeg 60 s clip → nutflix-package → nutflixd seeding it: the origin (behind a gate that counts
  *   every segment request and can refuse them all from the start) and the mesh endpoint on
  *   strfry → fresh headless Chromium contexts (never a real profile) on the test page.
- *   1. `peers-only`, the gate refusing every segment from before the page loads: it must play
- *      12 s with no segment over HTTP, none asked of the origin, nothing rejected, and no
- *      socket but to strfry. The time to the first frame is recorded.
+ *   1. `peers-only` from the video's address, with the origin given too and the gate refusing
+ *      every segment from before the page loads: it must play 12 s with not one request of any
+ *      kind to the origin (start-up files included: NFX-10 §7.3), and no HTTP request off the
+ *      page's own server, nothing rejected, and no socket but to the two relays. The time to
+ *      the first frame is recorded.
  *   2. `peers-then-https` with that peer in the room and a long wait: the same, with the
  *      origin willing: no rescue, and the origin is asked for no segment.
  *   3. `peers-then-https` on a relay where no peer is: `waiting` (no peer), then every
@@ -21,7 +23,17 @@
  *      and back to `peers-then-https`: it is `resumed` and plays on.
  *   4. A browser whose WebRTC cannot use UDP: the page says so (`blocked`); with
  *      `peers-then-https` and a wait of 20 s it plays within a few seconds all the same (the
- *      wait ends when the check does); with `peers-only` it waits, and nothing fails.
+ *      wait ends when the check does); with `peers-only`, which asks no origin for anything,
+ *      `open()` rejects as soon as the check says so (decision 0112 point 6), and the origin
+ *      is asked nothing.
+ *   5. No origin at all (NFX-10 §§6.9-6.10): the page holds only the video's address. It
+ *      reads the signed manifest from the node's relay, meets the node in the video room,
+ *      takes the hash list, playlists and init over the file channel and every segment from
+ *      the peer: it must play 12 s with not one request to the origin, of any kind.
+ *   6. No origin, and a peer whose `have` lies: the node holds only the lowest rendition whole
+ *      and a segment of each other, and the page reads its `have` with `whole` and `part`
+ *      swapped. The page starts on a rendition named in `whole`, gets no byte of it, sets it
+ *      aside after 15 s, and must end up playing the one named in `part`.
  *
  * Usage: STRFRY=<strfry binary> STRFRY_CONF=<its strfry.conf> npm run e2e:peer-first
  * (after npm run build). Every process it starts runs in its own process group, and only
@@ -139,14 +151,16 @@ async function pageServer(): Promise<string> {
 }
 
 /** The origin behind a switch that counts: every segment request, and (once `block` is on) refuses them. */
-async function gate(upstream: string): Promise<{ url: string; block: () => void; open: () => void; delay: (ms: number) => void; asked: () => number; refused: () => number; reset: () => void }> {
+async function gate(upstream: string): Promise<{ url: string; block: () => void; open: () => void; delay: (ms: number) => void; asked: () => number; refused: () => number; all: () => number; reset: () => void }> {
   let blocked = false;
   // Held this long before a segment is answered (0: at once), so a request can be in flight across a switch.
   let delayMs = 0;
   let asked = 0;
   let refused = 0;
+  let all = 0;
   const port = await listen(
     createServer((req, res) => {
+      all += 1;
       if ((req.url ?? '').endsWith('.m4s')) {
         asked += 1;
         if (blocked) {
@@ -173,9 +187,11 @@ async function gate(upstream: string): Promise<{ url: string; block: () => void;
     delay: (ms: number) => (delayMs = ms),
     asked: () => asked,
     refused: () => refused,
+    all: () => all,
     reset: () => {
       asked = 0;
       refused = 0;
+      all = 0;
     },
   };
 }
@@ -187,6 +203,7 @@ interface View {
   waits: string[];
   rescues: string[];
   blocked: string | null;
+  levels: { id: string }[];
   mesh: any;
 }
 
@@ -200,6 +217,7 @@ const state = (p: Page): Promise<View> =>
       waits: s.waits as string[],
       rescues: s.rescues as string[],
       blocked: s.blocked as string | null,
+      levels: s.levels as { id: string }[],
       mesh: s.mesh,
     };
   });
@@ -261,11 +279,21 @@ async function main(): Promise<void> {
     timeout: number,
     // Kept open this long after `until` before the snapshot, so what the page does then is seen.
     settleMs = 0,
-  ): Promise<{ v: View; firstFrameMs: number | null; sockets: string[]; asked: number }> {
+    // Run in the page before anything else.
+    init: (() => void) | null = null,
+    root: string = meta.root,
+  ): Promise<{ v: View; firstFrameMs: number | null; sockets: string[]; asked: number; offPage: string[] }> {
     const sockets: string[] = [];
+    // HTTP requests the page made anywhere but its own server.
+    const offPage: string[] = [];
     const consoles: string[] = [];
     const p = await (await browser.newContext()).newPage();
+    if (init !== null) await p.addInitScript(init);
     p.on('websocket', (w) => sockets.push(w.url()));
+    p.on('request', (r) => {
+      const url = r.url();
+      if (/^https?:/.test(url) && !url.startsWith(`${pages}/`) && offPage.length < 100) offPage.push(url);
+    });
     p.on('console', (m) => {
       if (consoles.length < 200) consoles.push(`${m.type()}: ${m.text().slice(0, 300)}`);
     });
@@ -273,7 +301,7 @@ async function main(): Promise<void> {
     const t0 = Date.now();
     let firstFrameMs: number | null = null;
     try {
-      await p.goto(`${pages}/?origin=${encodeURIComponent(g.url)}&root=${meta.root}&signal=nostr&level=0&${query}`);
+      await p.goto(`${pages}/?origin=${encodeURIComponent(g.url)}&root=${root}&signal=nostr${query.includes('nolevel=1') ? '' : '&level=0'}&${query}`);
       const playing = p.waitForFunction(() => (window as any).__nfx.playing === true, null, { timeout }).then(
         () => {
           firstFrameMs = Date.now() - t0;
@@ -285,7 +313,7 @@ async function main(): Promise<void> {
       if (settleMs > 0) await new Promise((r) => setTimeout(r, settleMs));
       // The origin's count is read with the page still open, after the settle time.
       const v = await state(p);
-      return { v, firstFrameMs, sockets, asked: g.asked() };
+      return { v, firstFrameMs, sockets, asked: g.asked(), offPage };
     } catch (e) {
       const page = await p
         .evaluate(() => ({ log: (document.getElementById('log')?.textContent ?? '').slice(-6000), state: (window as any).__nfx }))
@@ -297,7 +325,12 @@ async function main(): Promise<void> {
   }
   const played = (seconds: number): string =>
     `(() => { const s = window.__nfx; return s.errors.length > 0 || (s.playing && document.querySelector('video').currentTime > ${seconds}); })()`;
-  const onlyRelay = (sockets: string[], want: string): string[] => sockets.filter((u) => u.replace(/\/$/, '') !== want).map((u) => `the page opened a socket to ${u}`);
+  const onlyRelay = (sockets: string[], ...want: string[]): string[] => sockets.filter((u) => !want.includes(u.replace(/\/$/, ''))).map((u) => `the page opened a socket to ${u}`);
+  // The node's own relay (where its manifest is) and strfry (where its mesh endpoint is).
+  const bothRelays = `relay=${encodeURIComponent(nodeRelay)}&relay=${encodeURIComponent(relay)}`;
+  // HTTP requests but the relays' NIP-11 documents (`relayStun` reads them: NFX-10 §1).
+  const relayHttp = [nodeRelay, relay].map((r) => r.replace(/^ws/, 'http').replace(/\/$/, ''));
+  const notRelay = (urls: string[]): string[] => urls.filter((u) => !relayHttp.some((h) => u === h || u.startsWith(`${h}/`)));
   const fail = (name: string, problems: string[], got: unknown): void => {
     const real = problems.filter(Boolean);
     if (real.length > 0) throw new Error(`${name}: ${real.join('; ')}: ${JSON.stringify(got)}`);
@@ -305,11 +338,18 @@ async function main(): Promise<void> {
 
   const browser = await chromium.launch({ headless: true });
   try {
-    // ---- 1. peers only: the origin refuses every segment from the start ----
+    // ---- 1. peers only: no request of the origin, not even for start-up files ----
+    // From the address: a bare root names no video room, so peers-only (asking no origin for
+    // the hash list) could meet no peer before it.
     g.block();
-    const one = await view(browser, 'peers-only', `relay=${encodeURIComponent(relay)}&segmentSource=peers-only`, played(12), 120_000);
-    results.peersOnly = { firstFrameMs: one.firstFrameMs, t: one.v.t, segments: one.v.mesh?.segments, bytes: one.v.mesh?.bytes, startup: one.v.mesh?.startup, originAsked: g.asked(), waits: one.v.waits };
+    g.reset();
+    const one = await view(browser, 'peers-only', `a=${encodeURIComponent(a)}&${bothRelays}&segmentSource=peers-only`, played(12), 120_000);
+    results.peersOnly = { firstFrameMs: one.firstFrameMs, t: one.v.t, segments: one.v.mesh?.segments, bytes: one.v.mesh?.bytes, files: one.v.mesh?.files, startup: one.v.mesh?.startup, originAsked: g.asked(), originRequests: g.all(), offPage: one.offPage, waits: one.v.waits };
     fail('peers-only', [
+      g.all() !== 0 ? `the origin was asked ${g.all()} times (start-up files included)` : '',
+      notRelay(one.offPage).length !== 0 ? `HTTP requests off the page's server: ${notRelay(one.offPage).slice(0, 5).join(', ')}` : '',
+      // The hash list, the master playlist, the rendition's media playlist and its init.
+      !(one.v.mesh?.files?.files >= 4) ? `${one.v.mesh?.files?.files} start-up files over the file channel` : '',
       one.v.errors.length !== 0 ? `errors ${JSON.stringify(one.v.errors)}` : '',
       !(one.v.t > 12) ? 'did not play 12 s from peers alone' : '',
       one.v.mesh?.source !== 'peers-only' ? `source ${one.v.mesh?.source}` : '',
@@ -323,7 +363,7 @@ async function main(): Promise<void> {
       one.v.mesh?.webrtc !== 'ok' ? `WebRTC check: ${one.v.mesh?.webrtc}` : '',
       one.v.blocked !== null ? `blocked: ${one.v.blocked}` : '',
       typeof one.v.mesh?.startup?.peerSegmentMs !== 'number' ? 'the first segment from a peer was not timed' : '',
-      ...onlyRelay(one.sockets, relay),
+      ...onlyRelay(one.sockets, nodeRelay, relay),
     ], results.peersOnly);
 
     // ---- 2. peers, then HTTPS, with the peer there: no rescue, the origin asked for nothing ----
@@ -461,26 +501,127 @@ async function main(): Promise<void> {
       !(four.v.mesh?.startup?.segmentMs < 15_000) ? `the first segment came after ${four.v.mesh?.startup?.segmentMs} ms: the 20 s wait did not end with the check` : '',
     ], results.blocked);
 
+    // Peers only asks the origin nothing, so with WebRTC blocked nothing could ever play:
+    // `open()` says so once the check does (decision 0112 point 6), and asks the origin nothing.
     g.block();
     g.reset();
     const five = await view(
       noUdp,
       'blocked, peers-only',
-      `relay=${encodeURIComponent(relay)}&segmentSource=peers-only`,
-      `(() => { const s = window.__nfx; return s.errors.length > 0 || (s.blocked !== null && s.waits.length > 0); })()`,
+      `a=${encodeURIComponent(a)}&${bothRelays}&segmentSource=peers-only`,
+      `(() => { const s = window.__nfx; return s.errors.length > 0 || s.playing; })()`,
       60_000,
       3_000,
     );
-    results.blockedPeersOnly = { why: five.v.blocked, waits: five.v.waits, playing: five.v.playing, originAsked: five.asked };
+    results.blockedPeersOnly = { errors: five.v.errors, playing: five.v.playing, originRequests: g.all(), offPage: five.offPage };
     fail('blocked, peers-only', [
-      five.v.errors.length !== 0 ? `errors ${JSON.stringify(five.v.errors)}` : '',
-      five.v.blocked === null ? 'not reported as blocked' : '',
-      five.v.waits[0] !== 'waiting:no-peer' ? `waits ${JSON.stringify(five.v.waits)}` : '',
+      !five.v.errors.some((e: string) => e.includes('WebRTC is blocked')) ? `no error saying WebRTC is blocked: ${JSON.stringify(five.v.errors)}` : '',
       five.v.playing ? 'it played, with no peer and no HTTPS' : '',
-      five.asked !== 0 ? `the origin was asked for ${five.asked} segments` : '',
+      g.all() !== 0 ? `the origin was asked ${g.all()} times` : '',
+      notRelay(five.offPage).length !== 0 ? `HTTP requests off the page's server: ${notRelay(five.offPage).slice(0, 5).join(', ')}` : '',
     ], results.blockedPeersOnly);
   } finally {
     await noUdp.close();
+  }
+
+  // ---- 5. no origin at all: the address, the video room and the file channel ----
+  const fromPeers = await chromium.launch({ headless: true });
+  try {
+    g.open();
+    g.reset();
+    const six = await view(fromPeers, 'no origin', `a=${encodeURIComponent(a)}&${bothRelays}&noorigin=1&segmentSource=peers-only`, played(12), 120_000);
+    results.noOrigin = { firstFrameMs: six.firstFrameMs, t: six.v.t, files: six.v.mesh?.files, segments: six.v.mesh?.segments, startup: six.v.mesh?.startup, originRequests: g.all() };
+    fail('no origin', [
+      six.v.errors.length !== 0 ? `errors ${JSON.stringify(six.v.errors)}` : '',
+      !(six.v.t > 12) ? 'did not play 12 s from peers alone' : '',
+      six.v.mesh?.files?.videoRoom !== true ? 'not in the video room' : '',
+      // The hash list, the master playlist, the rendition's media playlist and its init.
+      !(six.v.mesh?.files?.files >= 4) ? `${six.v.mesh?.files?.files} start-up files over the file channel` : '',
+      six.v.mesh?.segments?.http !== 0 ? `${six.v.mesh?.segments?.http} segments over HTTP` : '',
+      !(six.v.mesh?.segments?.p2p > 0) ? 'no segment from a peer' : '',
+      g.all() !== 0 ? `the origin was asked ${g.all()} times` : '',
+      (six.v.mesh?.rejected ?? []).length !== 0 ? `rejected ${JSON.stringify(six.v.mesh.rejected)}` : '',
+      ...six.sockets
+        .filter((u) => ![nodeRelay, relay].includes(u.replace(/\/$/, '')))
+        .map((u) => `the page opened a socket to ${u}`),
+    ], results.noOrigin);
+
+    // ---- 6. a lying `have`: the renditions named whole give no segment ----
+    // Its own video, in two renditions, on a node of its own: the steps above keep theirs.
+    const pkg2 = join(work, 'pkg2');
+    run(bin('nutflix-package'), [clip, '--video', 'nfx:testnet:1:peer-first-e2e-have', '--out', pkg2, '--renditions', '720p,360p', '--preset', 'veryfast']);
+    const meta2 = JSON.parse(readFileSync(join(pkg2, 'nfx.json'), 'utf8')) as { root: string; video: string };
+    const key2 = join(work, 'node2.key');
+    const pubkey2 = run(bin('nutflixd'), ['key', 'new', key2]).split('\n')[0]!;
+    const a2 = `38504:${pubkey2}:${meta2.video}`;
+    const node2 = await start(
+      bin('nutflixd'),
+      ['run', '--key', key2, '--store', join(pkg2, 'store'), '--seed', a2, '--embed-relay', '127.0.0.1:0', '--mesh-relay', relay, '--mesh-bind', '127.0.0.1:0'],
+      [/embedded relay: (ws:\/\/\S+)/, /mesh: udp \S+, session ([0-9a-f]{64})/],
+    );
+    const node2Relay = node2.matches[0]![1]!;
+    run(bin('nutflixd'), ['publish', '--key', key2, '--relay', node2Relay, '--package', pkg2, '--title', 'Peer first e2e, have']);
+    const seed2By = Date.now() + 60_000;
+    while (!node2.text().includes(`${a2}: Seeding`) || !/^mesh: \d+ room/m.test(node2.text())) {
+      if (Date.now() > seed2By) throw new Error(`the second node never seeded in a room:\n${node2.text().slice(-4000)}`);
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    const store = join(pkg2, 'store');
+    const list = JSON.parse(readFileSync(join(store, meta2.root), 'utf8')) as {
+      files: { name: string; sha256: string }[];
+      renditions: { id: string; playlist: string }[];
+    };
+    const ids = list.renditions.map((r) => r.id);
+    if (ids.length !== 2) throw new Error(`the fixture has not two renditions: ${ids.join(', ')}`);
+    // The lowest stays whole; of the other all but the last segment go, so the node's `have`
+    // (read from its store at each ask) names it in `part`.
+    const kept = ids.find((id) => id === '360p');
+    const lost = list.renditions.filter((r) => r.id !== kept);
+    if (kept === undefined || lost.length !== 1) throw new Error(`not 720p and 360p: ${ids.join(', ')}`);
+    let removed = 0;
+    for (const r of lost) {
+      const sha = list.files.find((f) => f.name === r.playlist)!.sha256;
+      const segments = [...readFileSync(join(store, sha), 'utf8').matchAll(/^([0-9a-f]{64})\.m4s$/gm)].map((x) => x[1]!);
+      for (const seg of segments.slice(0, -1)) {
+        rmSync(join(store, seg));
+        removed += 1;
+      }
+    }
+    if (removed === 0) throw new Error('no segment file was found to remove');
+    const relays2 = `relay=${encodeURIComponent(node2Relay)}&relay=${encodeURIComponent(relay)}`;
+    g.reset();
+    const seven = await view(fromPeers, 'lying have', `a=${encodeURIComponent(a2)}&${relays2}&noorigin=1&nolevel=1&segmentSource=peers-only`, played(6), 180_000, 0, () => {
+      const on = RTCDataChannel.prototype.addEventListener;
+      RTCDataChannel.prototype.addEventListener = function (this: RTCDataChannel, type: string, f: any, o?: any): void {
+        if (this.label !== 'nfx-files/1' || type !== 'message') return on.call(this, type, f, o);
+        return on.call(this, type, (e: any) => {
+          const u8 = new Uint8Array(e.data as ArrayBuffer);
+          if (u8[0] !== 8) return f(e);
+          const have = JSON.parse(new TextDecoder().decode(u8.subarray(5))) as { whole: number[]; part: number[] };
+          const body = new TextEncoder().encode(JSON.stringify({ whole: have.part, part: have.whole }));
+          const out = new Uint8Array(5 + body.length);
+          out.set(u8.subarray(0, 5));
+          out.set(body, 5);
+          ((window as any).__lied ??= []).push(have);
+          return f({ data: out.buffer });
+        }, o);
+      } as any;
+    }, meta2.root).catch((e: unknown) => {
+      throw new Error(`${e instanceof Error ? e.message : String(e)}\n--- node 2 ---\n${node2.text().slice(-3000)}`);
+    });
+    results.lyingHave = { firstFrameMs: seven.firstFrameMs, t: seven.v.t, levels: seven.v.levels, waits: seven.v.waits, segments: seven.v.mesh?.segments, originRequests: g.all(), removed };
+    fail('lying have', [
+      seven.v.errors.length !== 0 ? `errors ${JSON.stringify(seven.v.errors)}` : '',
+      !(seven.v.t > 6) ? 'did not play the rendition named in part' : '',
+      !seven.v.waits.includes('waiting:slow') && !seven.v.waits.includes('waiting:no-peer') ? 'it never waited: the lie was not tested' : '',
+      !(seven.firstFrameMs !== null && seven.firstFrameMs > 15_000) ? `first frame at ${seven.firstFrameMs} ms: no rendition was set aside` : '',
+      JSON.stringify(seven.v.levels.map((l) => l.id)) !== JSON.stringify([kept]) ? `levels ${JSON.stringify(seven.v.levels)}, not ${kept}` : '',
+      seven.v.mesh?.segments?.http !== 0 ? `${seven.v.mesh?.segments?.http} segments over HTTP` : '',
+      g.all() !== 0 ? `the origin was asked ${g.all()} times` : '',
+      (seven.v.mesh?.rejected ?? []).length !== 0 ? `rejected ${JSON.stringify(seven.v.mesh.rejected)}` : '',
+    ], results.lyingHave);
+  } finally {
+    await fromPeers.close();
   }
   console.log(JSON.stringify(results, null, 2));
 }

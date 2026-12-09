@@ -58,9 +58,13 @@ peer holds it but playback is about to need it. `peers-only` never asks an origi
 segment: playback waits for a peer. `stats().mesh` says which is in use (`source`), how many
 segments were rescued (`rescues`), whether playback is waiting for a peer (`waiting`), and
 how long the first peer and the first segments took (`startup`). The hash list, playlists
-and init segments come from an origin in all three. `session.setSegmentSource(source)`
-changes it while the session plays: a page can offer a switch that turns HTTPS off for
-segments (`peers-only`), and on again.
+and init segments come from an origin under `https-first`. With Nostr signaling, the other
+two ask peers for them over the file channel (NFX-10 §6.10): `peers-then-https` first, with
+an origin as the rescue, and `peers-only` alone, asking no origin for anything (NFX-10 §7.3);
+a session with no origin is `peers-only`. Such a session meets peers before it holds the hash
+list only in the video room, which `manifestJson` names: under `peers-only`, a bare `root`
+cannot start. `session.setSegmentSource(source)` changes it while the session plays: a page
+can offer a switch that turns HTTPS off (`peers-only`), and on again.
 
 At the start of a session with a mesh the library checks once whether the browser's WebRTC
 gathers a UDP candidate. If it gathers none (WebRTC is off, or kept to a proxy, by a setting

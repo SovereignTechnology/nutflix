@@ -46,7 +46,18 @@ export class Meter {
   readonly #samples: [number, number, string, number][] = [];
   /** [time, rate]: one request's rate over a full window, for the last 60 s. */
   readonly #rates: [number, number][] = [];
+  #requests = 0;
 
+  /**
+   * A request id no other request counted here has: every producer that shares the meter (HTTP
+   * in `fetchFile`, the file channel) takes its ids from it, so one request's bytes are never
+   * summed with another's in `requestRate`.
+   */
+  request(): number {
+    return ++this.#requests;
+  }
+
+  /** Bytes of request `request` (an id from `request()`) received from `host` at `now`. */
   add(now: number, bytes: number, host: string, request: number): void {
     this.#samples.push([now, bytes, host, request]);
     const cut = now - RATE_WINDOW_MS;
@@ -107,6 +118,21 @@ export interface FetchDeps {
   onReject?: (source: string) => void;
   /** Reject once every source has failed the file, instead of waiting and trying again. */
   once?: boolean;
+  /**
+   * Whether a new request may start now (default: always), asked before each one, a hedge
+   * included. While it says no (NFX-10 §7.3: `peers-only` asks no origin) none starts, and a
+   * request already under way goes on to its end; with none under way, `fetchFile` rejects with
+   * `HttpOff` when `once`, and otherwise waits and asks again.
+   */
+  allowed?: () => boolean;
+}
+
+/** `fetchFile` stopped with nothing under way because no new request may start (`FetchDeps.allowed`). */
+export class HttpOff extends Error {
+  constructor(path: string) {
+    super(`${path}: no new HTTP request now (peers only)`);
+    this.name = 'HttpOff';
+  }
 }
 
 interface Attempt {
@@ -124,8 +150,6 @@ interface Attempt {
   status: number | null;
 }
 
-let nextId = 0;
-
 /** The floor (§4.3): 1 Mbit/s, or a quarter of the link rate when that is lower. */
 export function floor(link: number | null): number {
   return link === null ? FLOOR_BPS : Math.min(FLOOR_BPS, link / 4);
@@ -141,6 +165,7 @@ export async function fetchFile(
   signal?: AbortSignal,
 ): Promise<FetchResult> {
   const { sources, meter } = deps;
+  const may = deps.allowed ?? ((): boolean => true);
   const began = deps.now();
   const fileRate = file.size !== null && file.mediaTime !== null && file.mediaTime > 0 ? (file.size * 8) / file.mediaTime : null;
   let plan: FilePlan = sources.plan(file.rendition);
@@ -173,7 +198,7 @@ export async function fetchFile(
     const host = hostOf(source.url) ?? source.url;
     const now = deps.now();
     const a: Attempt = {
-      id: ++nextId,
+      id: meter.request(),
       source,
       host,
       ctl: new AbortController(),
@@ -270,9 +295,10 @@ export async function fetchFile(
         }
       }
 
-      // Hedges: a request that has run 2 s, slow or silent, is joined by another source.
+      // Hedges: a request that has run 2 s, slow or silent, is joined by another source, when a
+      // new request may start (`allowed`): the one under way is let finish either way.
       const newest = live[live.length - 1];
-      if (newest && live.length < MAX_IN_FLIGHT && now - lastStart >= HEDGE_AFTER_MS) {
+      if (newest && live.length < MAX_IN_FLIGHT && now - lastStart >= HEDGE_AFTER_MS && may()) {
         const silent = now - newest.lastByte >= HEDGE_AFTER_MS;
         const rate = meter.requestRate(newest.id, now);
         const share = link === null ? null : link / live.length;
@@ -284,6 +310,12 @@ export async function fetchFile(
         }
       }
 
+      // Nothing in flight and no new request may start: with `once` that ends it, else a wait.
+      if (live.length === 0 && !may()) {
+        if (deps.once) throw new HttpOff(file.path);
+        await pause(ALL_FAILED_WAIT_MS);
+        continue;
+      }
       // Nothing in flight: the next source, or, when none is left, wait and start again.
       if (live.length === 0) {
         const next = sources.next(plan, now);

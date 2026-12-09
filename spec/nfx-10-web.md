@@ -769,7 +769,7 @@ video room ID = "nfx/1/web/video/38504:" + creator key + ":" + namespace + ":" +
 - Its key pair is derived as in §6.1, with the video room ID in place of the stream swarm
   ID. No video room ID is a stream swarm ID: those continue `nfx/1/web/nfx:` (a namespace
   begins `nfx:`, NFX-01 §2) and this one `nfx/1/web/video/`. `mesh-signal.json` pins the
-  derivation (`video_rooms`; pending, with §6.10's vectors).
+  derivation (`video_rooms`).
 - A video room exists only in Nostr signaling: it has no tracker swarm. Its events are those
   of §§6.2–6.5, unchanged; presence content stays empty.
 
@@ -913,8 +913,13 @@ name the roles in one exchange.
   channel.
 - The server answers with the file's bytes in order, in `data` messages tagged with `req`,
   then `end`; or with `missing` (it does not hold the file, or will not serve it); or with
-  `busy` (it is over a limit now: ask elsewhere). A requester accepts answers to different
-  requests interleaved.
+  `busy` (it is over a limit now: ask elsewhere). A server that stops serving a file whose
+  answer has begun (its revision withdrawn) ends that answer with `missing` in place of the
+  rest, while the channel stays open; the requester discards the bytes it got. If the channel
+  or its connection closes instead, no `missing` comes, and the requester discards the bytes
+  it got as well. This happens, for example, when the last revision of the video is withdrawn
+  and the server leaves its rooms. A requester accepts answers to different requests
+  interleaved.
 - `cancel` ends an open request: the server sends nothing more for it. A requester ignores
   any answer for a `req` that is not open; it may have crossed a `cancel`. One such answer
   still counts: the first `data` of a `get` it cancelled, toward that file's two sends
@@ -929,7 +934,9 @@ name the roles in one exchange.
   renditions (NFX-05 §2), so a `have` can name every one. `whole` names the renditions whose
   media playlist the server holds with every file that playlist names (its init and every
   segment); `part` names those whose media playlist and init it holds with at least one
-  segment but not all. Both arrays are empty when it holds neither. A server answers
+  segment but not all. Both arrays are empty when it holds neither. A server names only
+  renditions whose segments it also serves in their stream rooms (§§2, 6.1); one it holds but
+  does not serve it names in neither array. A server answers
   `missing` for a hash list it does not hold, and for one of another video even when it
   holds it, as for `get` (below). Whether a `have` is malformed never depends on the list's
   length: it is malformed when it is not such an object, one naming an index over 31 or an
@@ -1121,8 +1128,7 @@ of keys whose beacon it received from a peer that has since delivered it a file 
 verified. So keys that only flood beacons are not spread by honest pages. A node that must
 not link its session key to its beacon key (§6.7) does not serve its own.
 
-**Vectors** (pending: they land with the reference implementation of this section, which
-adds the files and their generator, `filechan.py`). `file-channel.json` holds every message,
+**Vectors** (generator `filechan.py`). `file-channel.json` holds every message,
 a transfer that spans three `data` messages, a `have`, a `beacons` answer, and beacons a
 reader takes, with the tier it gives each; `file-channel-invalid.json` holds every message
 that MUST close the channel and every beacon a reader MUST refuse.
@@ -1395,3 +1401,12 @@ and, where the session asks origins, over HTTP (§1).
   sooner waits. §6.2 lets a client stop gathering 300 ms after its first server-reflexive
   candidate, so a STUN server that never answers no longer costs 5 s per side, and lets a
   native client reuse one gathering. Nothing on the wire changes.
+- Draft 2026-12-08 (the reference implementation of §§6.9 and 6.10, nutflixd and the player):
+  the vectors `file-channel.json` and `file-channel-invalid.json`, their generator
+  `filechan.py`, and `mesh-signal.json`'s `video_rooms` are in, so §§6.9 and 6.10 no longer
+  call them pending. No rule changes.
+- Draft 2026-12-09 (§6.10): a `have` names only renditions whose segments the server also
+  serves in their stream rooms, so a page is never offered a rendition whose start-up files
+  a server holds but whose segments it does not send. A server that stops serving a file
+  whose answer has begun ends that answer with `missing` while the channel stays open; if the
+  channel or its connection closes instead, the requester discards the bytes it got.

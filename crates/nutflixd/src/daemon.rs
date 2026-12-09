@@ -357,6 +357,21 @@ struct Shared {
     /// Why seeding waits for an iroh relay ([`come_online`]); `None` once one is reached,
     /// after [`RELAY_WAIT`], or when there is nothing to wait for.
     relay_wait: watch::Receiver<Option<String>>,
+    /// By address, what checks its deletions for the mesh ([`Shared::keep_withdrawing`]): one
+    /// check per address.
+    deletion_checks: Mutex<BTreeMap<String, Checker>>,
+}
+
+/// What checks an address's deletions ([`Shared::keep_withdrawing`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Checker {
+    /// Its seed, fetch or pull task, from when that task's own check starts, for as long as the
+    /// daemon runs.
+    Task,
+    /// A watch that admitted a revision of it to the mesh with no such check running (no seed,
+    /// fetch or pull task for it, `seed_watched` off, or no key; or one not checking yet): until
+    /// the mesh serves no revision of it, or that task's check starts.
+    Watch,
 }
 
 /// Aborts its task when dropped (a loop's helper dies with the loop).
@@ -455,24 +470,37 @@ impl Shared {
             }
         }
         // The mesh joins the rooms of the renditions held, as the bridge their swarms, and
-        // counts the STUN servers the video's beacons name (NFX-10 §1).
+        // counts the STUN servers the video's beacons name (NFX-10 §1). Beside a stream room
+        // of the video, it serves the start-up files in its video room and on its file
+        // channels (§§6.9-6.10), so a page can start with no origin: the whole hash list, so
+        // its root verifies, but a `have` names only the renditions it serves in a stream room.
         if let Some(mesh) = &self.mesh {
-            let _ = mesh.serve(&list, &*self.store, only).await;
+            if let Ok(joined) = mesh.serve(manifest, &list, &*self.store, only).await
+                && !joined.is_empty()
+            {
+                let _ = mesh.serve_files(manifest, &list).await;
+            }
             let _ = mesh.stun_from_beacons_of(&manifest.a_tag()).await;
         }
     }
 
-    /// Close them again (the creator deleted the video, NFX-02 §6).
-    async fn forget_swarms(&self, manifest: &Verified<Manifest>) {
+    /// Close them again: the creator deleted the video with a deletion dated `deleted_at`
+    /// (NFX-02 §6). The mesh withdraws every revision at this address up to that date, this one,
+    /// older ones, and a later one a watch served meanwhile that the deletion still covers;
+    /// never one published after the deletion. It serves none of them again (one resolved before
+    /// the deletion and admitted after it included), and needs no hash list for it: their rooms
+    /// and files go even when the list can no longer be read or verified, and in one step, so no
+    /// request is answered from the files without the segments or the segments without the files.
+    async fn forget_swarms(&self, manifest: &Verified<Manifest>, deleted_at: u64) {
+        if let Some(mesh) = &self.mesh {
+            let _ = mesh.forget(manifest, deleted_at).await;
+        }
         let Ok(bytes) = self.store.get(&manifest.root_hex()) else {
             return;
         };
         let Ok(list) = HashList::verify_for(&bytes, manifest) else {
             return;
         };
-        if let Some(mesh) = &self.mesh {
-            let _ = mesh.forget(&list).await;
-        }
         if let Some(tracker) = &self.tracker {
             if let Some(bridge) = &self.bridge {
                 let _ = bridge.forget(&list).await;
@@ -483,6 +511,79 @@ impl Shared {
             }
             let _ = tracker.forget(&list);
         }
+    }
+
+    /// A deletion dated `cutoff` withdrew `manifest` and every revision of its address up to then
+    /// (NFX-02 §6), and this video is announced no more. A revision published after it, which a
+    /// watch serves in the mesh, stays served until a later deletion covers it, and nothing else
+    /// checks for one: the address's task checks it ([`Checker::Task`]), so a watch starts no
+    /// check of its own. So the check goes on, asking the relays only while the mesh serves a
+    /// revision of the address, and each later deletion withdraws what it covers. A deletion that
+    /// covers a later revision covers `manifest` too, so asking for `manifest`'s finds it. The
+    /// task's check never ends while the daemon runs: a watch may serve a later revision at any
+    /// time.
+    ///
+    /// A watch's check ([`Checker::Watch`], [`Daemon::watch`], from `cutoff` 0) is the same, but
+    /// it ends once the mesh serves no revision of the address, and the next watch that admits
+    /// one starts another; and it ends once the address's task starts checking. Without a mesh
+    /// it does nothing.
+    async fn keep_withdrawing(&self, manifest: &Verified<Manifest>, mut cutoff: u64, by: Checker) {
+        let Some(mesh) = &self.mesh else {
+            return;
+        };
+        let a = manifest.a_tag();
+        let mut check = tokio::time::interval(self.deletion_check_every);
+        loop {
+            check.tick().await;
+            let served = mesh.serves(&a).await;
+            if by == Checker::Watch && !self.watch_check_goes_on(mesh, &a, served).await {
+                return;
+            }
+            if !served {
+                continue;
+            }
+            if let Ok(Some(deleted_at)) = self.relays.deleted(manifest, CONNECT_TIMEOUT).await
+                && deleted_at > cutoff
+            {
+                self.forget_swarms(manifest, deleted_at).await;
+                cutoff = deleted_at;
+            }
+        }
+    }
+
+    /// Whether a watch's check of `a`'s deletions goes on, `served` whether the mesh serves a
+    /// revision of `a` now: not once `a`'s task checks them, nor once nothing of `a` is served.
+    /// Before it ends for the latter, it lets `a` go and looks once more: a watch that admitted a
+    /// revision meanwhile found `a` checked, and started no check.
+    async fn watch_check_goes_on(&self, mesh: &Mesh, a: &str, served: bool) -> bool {
+        {
+            let mut checks = self
+                .deletion_checks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if checks.get(a) != Some(&Checker::Watch) {
+                return false;
+            }
+            if served {
+                return true;
+            }
+            checks.remove(a);
+        }
+        mesh.serves(a).await && self.start_check(a, Checker::Watch)
+    }
+
+    /// Note that `by` checks `a`'s deletions: a task's check replaces a watch's (which ends at its
+    /// next look), and a watch's is noted only where nothing checks them. Whether it was noted.
+    fn start_check(&self, a: &str, by: Checker) -> bool {
+        let mut checks = self
+            .deletion_checks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if by == Checker::Watch && checks.contains_key(a) {
+            return false;
+        }
+        checks.insert(a.to_owned(), by);
+        true
     }
 
     /// The bootstrap for a video's swarm: configured peers plus known seeders' endpoints.
@@ -763,7 +864,7 @@ impl Shared {
         // The video's gossip swarm, when on: announce into it, and learn from it.
         let secret = keys.secret_key().to_secret_bytes();
         let pubkey = keys.public_key().to_hex();
-        let (announcer, _learning) = match self.join_gossip(manifest).await {
+        let (announcer, learning) = match self.join_gossip(manifest).await {
             Some((announcer, mut listener)) => {
                 let (pull, own, manifest) = (self.pull.clone(), self.own.clone(), manifest.clone());
                 let learning = AbortOnDrop(tokio::spawn(async move {
@@ -775,13 +876,14 @@ impl Shared {
             }
             None => (None, None),
         };
-        let _answering = Answering(self.lookup.clone(), a.to_owned());
+        let answering = Answering(self.lookup.clone(), a.to_owned());
         let mut announce = tokio::time::interval(Duration::from_secs(BEACON_TTL / 2));
         // When the newest public beacon was dated: no later than any beacon to come.
         let mut newest_public = unix_now();
         let mut gossip = tokio::time::interval(GOSSIP_EVERY);
         let mut check = tokio::time::interval(self.deletion_check_every);
-        loop {
+        self.start_check(a, Checker::Task);
+        let deleted_at = loop {
             tokio::select! {
                 _ = announce.tick() => {
                     // A refused or unreachable relay is retried at the next tick (beacons are
@@ -818,8 +920,10 @@ impl Shared {
                 }
                 _ = check.tick() => {
                     // Only an actual deletion stops seeding: a relay that forgot the
-                    // manifest (a restart) is not one.
-                    if matches!(self.relays.deleted(manifest, CONNECT_TIMEOUT).await, Ok(true)) {
+                    // manifest (a restart) is not one. Its date says how far it reaches.
+                    if let Ok(Some(deleted_at)) =
+                        self.relays.deleted(manifest, CONNECT_TIMEOUT).await
+                    {
                         if let Some(announcer) = &announcer {
                             let content = self.beacon(
                                 &seeded,
@@ -837,14 +941,21 @@ impl Shared {
                             )
                             .await;
                         }
-                        self.forget_swarms(manifest).await;
+                        self.forget_swarms(manifest, deleted_at).await;
                         self.share.forget(a);
                         self.set(a, VideoState::Deleted);
-                        return Ok(());
+                        break deleted_at;
                     }
                 }
             }
-        }
+        };
+        // Seeding ends: no announcing, no gossip, no lookup answers, and its hash list is let go
+        // (the check needs only the manifest). A later revision a watch serves here is still
+        // withdrawn by the deletion that covers it.
+        drop((announcer, learning, answering, seeded));
+        self.keep_withdrawing(manifest, deleted_at, Checker::Task)
+            .await;
+        Ok(())
     }
 
     /// This node's beacon for a seeded video, held in the renditions `held` names (every
@@ -936,19 +1047,21 @@ impl Shared {
         }
         self.admit_swarms(&manifest, held.as_deref()).await;
         self.set(&a, VideoState::Serving);
-        // A deletion by its creator withdraws its mesh swarms too (NFX-02 §6).
+        // A deletion by its creator withdraws its mesh swarms too (NFX-02 §6), and a later
+        // revision a watch serves here once a later deletion covers it.
         let mut check = tokio::time::interval(self.deletion_check_every);
-        loop {
+        self.start_check(&a, Checker::Task);
+        let deleted_at = loop {
             check.tick().await;
-            if matches!(
-                self.relays.deleted(&manifest, CONNECT_TIMEOUT).await,
-                Ok(true)
-            ) {
-                self.forget_swarms(&manifest).await;
-                self.set(&a, VideoState::Deleted);
-                return Ok(());
+            if let Ok(Some(deleted_at)) = self.relays.deleted(&manifest, CONNECT_TIMEOUT).await {
+                break deleted_at;
             }
-        }
+        };
+        self.forget_swarms(&manifest, deleted_at).await;
+        self.set(&a, VideoState::Deleted);
+        self.keep_withdrawing(&manifest, deleted_at, Checker::Task)
+            .await;
+        Ok(())
     }
 }
 
@@ -1375,6 +1488,7 @@ impl Daemon {
             own: cfg.keys.as_ref().map(|k| k.public_key().to_hex()),
             state: state.clone(),
             relay_wait,
+            deletion_checks: Mutex::new(BTreeMap::new()),
         });
 
         // Beacons for everything we fetch or pull feed the pull sources.
@@ -1572,6 +1686,15 @@ impl Daemon {
             } else {
                 shared.set(a, VideoState::Serving);
             }
+        }
+        // What it admitted to the mesh has its deletions checked (NFX-02 §6): by the address's
+        // seed, fetch or pull task once that task's check runs; until then, or with no such
+        // task, by a check of the watch's own. One per address.
+        if shared.mesh.is_some() && shared.start_check(a, Checker::Watch) {
+            let (shared, manifest) = (shared.clone(), manifest.clone());
+            self.spawn(async move {
+                shared.keep_withdrawing(&manifest, 0, Checker::Watch).await;
+            });
         }
         Ok(manifest)
     }

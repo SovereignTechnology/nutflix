@@ -307,20 +307,30 @@ export interface MeshStats {
    * segment from a peer, and to its first segment from anywhere; null until each happens.
    */
   startup: { peerMs: number | null; peerSegmentMs: number | null; segmentMs: number | null };
+  /**
+   * The file channel (NFX-10 §6.10), with Nostr signaling: start-up files from peers. Null
+   * with tracker signaling. (Optional only for readers of older stats.)
+   */
+  files?: FileChannelStats | null;
 }
 
 /**
- * Where a session with a mesh takes its media segments from. Playlists, init segments and
- * the hash list come from an origin under all three (NFX-10 §1).
+ * Where a session with a mesh takes its files from (NFX-10 §1, §7.3). Media segments come
+ * from peers over p2p-media-loader; start-up files (the hash list, playlists and inits) from
+ * peers over the file channel, which a session has with Nostr `signaling` when it opens with
+ * peers first or only (`OpenCommon.origins` says when it asks them), and otherwise over HTTPS.
  *
  * - `https-first` (the default): the origin first for what playback needs next, peers for
- *   the rest.
+ *   the rest; start-up files over HTTPS (from peers only for a session with no origin).
  * - `peers-then-https`: peers first. A segment comes over HTTPS only as a rescue
  *   (`MeshStats.rescues`, the `rescue` event): when no connected peer holds it once peers
  *   have had `peerWaitMs` to connect, or when a peer holds it but playback is about to need
- *   it and has asked for it for `peerWaitMs`.
- * - `peers-only`: never HTTPS for a segment. With no peer to deliver one, playback waits
- *   (the `waiting` event) for as long as it takes; nothing fails.
+ *   it and has asked for it for `peerWaitMs`. A start-up file likewise: over HTTPS only once
+ *   peers have had their wait for it.
+ * - `peers-only`: never HTTPS for a segment, and, for a session with the file channel, for
+ *   no file at all: no start-up file and no question of what an origin holds. Its origins are
+ *   kept for a later `setSegmentSource`. With no peer to deliver one, playback waits (the
+ *   `waiting` event) for as long as it takes; nothing fails.
  */
 export type SegmentSource = 'peers-then-https' | 'peers-only' | 'https-first';
 
@@ -477,6 +487,18 @@ export type PlayerEvent =
   /** A fatal hls.js error (playback has stopped), or a refused `play()`. */
   | { type: 'error'; message: string };
 
+/** `MeshStats.files`: start-up files over the file channel, so far. */
+export interface FileChannelStats {
+  /** Peers with a file channel whose `hello` said they serve files, now. */
+  peers: number;
+  /** Files they delivered that verified. */
+  files: number;
+  /** Their bytes. */
+  bytes: number;
+  /** Whether the session is in the video room (NFX-10 §6.9; `open()` was given the manifest). */
+  videoRoom: boolean;
+}
+
 /**
  * What `open()` plays, from where, and how.
  *
@@ -512,6 +534,28 @@ export interface OpenCommon {
    * query, fragment or credentials. A bare string makes no claim; an `OriginSource` names
    * the renditions it is said to serve, as a hint (`Endpoints.originSources` are such).
    * Either way `open()` asks the origin what it holds.
+   *
+   * **Peers first, from the manifest** (NFX-10 §§6.9-6.10, §7.3). With Nostr `signaling`, which
+   * start-up files (hash list, playlists, inits) are asked of peers on the file channel follows
+   * `segmentSource`:
+   *
+   * - `peers-then-https`: every one, before any origin; an origin gets a file only once peers
+   *   have had `peerWaitMs` for it, or have failed it (with no peer at all, once `peerWaitMs`
+   *   has passed since the session began).
+   * - `peers-only`: every one, and never an origin: neither a start-up file nor the question
+   *   above of what it holds. The origins are kept for a later switch (`setSegmentSource`).
+   *   A bare `root` names no video room, so such a session meets no peer before it holds the
+   *   hash list, and `open()` rejects: give `manifestJson`.
+   * - `https-first`: none; they come from the origins as above. A session with no origin is
+   *   `peers-only` whatever it was given.
+   *
+   * Given `manifestJson` too, the session joins the video's video room and finds those peers
+   * from the manifest alone, and `origins` may be empty: `open()` then waits for peers (until
+   * `signal` aborts), logging that it waits. It does under `peers-only` too, origins or not,
+   * and rejects at once when the browser's WebRTC is found blocked. Levels then are the
+   * renditions peers' `have` names, each once its playlist and init have verified; under
+   * `peers-then-https` the origins' answers above count only when no peer confirms one within
+   * the 8 s.
    */
   origins: (string | OriginSource)[];
   /**
@@ -566,7 +610,8 @@ export interface OpenCommon {
   segmentSource?: SegmentSource;
   /**
    * How long peers get before HTTPS steps in under `peers-then-https`, in milliseconds, 0 to
-   * 30000. Default 4000. It is the wait for peers to connect at the start, the time
+   * 30000. Default 4000. It is the wait for peers to connect at the start, how long a start-up
+   * file is asked of peers over the file channel before an origin is asked too, the time
    * playback must have asked for a segment a peer holds, and, as seconds of playback, how
    * close playback must be to that segment.
    */
@@ -709,7 +754,15 @@ export type OpenOptions = OpenCommon &
 export interface Stats {
   /** `hls.js <v>`, with `+ p2p-media-loader <v>` when the mesh is on. */
   engine: string;
-  origin: string;
+  /**
+   * The base the session's URLs are built on: the origin whose answers chose its levels; when
+   * peers chose them (NFX-10 §6.10), the first origin given. `null` when `open()` was given
+   * none: the session's URLs then sit under a name that never resolves, and nothing is fetched
+   * from it. It says nothing of where files come from (the keep store, peers, or, once
+   * `addSources` has added an origin and HTTPS is allowed, that origin): `originBytes`,
+   * `mesh.bytes`, `mesh.files` and `keep` say that.
+   */
+  origin: string | null;
   root: string;
   /** The video the hash list names. */
   video: string;
@@ -759,7 +812,15 @@ export interface Session {
    * peers first) and the engine reads it only then, so a session opened `https-first` keeps
    * the engine's own cap after a switch. Throws a `TypeError` for a
    * value `open()` would refuse. A session without a mesh has nothing to change: it throws
-   * for `peers-only` and ignores the others.
+   * for `peers-only` and ignores the others. A session opened with no origin is `peers-only`
+   * whatever it was given, and ignores a switch to another source until `addSources` adds an
+   * origin. Start-up files follow the switch in a session with the file channel
+   * (`OpenCommon.origins`): under `peers-only` it starts no new request to an origin for any
+   * file, neither the HTTPS rescue of a file whose turn comes after the switch nor a second
+   * origin joining a request already under way, which is let finish. Back under
+   * `peers-then-https` an origin may rescue one again, a rescue held back at the switch
+   * included, and an origin resting after its failures joins once its rest is over. A session without it (opened
+   * `https-first`, or with trackers) takes them over HTTPS whatever the source.
    */
   setSegmentSource(source: SegmentSource): void;
   stats(): Stats;
