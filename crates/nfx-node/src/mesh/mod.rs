@@ -416,8 +416,8 @@ enum Control {
     },
     /// A deletion dated `created_at` withdrew the revisions of `manifest_a` up to then: stop
     /// serving their start-up files (a hash list a later one shares stays) and serve none of
-    /// them again, end the file answers under way that no served list names any more, and leave
-    /// its video room once none is left.
+    /// those files again, end the file answers under way that no served list names any more, and
+    /// leave its video room once none is left. Their stream rooms stay, and are admitted as before.
     ForgetFiles {
         manifest_a: String,
         created_at: u64,
@@ -608,6 +608,7 @@ impl Mesh {
             files: HashMap::new(),
             file_revisions: Vec::new(),
             withdrawn: HashMap::new(),
+            files_withdrawn: HashMap::new(),
             holdings: HashMap::new(),
             subs: Vec::new(),
             replaced_on: HashSet::new(),
@@ -753,8 +754,8 @@ impl Mesh {
     /// deletion served with [`Mesh::serve_files`] shares stays served. A file answer under way on
     /// a file channel for a file no list served there names any more ends with `missing`, and so
     /// does a `have` not yet written for a list no longer served. Its video room is left once no
-    /// revision of the address is served. The files alone: [`Mesh::forget`] withdraws them with
-    /// the stream rooms.
+    /// revision of the address is served. The files alone: their stream rooms stay, and are
+    /// admitted as before; [`Mesh::forget`] withdraws the files with the stream rooms.
     pub async fn forget_files(&self, manifest: &Manifest, deleted_at: u64) -> Result<()> {
         self.control
             .send(Control::ForgetFiles {
@@ -1072,6 +1073,21 @@ fn served_have(rooms: &HashMap<String, RoomState>, root: &str, served: &Served) 
     }
 }
 
+/// A deletion withdrew the revisions of `manifest_a` up to `cutoff` (NFX-02 §6), in `cutoffs`
+/// ([`State::withdrawn`] or [`State::files_withdrawn`]): the latest such date is kept, and no
+/// revision dated then or before is served again there.
+fn note_withdrawal(cutoffs: &mut HashMap<String, u64>, manifest_a: &str, cutoff: u64) {
+    let c = cutoffs.entry(manifest_a.to_owned()).or_insert(cutoff);
+    *c = (*c).max(cutoff);
+}
+
+/// Whether a deletion noted in `cutoffs` already withdrew `r`.
+fn was_withdrawn(cutoffs: &HashMap<String, u64>, r: &Revision) -> bool {
+    cutoffs
+        .get(&r.manifest_a)
+        .is_some_and(|&c| r.withdrawn(&r.manifest_a, c))
+}
+
 struct State {
     session: Session,
     client: ns::Client,
@@ -1098,9 +1114,14 @@ struct State {
     /// The revisions whose start-up files are served: a hash list is served while one is.
     file_revisions: Vec<Revision>,
     /// By manifest address, the latest date up to which a deletion withdrew its revisions
-    /// (NFX-02 §6): a revision dated then or before is never served again, one a watch resolved
-    /// before the deletion and admits after it included. A later one republishes the video.
+    /// (NFX-02 §6, [`Control::Forget`]): a revision dated then or before is never served again,
+    /// one a watch resolved before the deletion and admits after it included. A later one
+    /// republishes the video.
     withdrawn: HashMap<String, u64>,
+    /// The same for the start-up files alone, which [`Control::ForgetFiles`] withdraws too: a
+    /// revision dated then or before has its files served no more, and its stream rooms as before.
+    /// A `Forget` moves both.
+    files_withdrawn: HashMap<String, u64>,
     /// What the store holds of each served hash list's renditions, by root: counted when it is
     /// served and at each refresh, never while a channel is pumped (`have`, NFX-10 §6.10).
     holdings: HashMap<String, Served>,
@@ -1351,8 +1372,9 @@ impl State {
         match c {
             Control::Serve(mut specs) => {
                 // A revision a deletion withdrew is served no more (NFX-02 §6), even when a
-                // watch resolved it before the deletion and admits it only now.
-                specs.retain(|s| !self.was_withdrawn(&s.owner));
+                // watch resolved it before the deletion and admits it only now. Its files alone
+                // withdrawn hold back no stream room.
+                specs.retain(|s| !was_withdrawn(&self.withdrawn, &s.owner));
                 self.waiting.extend(specs);
                 if self.gathered {
                     self.join_waiting().await;
@@ -1370,7 +1392,7 @@ impl State {
                 }
             }
             Control::ServeFiles { revision, list } => {
-                if self.was_withdrawn(&revision) {
+                if was_withdrawn(&self.files_withdrawn, &revision) {
                     return;
                 }
                 let video = list.video.clone();
@@ -1429,6 +1451,7 @@ impl State {
                 manifest_a,
                 created_at,
             } => {
+                note_withdrawal(&mut self.files_withdrawn, &manifest_a, created_at);
                 let left = self.withdraw_files(&manifest_a, created_at);
                 self.refresh_files();
                 self.after_leaving(left).await;
@@ -1437,6 +1460,8 @@ impl State {
                 manifest_a,
                 created_at,
             } => {
+                note_withdrawal(&mut self.files_withdrawn, &manifest_a, created_at);
+                note_withdrawal(&mut self.withdrawn, &manifest_a, created_at);
                 // The start-up files and the stream rooms in one step: a request answered in
                 // between would be served from one and refused by the other.
                 let left = self.withdraw_files(&manifest_a, created_at);
@@ -1455,12 +1480,12 @@ impl State {
     }
 
     /// The start-up files of `manifest_a`'s revisions up to `created_at` are served no more
-    /// (NFX-02 §6): a later one stays served, and so does a hash list it shares with them. None
-    /// of them is served again. Its video room, or the spec of one still waiting for a slot, goes
-    /// once no revision of it is served. Whether a room was left. [`State::refresh_files`] then
-    /// ends the answers under way for what is no longer served.
+    /// (NFX-02 §6): a later one stays served, and so does a hash list it shares with them. (The
+    /// caller notes the cutoff, so none of them is served again.) Its video room, or the spec of
+    /// one still waiting for a slot, goes once no revision of it is served. Whether a room was
+    /// left. [`State::refresh_files`] then ends the answers under way for what is no longer
+    /// served.
     fn withdraw_files(&mut self, manifest_a: &str, created_at: u64) -> bool {
-        self.note_withdrawal(manifest_a, created_at);
         self.file_revisions
             .retain(|r| !r.withdrawn(manifest_a, created_at));
         let revisions = &self.file_revisions;
@@ -1502,10 +1527,9 @@ impl State {
     /// The stream rooms of `manifest_a`'s revisions up to `created_at`, each left once no served
     /// revision needs it: a later revision of the address stays served (NFX-02 §6), and two
     /// creators' videos of one video-id share the stream rooms of the rendition ids they share
-    /// (§2); the one left serves there, with its own segments. None of them is served again.
-    /// Whether a room was left.
+    /// (§2); the one left serves there, with its own segments. (The caller notes the cutoff, so
+    /// none of them is served again.) Whether a room was left.
     fn withdraw_rooms(&mut self, manifest_a: &str, created_at: u64) -> bool {
-        self.note_withdrawal(manifest_a, created_at);
         let withdrawn = |o: &Revision| o.withdrawn(manifest_a, created_at);
         self.waiting
             .retain(|s| s.kind != RoomKind::Stream || !withdrawn(&s.owner));
@@ -1541,7 +1565,9 @@ impl State {
         }
         let mut changed = self.leave(&gone);
         self.announce(&switched);
-        // A video room stays only while a stream room of its video does (§6.9).
+        // A video room stays only while a stream room of its video does (§6.9). One whose
+        // manifest still has a revision's start-up files served (one refused a stream room at
+        // [`MAX_ROOMS`]) waits instead, to join again beside one when there is a slot.
         let orphans: Vec<String> = self
             .rooms
             .iter()
@@ -1554,6 +1580,30 @@ impl State {
             })
             .map(|(k, _)| k.clone())
             .collect();
+        for k in &orphans {
+            let Some(r) = self.rooms.get(k) else {
+                continue;
+            };
+            let RoomKind::Video { manifest_a } = &r.kind else {
+                continue;
+            };
+            let owner = self
+                .file_revisions
+                .iter()
+                .rev()
+                .find(|o| &o.manifest_a == manifest_a);
+            if let Some(owner) = owner
+                && !self.waiting.iter().any(|w| w.kind == r.kind)
+            {
+                self.waiting.push(RoomSpec {
+                    room: r.room.clone(),
+                    segments: Vec::new(),
+                    video: r.video.clone(),
+                    kind: r.kind.clone(),
+                    owner: owner.clone(),
+                });
+            }
+        }
         changed |= self.leave(&orphans);
         changed
     }
@@ -1580,23 +1630,6 @@ impl State {
         if changed && !joined {
             self.resubscribe().await;
         }
-    }
-
-    /// A deletion withdrew the revisions of `manifest_a` up to `cutoff` (NFX-02 §6): the latest
-    /// such date is kept, and no revision dated then or before is served again.
-    fn note_withdrawal(&mut self, manifest_a: &str, cutoff: u64) {
-        let c = self
-            .withdrawn
-            .entry(manifest_a.to_owned())
-            .or_insert(cutoff);
-        *c = (*c).max(cutoff);
-    }
-
-    /// Whether a deletion seen already withdrew `r`.
-    fn was_withdrawn(&self, r: &Revision) -> bool {
-        self.withdrawn
-            .get(&r.manifest_a)
-            .is_some_and(|&c| r.withdrawn(&r.manifest_a, c))
     }
 
     /// Whether a revision of `manifest_a` is served: in a stream room, waiting for one, or by its

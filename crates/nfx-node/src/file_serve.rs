@@ -106,6 +106,20 @@ impl VideoFiles {
             })
     }
 
+    /// Whether a `get` of `sha` is answered with the file now: the store holds it, and a hash
+    /// list that names it ([`VideoFiles::servable`]) is still held, verified when it was served
+    /// (NFX-10 §6.10). One such list is enough: a file two lists name stays served while the
+    /// store holds either.
+    pub(crate) fn serves(&self, sha: &str, store: &dyn ContentStore) -> bool {
+        self.lists.iter().any(|(root, l)| {
+            (root == sha
+                || l.files
+                    .iter()
+                    .any(|f| f.role != Role::Segment && f.sha256 == sha))
+                && store.has(root)
+        }) && store.has(sha)
+    }
+
     /// The answer to `list` for `root`: `None` when the video has no such hash list or the
     /// store no longer holds it (answered `missing`). One look in the store, whatever the
     /// list's length: the renditions were counted beforehand ([`Holdings`]).
@@ -296,8 +310,9 @@ pub(crate) struct FileChan {
     /// sha256: from when the file's turn comes until its `end` is written. What
     /// [`FileChan::withdraw`] ends when the file is served no more.
     answering: BTreeMap<u32, String>,
-    /// The `have` answers queued and not yet written, by request, each with its hash list's root:
-    /// [`FileChan::withdraw`] answers them again from what the channel serves now.
+    /// The `list` answers queued and not yet written, by request, each with its hash list's root,
+    /// until written or cancelled: [`FileChan::withdraw`] answers them again from what the channel
+    /// serves now, a `missing` it queued for a list withdrawn included.
     listing: BTreeMap<u32, String>,
     /// Messages ready to write, each with the request it answers (`None`: our `hello`). Taken
     /// off with [`FileChan::pop_sent`] once written.
@@ -312,6 +327,9 @@ pub(crate) struct FileChan {
     pub last_answer: Instant,
     /// Whether it had work when [`FileChan::idle_for`] last looked.
     working: bool,
+    /// A request has been read. Until then our own `hello`, queued or in the transport, is no
+    /// work: a channel asked nothing idles from its opening (NFX-10 §6.9).
+    asked: bool,
     /// Requests answered with a file.
     pub served: u64,
     /// The most file bytes in one `data` message: [`fc::MAX_DATA`], less for a peer whose
@@ -351,6 +369,7 @@ impl FileChan {
             unsent: BTreeMap::new(),
             last_answer: now,
             working: false,
+            asked: false,
             served: 0,
             max_data: max_message.saturating_sub(5).clamp(1, fc::MAX_DATA),
             answers,
@@ -412,6 +431,7 @@ impl FileChan {
             return Verdict::Drop;
         }
         self.last_answer = now;
+        self.asked = true;
         if admit == Admit::Missing {
             // Sent twice already: `missing`. The book holds the request open, one of the 8,
             // until that is written ([`FileChan::pop_sent`]) or the peer cancels it.
@@ -425,7 +445,7 @@ impl FileChan {
         match asked {
             Asked::File(sha) => {
                 let sha = hex::encode(sha);
-                if files.servable(&sha) && store.has(&sha) {
+                if files.serves(&sha, store) {
                     self.todo.push_back((req, sha));
                 } else {
                     self.answer(req, &Message::Missing { req });
@@ -471,9 +491,11 @@ impl FileChan {
     /// both. The channel stays open, and the answers for files still named go on as they were.
     /// Bytes already in the transport cannot be called back.
     ///
-    /// A `have` queued and not yet written is answered again from `files` and `store`, as a
-    /// `list` asked now would be: `missing` for a hash list no longer served, so none goes out
-    /// for a policy that no longer holds, and the `have` counted now for one still served.
+    /// A `list` answer queued and not yet written is answered again from `files` and `store`, as
+    /// a `list` asked now would be: `missing` for a hash list no longer served, so no `have` goes
+    /// out for a policy that no longer holds, and the `have` counted now for one served, one
+    /// served again before the answer is written included. The queued answer is replaced in
+    /// place: one answer per request.
     pub(crate) fn withdraw(&mut self, files: &VideoFiles, store: &dyn ContentStore) {
         let gone: Vec<u32> = self
             .answering
@@ -493,10 +515,7 @@ impl FileChan {
         for (req, root) in listed {
             let again = match files.have(&root, store) {
                 Some(have) => Message::Have { req, have },
-                None => {
-                    self.listing.remove(&req);
-                    Message::Missing { req }
-                }
+                None => Message::Missing { req },
             };
             if let Ok(b) = again.encode()
                 && let Some(queued) = self.out.iter_mut().find(|(r, _)| *r == Some(req))
@@ -529,7 +548,8 @@ impl FileChan {
     /// (`buffered`) hold at most [`fc::MAX_QUEUED`], and `out` at most `room` (what the
     /// connection's 16 MiB across both channels leaves it, NFX-10 §6.10). One that does not fit
     /// waits for the transport to drain. A file is read by `fetch` when its turn comes, and ends
-    /// with `end` (an empty file is only that); it is `missing` if it is gone by then, or if
+    /// with `end` (an empty file is only that); it is `missing` if `store` no longer holds it or a
+    /// hash list naming it by then, even when `fetch` (a cache) still has its bytes, or if
     /// `files`, what the channel serves now, no longer names it (its room turned silent, or the
     /// video was forgotten), so no byte of it goes out under a policy that no longer holds. A file
     /// whose answer had begun when that changed is ended by [`FileChan::withdraw`].
@@ -538,6 +558,7 @@ impl FileChan {
         buffered: usize,
         room: usize,
         files: &VideoFiles,
+        store: &dyn ContentStore,
         fetch: &mut dyn FnMut(&str) -> Option<Bytes>,
     ) {
         while buffered + self.queued() < fc::MAX_QUEUED {
@@ -545,7 +566,7 @@ impl FileChan {
                 let Some((req, sha)) = self.todo.pop_front() else {
                     return;
                 };
-                let Some(bytes) = files.servable(&sha).then(|| fetch(&sha)).flatten() else {
+                let Some(bytes) = files.serves(&sha, store).then(|| fetch(&sha)).flatten() else {
                     self.answer(req, &Message::Missing { req });
                     continue;
                 };
@@ -604,11 +625,12 @@ impl FileChan {
     /// open, an answer's messages wait, or the transport still holds bytes of one. It looks at
     /// every pump, not only at the idle check, so that moment is seen as it comes: the first look
     /// without work restarts the count, which therefore never starts before the last byte left.
+    /// Before a request is read, only our `hello` can wait there, and it is no work: a channel
+    /// asked nothing idles from its opening.
     pub(crate) fn idle_for(&mut self, now: Instant, buffered: usize) -> Duration {
         let working = self.book.requests().open_count() > 0
             || self.busy()
-            || !self.out.is_empty()
-            || buffered > 0;
+            || (self.asked && (!self.out.is_empty() || buffered > 0));
         if working || self.working {
             self.last_answer = now;
         }
@@ -750,7 +772,7 @@ mod tests {
     fn drain(f: &mut FileChan, files: &VideoFiles, store: &dyn ContentStore) -> Vec<Vec<u8>> {
         let mut got = Vec::new();
         loop {
-            f.refill(0, usize::MAX, files, &mut |s| {
+            f.refill(0, usize::MAX, files, store, &mut |s| {
                 store.get(s).ok().map(Bytes::from)
             });
             if f.out.is_empty() {
@@ -1128,7 +1150,7 @@ mod tests {
             assert_eq!(v, Verdict::Fine);
         }
         // The transport is full: the file is still being sent 25 s after it was asked for.
-        f.refill(fc::MAX_QUEUED, usize::MAX, &x.files, &mut |s| {
+        f.refill(fc::MAX_QUEUED, usize::MAX, &x.files, &x.store, &mut |s| {
             x.store.get(s).ok().map(Bytes::from)
         });
         let later = t0 + Duration::from_secs(25);
@@ -1226,7 +1248,7 @@ mod tests {
                     sha: sha(&x.init_a),
                 },
             );
-            f.refill(0, usize::MAX, &x.files, &mut |s| fetch(s));
+            f.refill(0, usize::MAX, &x.files, &x.store, &mut |s| fetch(s));
             assert!(!f.out.is_empty(), "queued");
             read(&mut f, Message::Cancel { req });
             assert!(f.out.is_empty(), "dropped before it was written");
@@ -1362,9 +1384,13 @@ mod tests {
         let fetch = |s: &str| x.store.get(s).ok().map(Bytes::from);
         // The transport takes one more message: the big file's first `data` goes, the rest of it
         // waits to be read.
-        f.refill(fc::MAX_QUEUED - FRAME, usize::MAX, &x.files, &mut |s| {
-            fetch(s)
-        });
+        f.refill(
+            fc::MAX_QUEUED - FRAME,
+            usize::MAX,
+            &x.files,
+            &x.store,
+            &mut |s| fetch(s),
+        );
         assert_eq!(f.out.len(), 1);
         f.pop_sent();
         assert!(f.sending.is_some(), "under way");
@@ -1395,7 +1421,7 @@ mod tests {
             ),
             Verdict::Fine
         );
-        f.refill(0, usize::MAX, &served, &mut |s| fetch(s));
+        f.refill(0, usize::MAX, &served, &x.store, &mut |s| fetch(s));
         assert_eq!(f.out.len(), 2, "its data and its end");
         f.withdraw(&served, &x.store);
         assert_eq!(f.out.len(), 2, "still served: it goes on");
@@ -1414,7 +1440,8 @@ mod tests {
     fn a_have_not_yet_written_answers_from_what_is_served_now() {
         // A `have` queued for a hash list withdrawn before it is written (NFX-02 §6) goes out as
         // `missing`, as a `list` asked now would be answered; one for a list still served answers
-        // from its count now. One written already is left as it is.
+        // from its count now, and so does one served again before that `missing` is written. One
+        // written already is left as it is.
         let x = fixture();
         let now = Instant::now();
         let mut f = chan(now);
@@ -1464,14 +1491,19 @@ mod tests {
         assert_eq!(queued(&f), [have(&[0, 1], &[])]);
         assert_eq!(f.book.requests().open_count(), 1, "still open");
 
-        // Withdrawn before it is written: `missing`, once.
+        // Withdrawn before it is written: `missing`. Served again before that is written: the
+        // `have` again, in its place. One answer either way.
         f.withdraw(&VideoFiles::default(), &x.store);
         assert_eq!(queued(&f), std::slice::from_ref(&missing));
         f.withdraw(&served, &x.store);
-        assert_eq!(queued(&f), [missing], "ended once");
+        assert_eq!(queued(&f), [have(&[0, 1], &[])], "served again: `have`");
+        f.withdraw(&VideoFiles::default(), &x.store);
+        assert_eq!(queued(&f), std::slice::from_ref(&missing));
         f.pop_sent();
         assert_eq!(f.book.requests().open_count(), 0);
         assert!(f.listing.is_empty());
+        f.withdraw(&served, &x.store);
+        assert!(f.out.is_empty(), "written: nothing to answer again");
 
         // Written already: nothing to answer again.
         assert_eq!(read(&mut f, list(2)), Verdict::Fine);
@@ -1479,6 +1511,13 @@ mod tests {
         assert!(f.listing.is_empty());
         f.withdraw(&VideoFiles::default(), &x.store);
         assert!(f.out.is_empty());
+        assert_eq!(f.book.requests().open_count(), 0);
+
+        // Cancelled while its `missing` waits: nothing goes, and nothing is kept of it.
+        assert_eq!(read(&mut f, list(3)), Verdict::Fine);
+        f.withdraw(&VideoFiles::default(), &x.store);
+        assert_eq!(read(&mut f, Message::Cancel { req: 3 }), Verdict::Fine);
+        assert!(f.out.is_empty() && f.listing.is_empty());
         assert_eq!(f.book.requests().open_count(), 0);
     }
 
@@ -1528,9 +1567,13 @@ mod tests {
             &mut || true,
         );
         // One message of it goes, and the rest waits for the transport.
-        f.refill(fc::MAX_QUEUED - FRAME, usize::MAX, &x.files, &mut |s| {
-            x.store.get(s).ok().map(Bytes::from)
-        });
+        f.refill(
+            fc::MAX_QUEUED - FRAME,
+            usize::MAX,
+            &x.files,
+            &x.store,
+            &mut |s| x.store.get(s).ok().map(Bytes::from),
+        );
         assert!(f.busy());
         for req in [21, 22, 23] {
             f.read(
@@ -1591,17 +1634,25 @@ mod tests {
             &mut yes,
             &mut || true,
         );
-        f.refill(fc::MAX_QUEUED, usize::MAX, &x.files, &mut |s| {
+        f.refill(fc::MAX_QUEUED, usize::MAX, &x.files, &x.store, &mut |s| {
             x.store.get(s).ok().map(Bytes::from)
         });
         assert!(f.out.is_empty() && f.busy());
-        f.refill(fc::MAX_QUEUED - FRAME + 1, usize::MAX, &x.files, &mut |s| {
-            x.store.get(s).ok().map(Bytes::from)
-        });
+        f.refill(
+            fc::MAX_QUEUED - FRAME + 1,
+            usize::MAX,
+            &x.files,
+            &x.store,
+            &mut |s| x.store.get(s).ok().map(Bytes::from),
+        );
         assert!(f.out.is_empty(), "no message that would pass 256 KiB");
-        f.refill(fc::MAX_QUEUED - FRAME, usize::MAX, &x.files, &mut |s| {
-            x.store.get(s).ok().map(Bytes::from)
-        });
+        f.refill(
+            fc::MAX_QUEUED - FRAME,
+            usize::MAX,
+            &x.files,
+            &x.store,
+            &mut |s| x.store.get(s).ok().map(Bytes::from),
+        );
         assert_eq!(f.out.len(), 1, "one message, up to 256 KiB");
         f.read(
             &Message::Cancel { req: 6 }.encode().unwrap(),
@@ -1646,7 +1697,8 @@ mod tests {
         );
     }
 
-    /// A video whose hash list names one file, a thumbnail, held in `store`; and that file's sha256.
+    /// A video whose hash list names one file, a thumbnail, both held in `store`; and that file's
+    /// sha256.
     fn one_file(store: &Mem, file: &[u8]) -> (VideoFiles, String) {
         let sha = store.put(file).unwrap();
         let list: HashList = serde_json::from_value(serde_json::json!({
@@ -1656,8 +1708,9 @@ mod tests {
             "renditions": [],
         }))
         .unwrap();
+        let root = store.put(&serde_json::to_vec(&list).unwrap()).unwrap();
         let mut files = VideoFiles::default();
-        files.insert("00".repeat(32), Arc::new(list));
+        files.insert(root, Arc::new(list));
         (files, sha)
     }
 
@@ -1711,7 +1764,7 @@ mod tests {
             fc::MAX_QUEUED - 1,
         ] {
             let mut f = asked(&files, &store, now, &get);
-            f.refill(buffered, usize::MAX, &files, &mut |s| fetch(s));
+            f.refill(buffered, usize::MAX, &files, &store, &mut |s| fetch(s));
             assert!(buffered + f.queued() <= fc::MAX_QUEUED, "{buffered}");
             assert!(
                 buffered + f.queued() + FRAME > fc::MAX_QUEUED,
@@ -1720,9 +1773,9 @@ mod tests {
             assert!(f.out.iter().all(|(_, m)| m.len() == FRAME));
         }
         let mut f = asked(&files, &store, now, &get);
-        f.refill(0, 3 * FRAME + 10, &files, &mut |s| fetch(s));
+        f.refill(0, 3 * FRAME + 10, &files, &store, &mut |s| fetch(s));
         assert_eq!(f.out.len(), 3, "the connection's room");
-        f.refill(0, 0, &files, &mut |s| fetch(s));
+        f.refill(0, 0, &files, &store, &mut |s| fetch(s));
         assert_eq!(f.out.len(), 3, "none");
     }
 
@@ -1752,7 +1805,7 @@ mod tests {
             )
         };
         assert_eq!(read(&mut f, get(2)), Verdict::Fine);
-        f.refill(0, usize::MAX, &x.files, &mut |s| {
+        f.refill(0, usize::MAX, &x.files, &x.store, &mut |s| {
             x.store.get(s).ok().map(Bytes::from)
         });
         assert_eq!(f.out.len(), 2, "its `data` and `end`, queued");
@@ -1812,35 +1865,164 @@ mod tests {
     }
 
     #[test]
-    fn a_file_whose_turn_comes_once_its_room_is_silent_is_missing() {
-        // A second creator's video of the same id turns a stream room silent (NFX-10 §6.10):
-        // a file still waiting its turn is `missing` then, and no byte of it goes. One already
-        // begun goes on to its `end`: no answer ends a transfer after its `data`.
+    fn a_file_no_longer_served_when_its_turn_comes_is_missing() {
+        // What the channel serves is looked at again when a waiting request's turn comes: a file
+        // its room no longer serves by then (here the room turned silent, NFX-10 §6.10) is
+        // `missing`, and none of it is read. One still served then is sent whole.
         let x = fixture();
         let now = Instant::now();
-        let mut f = asked(
-            &x.files,
-            &x.store,
-            now,
-            &[
-                Message::Get {
-                    req: 1,
-                    sha: sha(&x.big_sha),
-                },
-                Message::Get {
-                    req: 2,
-                    sha: sha(&x.init_a),
-                },
-            ],
-        );
-        f.refill(fc::MAX_QUEUED - FRAME, usize::MAX, &x.files, &mut |s| {
-            x.store.get(s).ok().map(Bytes::from)
+        let get = |req| Message::Get {
+            req,
+            sha: sha(&x.init_a),
+        };
+        let mut f = asked(&x.files, &x.store, now, &[get(1)]);
+        assert!(f.busy(), "it waits its turn");
+        let read = std::cell::Cell::new(0);
+        f.refill(0, usize::MAX, &VideoFiles::silent(), &x.store, &mut |_| {
+            read.set(read.get() + 1);
+            None
         });
-        assert_eq!(f.out.len(), 1, "the first file has begun");
-        let got = drain(&mut f, &VideoFiles::silent(), &x.store);
-        assert_eq!(got[..4], data_messages(1, &x.big).unwrap()[..]);
-        assert_eq!(got[4..], [Message::Missing { req: 2 }.encode().unwrap()]);
-        assert_eq!(f.served, 1);
+        let got: Vec<Vec<u8>> = f.out.iter().map(|(_, b)| b.to_vec()).collect();
+        assert_eq!(got, [Message::Missing { req: 1 }.encode().unwrap()]);
+        assert_eq!(read.get(), 0, "none of it read");
+        let mut f = asked(&x.files, &x.store, now, &[get(2)]);
+        assert_eq!(
+            drain(&mut f, &x.files, &x.store),
+            data_messages(2, b"init a").unwrap()
+        );
+    }
+
+    #[test]
+    fn a_file_is_served_while_a_held_hash_list_names_it() {
+        // NFX-10 §6.10: a server serves only files of a hash list it holds and has verified. A
+        // file is served while the store still holds a hash list that names it, whichever one;
+        // once it holds none, a `get` is `missing`, as a `list` is, though the file is still
+        // held. A `get` asked while one was held, whose turn comes once none is, is `missing` too.
+        let x = fixture();
+        let now = Instant::now();
+        // Another hash list of the video that names a's init, held too.
+        let list: HashList = serde_json::from_value(serde_json::json!({
+            "v": 1,
+            "video": "nfx:mainnet:1:salt-flats-dusk",
+            "files": [{"name": "ia.mp4", "role": "init", "sha256": x.init_a, "size": 6}],
+            "renditions": [],
+        }))
+        .unwrap();
+        let other = serde_json::to_vec(&list).unwrap();
+        let other_root = x.store.put(&other).unwrap();
+        let mut files = x.files.clone();
+        files.insert(other_root.clone(), Arc::new(list));
+        let get = |req| Message::Get {
+            req,
+            sha: sha(&x.init_a),
+        };
+        let ask = |req| {
+            let mut f = asked(&files, &x.store, now, &[get(req)]);
+            drain(&mut f, &files, &x.store)
+        };
+        let missing = |req| [Message::Missing { req }.encode().unwrap()];
+        assert_eq!(ask(1), data_messages(1, b"init a").unwrap(), "both held");
+        x.store.remove(&x.root).unwrap();
+        assert_eq!(
+            ask(2),
+            data_messages(2, b"init a").unwrap(),
+            "the other still names it"
+        );
+        x.store.remove(&other_root).unwrap();
+        assert_eq!(ask(3), missing(3), "none held");
+        assert!(x.store.has(&x.init_a), "the file itself still is");
+        assert!(files.have(&x.root, &x.store).is_none(), "`list`: `missing`");
+        x.store.put(&other).unwrap();
+        let mut f = asked(&files, &x.store, now, &[get(4)]);
+        x.store.remove(&other_root).unwrap();
+        assert_eq!(
+            drain(&mut f, &files, &x.store),
+            missing(4),
+            "gone by its turn"
+        );
+    }
+
+    #[test]
+    fn a_file_gone_from_the_store_by_its_turn_is_missing_whatever_is_cached() {
+        // A `get` admitted while the store held the file, whose turn comes once it is gone, is
+        // `missing`, as it is with nothing cached: the verified-bytes cache (`fetch`) may still
+        // have its bytes, and is not asked. A file still held takes its bytes from the cache.
+        let x = fixture();
+        let now = Instant::now();
+        let get = |req| Message::Get {
+            req,
+            sha: sha(&x.init_a),
+        };
+        let fetched = std::cell::Cell::new(0);
+        let mut cached = |_: &str| {
+            fetched.set(fetched.get() + 1);
+            Some(Bytes::from_static(b"init a"))
+        };
+        let queued =
+            |f: &FileChan| -> Vec<Vec<u8>> { f.out.iter().map(|(_, b)| b.to_vec()).collect() };
+        let mut f = asked(&x.files, &x.store, now, &[get(1)]);
+        x.store.remove(&x.init_a).unwrap();
+        f.refill(0, usize::MAX, &x.files, &x.store, &mut cached);
+        assert_eq!(queued(&f), [Message::Missing { req: 1 }.encode().unwrap()]);
+        assert_eq!(fetched.get(), 0, "the cache is not asked");
+        x.store.put(b"init a").unwrap();
+        let mut f = asked(&x.files, &x.store, now, &[get(2)]);
+        f.refill(0, usize::MAX, &x.files, &x.store, &mut cached);
+        assert_eq!(queued(&f), data_messages(2, b"init a").unwrap());
+        assert_eq!(fetched.get(), 1, "held: from the cache");
+    }
+
+    #[test]
+    fn a_channel_asked_nothing_idles_from_its_opening() {
+        // NFX-10 §6.9: the side that serves closes a video-room connection 20 s after the file
+        // channel opened when it was asked nothing. Our own `hello`, queued or still in the
+        // transport, is no work, so writing it restarts nothing. After a request, what waits is.
+        let x = fixture();
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        let hello = Message::Hello {
+            version: fc::VERSION,
+            flags: 0,
+        }
+        .encode()
+        .unwrap();
+        let read = |f: &mut FileChan, m: &[u8], t: Instant| {
+            f.read(m, &x.files, &x.store, t, &mut || true, &mut || true)
+        };
+        let mut f = FileChan::new(id(), t0, 65_536, true);
+        assert_eq!(f.out.len(), 1, "our `hello`, queued");
+        assert_eq!(read(&mut f, &hello, t0 + s(1)), Verdict::Fine);
+        assert_eq!(f.idle_for(t0 + s(1), 0), s(1), "our `hello` queued");
+        f.pop_sent();
+        assert_eq!(f.idle_for(t0 + s(10), 300), s(10), "in the transport");
+        assert_eq!(
+            f.idle_for(t0 + s(11), 0),
+            s(11),
+            "drained: from the opening"
+        );
+        assert!(f.idle_for(t0 + s(21), 0) > VIDEO_ROOM_IDLE);
+
+        // Asked: its answer, queued and then in the transport, is work.
+        let mut f = FileChan::new(id(), t0, 65_536, true);
+        assert_eq!(read(&mut f, &hello, t0), Verdict::Fine);
+        let list = Message::List {
+            req: 1,
+            root: sha(&x.root),
+        }
+        .encode()
+        .unwrap();
+        assert_eq!(read(&mut f, &list, t0 + s(2)), Verdict::Fine);
+        assert_eq!(f.idle_for(t0 + s(15), 0), Duration::ZERO, "`have` queued");
+        while !f.out.is_empty() {
+            f.pop_sent();
+        }
+        assert_eq!(
+            f.idle_for(t0 + s(16), 200),
+            Duration::ZERO,
+            "in the transport"
+        );
+        assert_eq!(f.idle_for(t0 + s(17), 0), Duration::ZERO, "just drained");
+        assert_eq!(f.idle_for(t0 + s(38), 0), s(21));
     }
 
     #[test]

@@ -515,6 +515,7 @@ impl Uploader {
             ch.buffered_amount(),
             room,
             files.unwrap_or(&empty),
+            store,
             &mut |sha| cache.get(sha, store),
         );
         let Some((_, msg)) = f.out.front() else {
