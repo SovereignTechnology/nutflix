@@ -1636,12 +1636,7 @@ async fn a_stream_room_two_creators_share_stays_while_either_is_served() {
     assert!(!s.rooms[&stream].files.answers(), "two creators: silent");
     assert!(s.rooms.contains_key(&video_room(&a)) && s.rooms.contains_key(&video_room(&b)));
 
-    // The daemon forgets a's files, then its rooms (`forget_swarms`).
-    s.control(Control::ForgetFiles {
-        manifest_a: a.clone(),
-        created_at: 1,
-    })
-    .await;
+    // The daemon's `forget_swarms`: one `Forget`, a's files and rooms.
     s.control(Control::Forget {
         manifest_a: a.clone(),
         created_at: 1,
@@ -1661,11 +1656,6 @@ async fn a_stream_room_two_creators_share_stays_while_either_is_served() {
     assert!(r.files.answers(), "one creator again: it answers");
 
     // Then b: nothing is left.
-    s.control(Control::ForgetFiles {
-        manifest_a: b.clone(),
-        created_at: 1,
-    })
-    .await;
     s.control(Control::Forget {
         manifest_a: b,
         created_at: 1,
@@ -1975,23 +1965,14 @@ async fn forgetting_a_revision_never_withdraws_a_later_one() {
     for id in ["720p", "1080p", "480p"] {
         assert!(s.rooms.contains_key(&stream_key(id)), "{id}");
     }
-    let forget = |created_at| {
-        [
-            Control::ForgetFiles {
-                manifest_a: owner(),
-                created_at,
-            },
-            Control::Forget {
-                manifest_a: owner(),
-                created_at,
-            },
-        ]
+    // The daemon's `forget_swarms`: one `Forget`, the files and the rooms.
+    let forget = |created_at| Control::Forget {
+        manifest_a: owner(),
+        created_at,
     };
 
     // A deleted (by a deletion dated between A and B): A is withdrawn, B stays.
-    for c in forget(100) {
-        s.control(c).await;
-    }
+    s.control(forget(100)).await;
     assert!(!s.rooms.contains_key(&stream_key("1080p")), "A's alone");
     let owners = |s: &State, id: &str| -> Vec<Revision> {
         s.rooms[&stream_key(id)]
@@ -2019,18 +2000,14 @@ async fn forgetting_a_revision_never_withdraws_a_later_one() {
         list: list_b,
     })
     .await;
-    for c in forget(200) {
-        s.control(c).await;
-    }
+    s.control(forget(200)).await;
     assert_eq!(owners(&s, "720p"), std::slice::from_ref(&rc));
     assert_eq!(owners(&s, "480p"), [rc]);
     assert!(s.rooms[&video].files.has_list(&root_b), "C's list too");
     assert_eq!(s.holdings.keys().collect::<Vec<_>>(), [&root_b]);
 
     // C withdrawn: nothing is left.
-    for c in forget(300) {
-        s.control(c).await;
-    }
+    s.control(forget(300)).await;
     assert!(s.rooms.is_empty());
     assert!(s.files.is_empty() && s.file_revisions.is_empty() && s.holdings.is_empty());
 }
@@ -2059,12 +2036,7 @@ async fn a_deletion_withdraws_every_revision_up_to_its_own_date() {
             })
             .await;
         }
-        // The daemon's `forget_swarms(A, deleted_at)`.
-        s.control(Control::ForgetFiles {
-            manifest_a: owner(),
-            created_at: deleted_at,
-        })
-        .await;
+        // The daemon's `forget_swarms(A, deleted_at)`: one `Forget`, the files and the rooms.
         s.control(Control::Forget {
             manifest_a: owner(),
             created_at: deleted_at,
@@ -2112,17 +2084,10 @@ async fn a_withdrawn_revision_is_never_served_again() {
             Control::Beacons(owner()),
         ]
     };
-    let forget = |at| {
-        [
-            Control::ForgetFiles {
-                manifest_a: owner(),
-                created_at: at,
-            },
-            Control::Forget {
-                manifest_a: owner(),
-                created_at: at,
-            },
-        ]
+    // The daemon's `forget_swarms`: one `Forget`, the files and the rooms.
+    let forget = |at| Control::Forget {
+        manifest_a: owner(),
+        created_at: at,
     };
     let watched = |s: &State| s.nostr_stun.as_ref().unwrap().watched.contains(&owner());
     let nothing = |s: &State| {
@@ -2140,9 +2105,7 @@ async fn a_withdrawn_revision_is_never_served_again() {
     }
     assert!(s.rooms.contains_key(&stream_key("720p")) && s.rooms.contains_key(&video));
     assert!(watched(&s));
-    for c in forget(250) {
-        s.control(c).await;
-    }
+    s.control(forget(250)).await;
     assert!(nothing(&s) && !watched(&s));
 
     // Admitted after the deletion (the watch resolved it before): refused, rooms, files and
@@ -2168,9 +2131,7 @@ async fn a_withdrawn_revision_is_never_served_again() {
     assert!(nothing(&s));
 
     // An earlier deletion seen later moves nothing back: the latest date holds.
-    for c in forget(150) {
-        s.control(c).await;
-    }
+    s.control(forget(150)).await;
     for c in admit(&b) {
         s.control(c).await;
     }
@@ -2398,4 +2359,266 @@ async fn a_withdrawn_owner_s_upload_ends_and_an_inactive_one_s_goes_on() {
     );
     assert_eq!(got, want);
     assert!(!s.links[0].conn.dead, "the connection stays");
+}
+
+/// A deletion withdraws a revision's start-up files and its segments in one control step
+/// ([`Control::Forget`]), so no request is answered from one and refused by the other. A and B
+/// are revisions of one video sharing its stream room, A's segments served last. On a connection
+/// there, A's init is being answered on the file channel and A's segment uploaded on the other:
+/// one `Forget` up to A ends both, and B's files and segments are served on.
+#[tokio::test]
+async fn one_forget_ends_the_file_answers_and_the_uploads_of_what_it_withdraws() {
+    use crate::p2pml::{self, Command};
+    use crate::rtc_serve::announceable;
+    use bytes::Bytes;
+    use nfx_proto::file_channel::{self as fc, Message};
+    use str0m::channel::ChannelConfig;
+    let (hi, _) = peers();
+    let mut s = state(16).await;
+    let store = s.uploader.store.clone();
+    let sha = |b: &[u8]| hex::encode(nfx_proto::sha256(b));
+    let (root_a, list_a, segs_a) = stored_list(&*store, "a", &[]);
+    let (root_b, list_b, segs_b) = stored_list(&*store, "b", &[]);
+    let (ra, rb) = (rev(&owner(), 100, &root_a), rev(&owner(), 200, &root_b));
+    for (r, list, segs) in [(&rb, list_b, &segs_b), (&ra, list_a.clone(), &segs_a)] {
+        s.control(Control::Serve(vec![RoomSpec {
+            segments: segs.iter().map(|b| sha(b)).collect(),
+            ..stream_spec("720p", r)
+        }]))
+        .await;
+        s.control(Control::ServeFiles {
+            revision: r.clone(),
+            list,
+        })
+        .await;
+    }
+    let stream = room().pubkey().to_owned();
+    assert_eq!(
+        s.rooms[&stream].swarm.segments[0],
+        sha(&segs_a[0]),
+        "A's, last"
+    );
+    feed(&mut s, &hi[0].connect(&room(), unix_now()).unwrap());
+    let init_a = list_a
+        .files
+        .iter()
+        .find(|f| f.name == "i.mp4")
+        .unwrap()
+        .sha256
+        .clone();
+    {
+        let State {
+            links,
+            rooms,
+            uploader,
+            ..
+        } = &mut s;
+        let l = &mut links[0];
+        // The segment channel: A's segment 0 under way.
+        let id = l.conn.rtc.direct_api().create_data_channel(ChannelConfig {
+            label: "segments".into(),
+            ..Default::default()
+        });
+        l.conn.channel = Some(id);
+        l.opened = true;
+        let request = Command::Request {
+            id: 0,
+            request: 7,
+            from: 0,
+        };
+        uploader.command(
+            &mut l.conn,
+            request,
+            Some(&rooms[&stream].swarm),
+            Instant::now(),
+        );
+        // The file channel: A's init under way.
+        let id = l.conn.rtc.direct_api().create_data_channel(ChannelConfig {
+            label: fc::LABEL.into(),
+            ..Default::default()
+        });
+        let mut f = FileChan::new(id, Instant::now(), 65_536, true);
+        f.out.clear(); // our hello
+        let files = &rooms[&stream].files;
+        let store = &*uploader.store;
+        let mut raw = [0u8; 32];
+        hex::decode_to_slice(&init_a, &mut raw).unwrap();
+        for m in [
+            Message::Hello {
+                version: fc::VERSION,
+                flags: 0,
+            },
+            Message::Get { req: 1, sha: raw },
+        ] {
+            let read = f.read(
+                &m.encode().unwrap(),
+                files,
+                store,
+                Instant::now(),
+                &mut || true,
+                &mut || true,
+            );
+            assert_eq!(read, crate::file_serve::Verdict::Fine);
+        }
+        f.refill(0, usize::MAX, files, &mut |h| {
+            store.get(h).ok().map(Bytes::from)
+        });
+        assert_eq!(f.out.len(), 2, "its data and its end");
+        l.conn.files = Some(f);
+    }
+    let upload = s.links[0]
+        .conn
+        .queued_messages()
+        .iter()
+        .filter(|(tag, _)| *tag == Some(7))
+        .count();
+    assert!(upload >= 3, "Data, the bytes, Completed");
+
+    // A's deletion (dated 100), in one step: both answers end.
+    s.control(Control::Forget {
+        manifest_a: owner(),
+        created_at: 100,
+    })
+    .await;
+    let r = &s.rooms[&stream];
+    assert_eq!(r.swarm.segments[0], sha(&segs_b[0]), "B's now");
+    assert!(r.files.has_list(&root_b) && !r.files.has_list(&root_a));
+    let got: Vec<Vec<u8>> = s.links[0]
+        .conn
+        .queued_messages()
+        .into_iter()
+        .map(|(_, b)| b.to_vec())
+        .collect();
+    let mut want = p2pml::encode(&Command::Absent { id: 0, request: 7 }).unwrap();
+    want.extend(
+        p2pml::encode(&Command::Announcement {
+            loaded: announceable(&r.swarm.loaded),
+            loading: vec![],
+        })
+        .unwrap(),
+    );
+    assert_eq!(got, want, "the upload ends");
+    let f = s.links[0]
+        .conn
+        .files
+        .as_ref()
+        .expect("the file channel stays");
+    let got: Vec<Vec<u8>> = f.out.iter().map(|(_, b)| b.to_vec()).collect();
+    assert_eq!(
+        got,
+        [Message::Missing { req: 1 }.encode().unwrap()],
+        "the file answer ends"
+    );
+    assert!(!s.links[0].conn.dead);
+    assert_eq!(s.file_revisions, [rb]);
+}
+
+/// An admission that changes a shared stream room's segments (another creator's video of its
+/// video-id served there last, NFX-10 §2) ends an upload of a segment the room no longer names
+/// at its id, as a withdrawal does; one still named there goes on. Forgetting a revision that
+/// was not serving then leaves an upload that started under the one that is alone.
+#[tokio::test]
+async fn an_admission_that_remaps_a_room_ends_an_upload_it_names_no_more() {
+    use crate::p2pml::{self, Command};
+    use crate::rtc_serve::announceable;
+    use str0m::channel::ChannelConfig;
+    let (hi, _) = peers();
+    let mut s = state(16).await;
+    let store = s.uploader.store.clone();
+    let seg = |what: &str| store.put(what.as_bytes()).unwrap();
+    let spec = |who: char, segments: Vec<String>| RoomSpec {
+        segments,
+        ..stream_spec("720p", &rev(&manifest_of(who), 1, ""))
+    };
+    s.control(Control::Serve(vec![spec(
+        'a',
+        vec![seg("a's 0"), seg("a's 1")],
+    )]))
+    .await;
+    let stream = room().pubkey().to_owned();
+    feed(&mut s, &hi[0].connect(&room(), unix_now()).unwrap());
+    {
+        let l = &mut s.links[0];
+        let id = l.conn.rtc.direct_api().create_data_channel(ChannelConfig {
+            label: "segments".into(),
+            ..Default::default()
+        });
+        l.conn.channel = Some(id);
+        l.opened = true;
+    }
+    let ask = |s: &mut State, request: u64| {
+        let State {
+            links,
+            rooms,
+            uploader,
+            ..
+        } = s;
+        let cmd = Command::Request {
+            id: 0,
+            request,
+            from: 0,
+        };
+        uploader.command(
+            &mut links[0].conn,
+            cmd,
+            Some(&rooms[&stream].swarm),
+            Instant::now(),
+        );
+    };
+    let queued = |s: &State| -> Vec<Vec<u8>> {
+        s.links[0]
+            .conn
+            .queued_messages()
+            .into_iter()
+            .map(|(_, b)| b.to_vec())
+            .collect()
+    };
+    let announcement = |s: &State| {
+        p2pml::encode(&Command::Announcement {
+            loaded: announceable(&s.rooms[&stream].swarm.loaded),
+            loading: vec![],
+        })
+        .unwrap()
+    };
+
+    // a's segment 0 under way. b admitted, naming the same segment at id 0: it goes on.
+    ask(&mut s, 7);
+    let mut want = queued(&s);
+    assert!(want.len() >= 3, "Data, the bytes, Completed");
+    s.control(Control::Serve(vec![spec(
+        'b',
+        vec![seg("a's 0"), seg("b's 1")],
+    )]))
+    .await;
+    let to_b = announcement(&s);
+    want.extend(to_b.clone());
+    assert_eq!(queued(&s), want, "still named at its id");
+
+    // c admitted, naming another segment there: the upload ends, `Absent` instead of the rest,
+    // before c's announcement.
+    s.control(Control::Serve(vec![spec(
+        'c',
+        vec![seg("c's 0"), seg("c's 1")],
+    )]))
+    .await;
+    assert_eq!(s.rooms[&stream].swarm.segments[0], seg("c's 0"));
+    let mut want = to_b;
+    want.extend(p2pml::encode(&Command::Absent { id: 0, request: 7 }).unwrap());
+    want.extend(announcement(&s));
+    assert_eq!(queued(&s), want);
+
+    // c's segment 0 under way. a and b, which are not serving, forgotten: it goes on.
+    ask(&mut s, 8);
+    let want = queued(&s);
+    assert!(want.len() > 3);
+    for who in ['a', 'b'] {
+        s.control(Control::Forget {
+            manifest_a: manifest_of(who),
+            created_at: 1,
+        })
+        .await;
+    }
+    assert_eq!(s.rooms[&stream].swarm.segments[0], seg("c's 0"));
+    assert_eq!(queued(&s), want, "an upload under c is c's");
+    assert!(!s.links[0].conn.dead);
 }

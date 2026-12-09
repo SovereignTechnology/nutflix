@@ -474,10 +474,10 @@ impl Shared {
     /// older ones, and a later one a watch served meanwhile that the deletion still covers;
     /// never one published after the deletion. It serves none of them again (one resolved before
     /// the deletion and admitted after it included), and needs no hash list for it: their rooms
-    /// and files go even when the list can no longer be read or verified.
+    /// and files go even when the list can no longer be read or verified, and in one step, so no
+    /// request is answered from the files without the segments or the segments without the files.
     async fn forget_swarms(&self, manifest: &Verified<Manifest>, deleted_at: u64) {
         if let Some(mesh) = &self.mesh {
-            let _ = mesh.forget_files(manifest, deleted_at).await;
             let _ = mesh.forget(manifest, deleted_at).await;
         }
         let Ok(bytes) = self.store.get(&manifest.root_hex()) else {
@@ -495,6 +495,34 @@ impl Shared {
                     .remove(&manifest.a_tag());
             }
             let _ = tracker.forget(&list);
+        }
+    }
+
+    /// A deletion dated `cutoff` withdrew `manifest` and every revision of its address up to then
+    /// (NFX-02 §6), and this video is announced no more. A revision published after it, which a
+    /// watch serves in the mesh, stays served until a later deletion covers it, and nothing else
+    /// checks for one: a watch of an address already handled starts no task. So the check goes
+    /// on, asking the relays only while the mesh serves a revision of the address, and each later
+    /// deletion withdraws what it covers. A deletion that covers a later revision covers
+    /// `manifest` too, so asking for `manifest`'s finds it. The check never ends while the daemon
+    /// runs: a watch may serve a later revision at any time. Without a mesh it does nothing.
+    async fn keep_withdrawing(&self, manifest: &Verified<Manifest>, mut cutoff: u64) {
+        let Some(mesh) = &self.mesh else {
+            return;
+        };
+        let a = manifest.a_tag();
+        let mut check = tokio::time::interval(self.deletion_check_every);
+        loop {
+            check.tick().await;
+            if !mesh.serves(&a).await {
+                continue;
+            }
+            if let Ok(Some(deleted_at)) = self.relays.deleted(manifest, CONNECT_TIMEOUT).await
+                && deleted_at > cutoff
+            {
+                self.forget_swarms(manifest, deleted_at).await;
+                cutoff = deleted_at;
+            }
         }
     }
 
@@ -776,7 +804,7 @@ impl Shared {
         // The video's gossip swarm, when on: announce into it, and learn from it.
         let secret = keys.secret_key().to_secret_bytes();
         let pubkey = keys.public_key().to_hex();
-        let (announcer, _learning) = match self.join_gossip(manifest).await {
+        let (announcer, learning) = match self.join_gossip(manifest).await {
             Some((announcer, mut listener)) => {
                 let (pull, own, manifest) = (self.pull.clone(), self.own.clone(), manifest.clone());
                 let learning = AbortOnDrop(tokio::spawn(async move {
@@ -788,13 +816,13 @@ impl Shared {
             }
             None => (None, None),
         };
-        let _answering = Answering(self.lookup.clone(), a.to_owned());
+        let answering = Answering(self.lookup.clone(), a.to_owned());
         let mut announce = tokio::time::interval(Duration::from_secs(BEACON_TTL / 2));
         // When the newest public beacon was dated: no later than any beacon to come.
         let mut newest_public = unix_now();
         let mut gossip = tokio::time::interval(GOSSIP_EVERY);
         let mut check = tokio::time::interval(self.deletion_check_every);
-        loop {
+        let deleted_at = loop {
             tokio::select! {
                 _ = announce.tick() => {
                     // A refused or unreachable relay is retried at the next tick (beacons are
@@ -855,11 +883,16 @@ impl Shared {
                         self.forget_swarms(manifest, deleted_at).await;
                         self.share.forget(a);
                         self.set(a, VideoState::Deleted);
-                        return Ok(());
+                        break deleted_at;
                     }
                 }
             }
-        }
+        };
+        // Seeding ends: no announcing, no gossip, no lookup answers. A later revision a watch
+        // serves here is still withdrawn by the deletion that covers it.
+        drop((announcer, learning, answering));
+        self.keep_withdrawing(manifest, deleted_at).await;
+        Ok(())
     }
 
     /// This node's beacon for a seeded video, held in the renditions `held` names (every
@@ -951,16 +984,19 @@ impl Shared {
         }
         self.admit_swarms(&manifest, held.as_deref()).await;
         self.set(&a, VideoState::Serving);
-        // A deletion by its creator withdraws its mesh swarms too (NFX-02 §6).
+        // A deletion by its creator withdraws its mesh swarms too (NFX-02 §6), and a later
+        // revision a watch serves here once a later deletion covers it.
         let mut check = tokio::time::interval(self.deletion_check_every);
-        loop {
+        let deleted_at = loop {
             check.tick().await;
             if let Ok(Some(deleted_at)) = self.relays.deleted(&manifest, CONNECT_TIMEOUT).await {
-                self.forget_swarms(&manifest, deleted_at).await;
-                self.set(&a, VideoState::Deleted);
-                return Ok(());
+                break deleted_at;
             }
-        }
+        };
+        self.forget_swarms(&manifest, deleted_at).await;
+        self.set(&a, VideoState::Deleted);
+        self.keep_withdrawing(&manifest, deleted_at).await;
+        Ok(())
     }
 }
 

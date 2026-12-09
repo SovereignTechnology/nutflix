@@ -46,7 +46,8 @@
 //! - **Revisions** (NFX-02 §6): what [`Mesh::forget`] and [`Mesh::forget_files`] withdraw is
 //!   the manifest's revision and every older one at its address, never a later one: a
 //!   deletion withdraws only up to its own `created_at`, and a revision published after it is
-//!   served again. A room is left once no revision that needs it is served.
+//!   served again. A room is left once no revision that needs it is served. [`Mesh::forget`]
+//!   withdraws the start-up files and the stream rooms in one step.
 //! - **Discovery is by room alone** (§6): a page that plays a rendition joins its room and
 //!   meets every node present there. Beacons need no new endpoint for it, but a page and a
 //!   node meet only on a relay both use.
@@ -393,10 +394,11 @@ enum RoomKind {
 enum Control {
     /// Join these rooms, but for a revision a deletion withdrew ([`State::withdrawn`]).
     Serve(Vec<RoomSpec>),
-    /// A deletion dated `created_at` withdrew the revisions of `manifest_a` up to then: they
-    /// need their stream rooms no longer, so leave each that no other served revision needs,
-    /// serve none of them again, and stop reading the manifest's beacons once no revision of it
-    /// is served.
+    /// A deletion dated `created_at` withdrew the revisions of `manifest_a` up to then. In one
+    /// step, so no request is answered in between: stop serving their start-up files (as
+    /// [`Control::ForgetFiles`]), and leave each of their stream rooms that no other served
+    /// revision needs. Serve none of them again, and stop reading the manifest's beacons once no
+    /// revision of it is served.
     Forget {
         manifest_a: String,
         created_at: u64,
@@ -404,6 +406,8 @@ enum Control {
     /// Read this manifest's beacons for `stun` endpoints, unless a deletion withdrew it and no
     /// revision of it is served.
     Beacons(String),
+    /// Whether a revision of this manifest is served ([`State::serves_address`]).
+    Serves(String, oneshot::Sender<bool>),
     /// Serve this revision's hash list's start-up files in the manifest's video room and on the
     /// file channels of its video, unless a deletion withdrew it.
     ServeFiles {
@@ -706,14 +710,16 @@ impl Mesh {
     }
 
     /// A deletion dated `deleted_at` withdrew `manifest` (its creator deleted it, NFX-02 §6):
-    /// leave the stream rooms of every revision of its address up to that date (never earlier
-    /// than `manifest`'s own), a later one served meanwhile that the deletion covers included,
-    /// and drop their connections; serve none of those revisions again, even one resolved before
-    /// the deletion and served after it; and once no revision of it is served, stop reading its
-    /// beacons. It needs no hash list: what each room was joined for is kept. A stream room that
-    /// a revision published after the deletion, or another creator's video of its video-id
-    /// (§2), still needs stays, serving that one's segments (an upload of a withdrawn one's
-    /// segment there ends); and so does that one's video room.
+    /// stop serving the start-up files of every revision of its address up to that date (never
+    /// earlier than `manifest`'s own), as [`Mesh::forget_files`] does, and leave their stream
+    /// rooms, a later one served meanwhile that the deletion covers included, and drop their
+    /// connections. Both in one step: no request is answered from the files without the
+    /// segments, or the segments without the files. Serve none of those revisions again, even
+    /// one resolved before the deletion and served after it; and once no revision of it is
+    /// served, stop reading its beacons. It needs no hash list: what each room was joined for
+    /// is kept. A stream room that a revision published after the deletion, or another
+    /// creator's video of its video-id (§2), still needs stays, serving that one's segments (an
+    /// upload of a withdrawn one's segment there ends); and so does that one's video room.
     pub async fn forget(&self, manifest: &Manifest, deleted_at: u64) -> Result<()> {
         self.control
             .send(Control::Forget {
@@ -745,8 +751,10 @@ impl Mesh {
     /// files of every revision of its address up to that date (never earlier than `manifest`'s
     /// own), and serve none of them again; a hash list that a revision published after the
     /// deletion served with [`Mesh::serve_files`] shares stays served. A file answer under way on
-    /// a file channel for a file no list served there names any more ends with `missing`. Its
-    /// video room is left once no revision of the address is served.
+    /// a file channel for a file no list served there names any more ends with `missing`, and so
+    /// does a `have` not yet written for a list no longer served. Its video room is left once no
+    /// revision of the address is served. The files alone: [`Mesh::forget`] withdraws them with
+    /// the stream rooms.
     pub async fn forget_files(&self, manifest: &Manifest, deleted_at: u64) -> Result<()> {
         self.control
             .send(Control::ForgetFiles {
@@ -755,6 +763,22 @@ impl Mesh {
             })
             .await
             .map_err(|_| NodeError::Transport("the mesh stopped".into()))
+    }
+
+    /// Whether a revision of `manifest_a` (a manifest address) is served: in a stream room,
+    /// waiting for one, or by its start-up files. After [`Mesh::forget`], one published after
+    /// that deletion. False once the endpoint has stopped.
+    pub async fn serves(&self, manifest_a: &str) -> bool {
+        let (tx, rx) = oneshot::channel();
+        if self
+            .control
+            .send(Control::Serves(manifest_a.to_owned(), tx))
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        rx.await.unwrap_or(false)
     }
 
     /// Read the `stun` endpoints of the live beacons of `manifest_a` (a manifest address,
@@ -1405,128 +1429,156 @@ impl State {
                 manifest_a,
                 created_at,
             } => {
-                // The revisions up to `created_at` (NFX-02 §6): a later one stays served, and so
-                // does a hash list it shares with them. None of them is served again.
-                self.note_withdrawal(&manifest_a, created_at);
-                self.file_revisions
-                    .retain(|r| !r.withdrawn(&manifest_a, created_at));
-                let revisions = &self.file_revisions;
-                if let Some(f) = self.files.get_mut(&manifest_a) {
-                    let gone: Vec<String> = f
-                        .roots()
-                        .filter(|root| {
-                            !revisions
-                                .iter()
-                                .any(|r| r.manifest_a == manifest_a && &r.root == *root)
-                        })
-                        .cloned()
-                        .collect();
-                    for root in &gone {
-                        f.remove(root);
-                    }
-                    if f.roots().next().is_none() {
-                        self.files.remove(&manifest_a);
-                    }
-                }
-                self.holdings
-                    .retain(|root, _| self.files.values().any(|f| f.has_list(root)));
-                // Its video room, or the spec of one still waiting for a slot, once no revision
-                // of it is served.
-                let mut left = false;
-                if !self.files.contains_key(&manifest_a) {
-                    let kind = RoomKind::Video { manifest_a };
-                    self.waiting.retain(|w| w.kind != kind);
-                    let keys: Vec<String> = self
-                        .rooms
-                        .iter()
-                        .filter(|(_, r)| r.kind == kind)
-                        .map(|(k, _)| k.clone())
-                        .collect();
-                    left = self.leave(&keys);
-                }
+                let left = self.withdraw_files(&manifest_a, created_at);
                 self.refresh_files();
-                // A slot freed: a video room waiting for one joins now (§6.9).
-                let joined = left && self.gathered && self.join_waiting().await;
-                if left && !joined {
-                    self.resubscribe().await;
-                }
+                self.after_leaving(left).await;
             }
             Control::Forget {
                 manifest_a,
                 created_at,
             } => {
-                // Its stream rooms, each left once no served revision needs it: a later revision
-                // of the address stays served (NFX-02 §6), and two creators' videos of one
-                // video-id share the stream rooms of the rendition ids they share (§2); the one
-                // left serves there, with its own segments. None of them is served again.
-                self.note_withdrawal(&manifest_a, created_at);
-                let withdrawn = |o: &Revision| o.withdrawn(&manifest_a, created_at);
-                self.waiting
-                    .retain(|s| s.kind != RoomKind::Stream || !withdrawn(&s.owner));
-                let (mut gone, mut switched) = (Vec::new(), Vec::new());
-                for (k, r) in &mut self.rooms {
-                    let serving = r.owners.last().is_some_and(|(o, _)| withdrawn(o));
-                    let before = r.owners.len();
-                    r.owners.retain(|(o, _)| !withdrawn(o));
-                    if r.owners.len() == before {
-                        continue;
-                    }
-                    match r.owners.last() {
-                        None => gone.push(k.clone()),
-                        Some((_, segments)) if serving => {
-                            let segments = segments.clone();
-                            let loaded = self.uploader.loaded(&segments);
-                            r.swarm = Swarm { segments, loaded };
-                            switched.push(k.clone());
-                        }
-                        Some(_) => {}
-                    }
-                }
-                // A connection there uploading a withdrawn revision's segment, which the room's
-                // segments now name no more at its id, ends that upload: none of it is written
-                // under a policy that no longer holds. Where only a revision that was not
-                // serving went, nothing changed for the connections.
-                for l in &mut self.links {
-                    if switched.contains(&l.conn.swarm)
-                        && let Some(r) = self.rooms.get(&l.conn.swarm)
-                    {
-                        l.conn.remapped(&r.swarm.segments);
-                    }
-                }
-                // Its beacons are read while a revision of it is served.
-                let served = self.serves_address(&manifest_a);
-                if !served && let Some(n) = &mut self.nostr_stun {
-                    n.watched.remove(&manifest_a);
-                    n.named.retain(|(_, a), _| *a != manifest_a);
-                }
-                let mut changed = self.leave(&gone);
-                self.announce(&switched);
-                // A video room stays only while a stream room of its video does (§6.9).
-                let orphans: Vec<String> = self
-                    .rooms
-                    .iter()
-                    .filter(|(_, r)| {
-                        matches!(r.kind, RoomKind::Video { .. })
-                            && !self
-                                .rooms
-                                .values()
-                                .any(|s| s.kind == RoomKind::Stream && s.video == r.video)
-                    })
-                    .map(|(k, _)| k.clone())
-                    .collect();
-                changed |= self.leave(&orphans);
+                // The start-up files and the stream rooms in one step: a request answered in
+                // between would be served from one and refused by the other.
+                let left = self.withdraw_files(&manifest_a, created_at);
+                let changed = self.withdraw_rooms(&manifest_a, created_at);
                 self.refresh_files();
-                // A slot freed: a video room waiting for one joins now, beside a stream room
-                // of its video (§6.9).
-                let joined = changed && self.gathered && self.join_waiting().await;
-                if changed && !joined {
-                    self.resubscribe().await;
-                }
+                self.after_leaving(left || changed).await;
                 self.resubscribe_stun().await;
                 // What the manifest's beacons named counts no longer.
                 self.select_stun(Instant::now(), true);
             }
+            Control::Serves(a, reply) => {
+                let _ = reply.send(self.serves_address(&a));
+            }
             Control::Shutdown(_) => {}
+        }
+    }
+
+    /// The start-up files of `manifest_a`'s revisions up to `created_at` are served no more
+    /// (NFX-02 §6): a later one stays served, and so does a hash list it shares with them. None
+    /// of them is served again. Its video room, or the spec of one still waiting for a slot, goes
+    /// once no revision of it is served. Whether a room was left. [`State::refresh_files`] then
+    /// ends the answers under way for what is no longer served.
+    fn withdraw_files(&mut self, manifest_a: &str, created_at: u64) -> bool {
+        self.note_withdrawal(manifest_a, created_at);
+        self.file_revisions
+            .retain(|r| !r.withdrawn(manifest_a, created_at));
+        let revisions = &self.file_revisions;
+        if let Some(f) = self.files.get_mut(manifest_a) {
+            let gone: Vec<String> = f
+                .roots()
+                .filter(|root| {
+                    !revisions
+                        .iter()
+                        .any(|r| r.manifest_a == manifest_a && &r.root == *root)
+                })
+                .cloned()
+                .collect();
+            for root in &gone {
+                f.remove(root);
+            }
+            if f.roots().next().is_none() {
+                self.files.remove(manifest_a);
+            }
+        }
+        self.holdings
+            .retain(|root, _| self.files.values().any(|f| f.has_list(root)));
+        if self.files.contains_key(manifest_a) {
+            return false;
+        }
+        let kind = RoomKind::Video {
+            manifest_a: manifest_a.to_owned(),
+        };
+        self.waiting.retain(|w| w.kind != kind);
+        let keys: Vec<String> = self
+            .rooms
+            .iter()
+            .filter(|(_, r)| r.kind == kind)
+            .map(|(k, _)| k.clone())
+            .collect();
+        self.leave(&keys)
+    }
+
+    /// The stream rooms of `manifest_a`'s revisions up to `created_at`, each left once no served
+    /// revision needs it: a later revision of the address stays served (NFX-02 §6), and two
+    /// creators' videos of one video-id share the stream rooms of the rendition ids they share
+    /// (§2); the one left serves there, with its own segments. None of them is served again.
+    /// Whether a room was left.
+    fn withdraw_rooms(&mut self, manifest_a: &str, created_at: u64) -> bool {
+        self.note_withdrawal(manifest_a, created_at);
+        let withdrawn = |o: &Revision| o.withdrawn(manifest_a, created_at);
+        self.waiting
+            .retain(|s| s.kind != RoomKind::Stream || !withdrawn(&s.owner));
+        let (mut gone, mut switched) = (Vec::new(), Vec::new());
+        for (k, r) in &mut self.rooms {
+            let serving = r.owners.last().is_some_and(|(o, _)| withdrawn(o));
+            let before = r.owners.len();
+            r.owners.retain(|(o, _)| !withdrawn(o));
+            if r.owners.len() == before {
+                continue;
+            }
+            match r.owners.last() {
+                None => gone.push(k.clone()),
+                Some((_, segments)) if serving => {
+                    let segments = segments.clone();
+                    let loaded = self.uploader.loaded(&segments);
+                    r.swarm = Swarm { segments, loaded };
+                    switched.push(k.clone());
+                }
+                Some(_) => {}
+            }
+        }
+        // A connection there uploading a withdrawn revision's segment, which the room's
+        // segments now name no more at its id, ends that upload: none of it is written
+        // under a policy that no longer holds. Where only a revision that was not
+        // serving went, nothing changed for the connections.
+        self.remap(&switched);
+        // Its beacons are read while a revision of it is served.
+        let served = self.serves_address(manifest_a);
+        if !served && let Some(n) = &mut self.nostr_stun {
+            n.watched.remove(manifest_a);
+            n.named.retain(|(_, a), _| a != manifest_a);
+        }
+        let mut changed = self.leave(&gone);
+        self.announce(&switched);
+        // A video room stays only while a stream room of its video does (§6.9).
+        let orphans: Vec<String> = self
+            .rooms
+            .iter()
+            .filter(|(_, r)| {
+                matches!(r.kind, RoomKind::Video { .. })
+                    && !self
+                        .rooms
+                        .values()
+                        .any(|s| s.kind == RoomKind::Stream && s.video == r.video)
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        changed |= self.leave(&orphans);
+        changed
+    }
+
+    /// The connections in these stream rooms, whose segments changed (a revision withdrawn, or
+    /// another admitted and served there last): an upload of a segment the room's segments no
+    /// longer name at its id ends ([`Conn::remapped`]). One still named there goes on.
+    fn remap(&mut self, keys: &[String]) {
+        for l in &mut self.links {
+            if keys.contains(&l.conn.swarm)
+                && let Some(r) = self.rooms.get(&l.conn.swarm)
+                && r.kind == RoomKind::Stream
+            {
+                l.conn.remapped(&r.swarm.segments);
+            }
+        }
+    }
+
+    /// After a withdrawal: when a room was left (`changed`), a slot freed, so a video room
+    /// waiting for one joins now, beside a stream room of its video (§6.9); otherwise the
+    /// subscriptions follow the rooms left.
+    async fn after_leaving(&mut self, changed: bool) {
+        let joined = changed && self.gathered && self.join_waiting().await;
+        if changed && !joined {
+            self.resubscribe().await;
         }
     }
 
@@ -1595,7 +1647,9 @@ impl State {
     /// `hello` is sent once), so none answers for a video the room no longer names alone; the
     /// segment channel stays, and so does a channel opened silent. On every other open channel,
     /// a file answer under way for a file its room serves no more (a withdrawn revision's) ends
-    /// with `missing`, and the answers for files still served go on ([`FileChan::withdraw`]).
+    /// with `missing`, and the answers for files still served go on; a `have` not yet written
+    /// answers from what is served now, `missing` for a list no longer served
+    /// ([`FileChan::withdraw`]).
     fn refresh_files(&mut self) {
         for (root, served) in &self.holdings {
             let have = served_have(&self.rooms, root, served);
@@ -1621,7 +1675,7 @@ impl State {
             if !r.files.answers() && l.conn.files.as_ref().is_some_and(FileChan::answers) {
                 l.conn.close_files();
             } else if let Some(f) = &mut l.conn.files {
-                f.withdraw(&r.files);
+                f.withdraw(&r.files, &*self.uploader.store);
             }
         }
     }
@@ -1714,6 +1768,10 @@ impl State {
         if joined.is_empty() {
             return false;
         }
+        // A stream room joined already serves the segments of the revision admitted last: an
+        // upload there of a segment they no longer name at its id ends, as at a withdrawal. One
+        // still named there goes on.
+        self.remap(&joined);
         self.refresh_files();
         // Peers already connected in a room that grew hear its new state.
         self.announce(&joined);

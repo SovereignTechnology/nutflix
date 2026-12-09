@@ -2499,11 +2499,23 @@ async fn until_mesh(daemon: &Daemon, ok: impl Fn(&nfx_node::mesh::MeshStatus) ->
     .unwrap_or_else(|_| panic!("the mesh never got there: {:?}", daemon.mesh_status()));
 }
 
+/// Which deletions `a_deletion_withdraws_a_later_revision_a_watch_served_when_it_covers_it`
+/// publishes, and when B is served.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reach {
+    CoversB,
+    BetweenThenLater,
+    BServedAfter,
+}
+
 /// A deletion withdraws every revision at its address up to its own `created_at` (NFX-02 §6),
-/// whichever of the node's tasks served it. The seed task holds revision A; a watch then serves
-/// B, published later, in the same rooms (its hash list is A's). A deletion dated after B, which
-/// only the seed task's check of A sees, withdraws B's rooms and files too; one dated between
-/// them leaves B's.
+/// whichever of the node's tasks served it. The seed task holds revision A; a watch serves B,
+/// published later, in the same rooms (its hash list is A's). Only the seed task checks for
+/// deletions: a watch of an address already handled starts no task.
+/// - A deletion dated after B withdraws B's rooms and files too.
+/// - One dated between them leaves B's, and the seed task keeps checking: a later deletion that
+///   covers B withdraws them then.
+/// - B published, and served by a watch, only after A's deletion: a later deletion withdraws it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_deletion_withdraws_a_later_revision_a_watch_served_when_it_covers_it() {
     use nostr_sdk::prelude as ns;
@@ -2513,8 +2525,8 @@ async fn a_deletion_withdraws_a_later_revision_a_watch_served_when_it_covers_it(
     let m: Value =
         serde_json::from_str(include_str!("../../../spec/test-vectors/manifest.json")).unwrap();
     let creator = Keys::parse(m["secret_keys_DO_NOT_USE"]["creator"].as_str().unwrap()).unwrap();
-    for covers_b in [true, false] {
-        let dir = tmp(&format!("deletion-reach-{covers_b}"));
+    for reach in [Reach::CoversB, Reach::BetweenThenLater, Reach::BServedAfter] {
+        let dir = tmp(&format!("deletion-reach-{reach:?}"));
         let (_, manifest, _) = vector_package(&dir);
         let a = manifest.a_tag();
         let seeder = Daemon::start(Config {
@@ -2537,34 +2549,55 @@ async fn a_deletion_withdraws_a_later_revision_a_watch_served_when_it_covers_it(
         )
         .await
         .unwrap();
+        let delete = |at: u64| {
+            let (relays, creator, a) = (&relays, &creator, &a);
+            async move {
+                let del = nfx_node::nostr::sign_deletion(creator, std::slice::from_ref(a), at)
+                    .await
+                    .unwrap();
+                relays.publish(&del).await.unwrap();
+            }
+        };
         let now = unix_now();
         // Revision A: the seed task's.
         let (ev, _) = sign_manifest(&creator, &manifest, now - 40).await.unwrap();
         relays.publish(&ev).await.unwrap();
         until_state(&seeder, &a, &VideoState::Seeding).await;
         until_mesh(&seeder, |s| s.rooms == 1 && s.video_rooms == 1).await;
-        // Revision B, later: a watch resolves it and serves it beside A.
+        let none = |s: &nfx_node::mesh::MeshStatus| s.rooms == 0 && s.video_rooms == 0;
+        if reach == Reach::BServedAfter {
+            delete(now - 30).await;
+            until_state(&seeder, &a, &VideoState::Deleted).await;
+            until_mesh(&seeder, none).await;
+        }
+        // Revision B, later: a watch resolves it and serves it, beside A or after it.
         let (ev, b) = sign_manifest(&creator, &manifest, now - 20).await.unwrap();
         relays.publish(&ev).await.unwrap();
         let watched = seeder.watch(&a, WAIT).await.unwrap();
         assert_eq!(watched.created_at, b.created_at, "the watch serves B");
-
-        // The deletion: after B, or between A and B. The seed task's check of A sees it.
-        let at = if covers_b { now - 10 } else { now - 30 };
-        let del = nfx_node::nostr::sign_deletion(&creator, std::slice::from_ref(&a), at)
-            .await
-            .unwrap();
-        relays.publish(&del).await.unwrap();
-        until_state(&seeder, &a, &VideoState::Deleted).await;
-        if covers_b {
-            until_mesh(&seeder, |s| s.rooms == 0 && s.video_rooms == 0).await;
-        } else {
-            // The withdrawal of A was sent before the state said so: give the mesh time to apply
-            // it, then B's rooms are still there.
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            let s = seeder.mesh_status().unwrap();
-            assert_eq!((s.rooms, s.video_rooms), (1, 1), "B stays: {s:?}");
+        if reach == Reach::BServedAfter {
+            until_mesh(&seeder, |s| s.rooms == 1 && s.video_rooms == 1).await;
         }
+
+        // The seed task's check of A sees each deletion.
+        match reach {
+            Reach::CoversB => {
+                delete(now - 10).await;
+                until_state(&seeder, &a, &VideoState::Deleted).await;
+            }
+            Reach::BetweenThenLater => {
+                delete(now - 30).await;
+                until_state(&seeder, &a, &VideoState::Deleted).await;
+                // The withdrawal of A was sent before the state said so: give the mesh time to
+                // apply it, then B's rooms are still there.
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let s = seeder.mesh_status().unwrap();
+                assert_eq!((s.rooms, s.video_rooms), (1, 1), "B stays: {s:?}");
+                delete(now - 10).await;
+            }
+            Reach::BServedAfter => delete(now - 10).await,
+        }
+        until_mesh(&seeder, none).await;
         relays.shutdown().await;
         seeder.shutdown().await;
     }

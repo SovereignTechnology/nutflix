@@ -296,6 +296,9 @@ pub(crate) struct FileChan {
     /// sha256: from when the file's turn comes until its `end` is written. What
     /// [`FileChan::withdraw`] ends when the file is served no more.
     answering: BTreeMap<u32, String>,
+    /// The `have` answers queued and not yet written, by request, each with its hash list's root:
+    /// [`FileChan::withdraw`] answers them again from what the channel serves now.
+    listing: BTreeMap<u32, String>,
     /// Messages ready to write, each with the request it answers (`None`: our `hello`). Taken
     /// off with [`FileChan::pop_sent`] once written.
     pub out: VecDeque<(Option<u32>, Bytes)>,
@@ -343,6 +346,7 @@ impl FileChan {
             todo: VecDeque::new(),
             sending: None,
             answering: BTreeMap::new(),
+            listing: BTreeMap::new(),
             out,
             unsent: BTreeMap::new(),
             last_answer: now,
@@ -427,10 +431,16 @@ impl FileChan {
                     self.answer(req, &Message::Missing { req });
                 }
             }
-            Asked::List(root) => match files.have(&hex::encode(root), store) {
-                Some(have) => self.answer(req, &Message::Have { req, have }),
-                None => self.answer(req, &Message::Missing { req }),
-            },
+            Asked::List(root) => {
+                let root = hex::encode(root);
+                match files.have(&root, store) {
+                    Some(have) => {
+                        self.answer(req, &Message::Have { req, have });
+                        self.listing.insert(req, root);
+                    }
+                    None => self.answer(req, &Message::Missing { req }),
+                }
+            }
             // The beacons bit is not set: a peer that asks anyway gets `missing`.
             Asked::Beacons => self.answer(req, &Message::Missing { req }),
         }
@@ -450,6 +460,7 @@ impl FileChan {
         self.out.retain(|(r, _)| *r != Some(req));
         self.unsent.remove(&req);
         self.answering.remove(&req);
+        self.listing.remove(&req);
     }
 
     /// What the channel serves now is `files`: each file answer under way, its `data` queued
@@ -459,7 +470,11 @@ impl FileChan {
     /// the requester discards the bytes it had, and a send already counted stays counted on
     /// both. The channel stays open, and the answers for files still named go on as they were.
     /// Bytes already in the transport cannot be called back.
-    pub(crate) fn withdraw(&mut self, files: &VideoFiles) {
+    ///
+    /// A `have` queued and not yet written is answered again from `files` and `store`, as a
+    /// `list` asked now would be: `missing` for a hash list no longer served, so none goes out
+    /// for a policy that no longer holds, and the `have` counted now for one still served.
+    pub(crate) fn withdraw(&mut self, files: &VideoFiles, store: &dyn ContentStore) {
         let gone: Vec<u32> = self
             .answering
             .iter()
@@ -469,6 +484,25 @@ impl FileChan {
         for req in gone {
             self.drop_answer(req);
             self.answer(req, &Message::Missing { req });
+        }
+        let listed: Vec<(u32, String)> = self
+            .listing
+            .iter()
+            .map(|(req, root)| (*req, root.clone()))
+            .collect();
+        for (req, root) in listed {
+            let again = match files.have(&root, store) {
+                Some(have) => Message::Have { req, have },
+                None => {
+                    self.listing.remove(&req);
+                    Message::Missing { req }
+                }
+            };
+            if let Ok(b) = again.encode()
+                && let Some(queued) = self.out.iter_mut().find(|(r, _)| *r == Some(req))
+            {
+                queued.1 = Bytes::from(b);
+            }
         }
     }
 
@@ -486,6 +520,7 @@ impl FileChan {
         }
         if is_last_answer(&msg) {
             self.answering.remove(&req);
+            self.listing.remove(&req);
             self.book.answered(req);
         }
     }
@@ -1339,7 +1374,7 @@ mod tests {
         let mut served = VideoFiles::default();
         served.insert(x.root.clone(), Arc::new(list));
         assert!(!served.servable(&x.big_sha) && served.servable(&x.init_a));
-        f.withdraw(&served);
+        f.withdraw(&served, &x.store);
         assert!(f.sending.is_none());
         let got = drain(&mut f, &served, &x.store);
         let mut want = vec![Message::Missing { req: 1 }.encode().unwrap()];
@@ -1362,17 +1397,89 @@ mod tests {
         );
         f.refill(0, usize::MAX, &served, &mut |s| fetch(s));
         assert_eq!(f.out.len(), 2, "its data and its end");
-        f.withdraw(&served);
+        f.withdraw(&served, &x.store);
         assert_eq!(f.out.len(), 2, "still served: it goes on");
-        f.withdraw(&VideoFiles::default());
+        f.withdraw(&VideoFiles::default(), &x.store);
         let got: Vec<Vec<u8>> = f.out.iter().map(|(_, b)| b.to_vec()).collect();
         assert_eq!(got, [Message::Missing { req: 3 }.encode().unwrap()]);
         assert!(f.unsent.is_empty(), "no data written: no send counted");
-        f.withdraw(&VideoFiles::default());
+        f.withdraw(&VideoFiles::default(), &x.store);
         assert_eq!(f.out.len(), 1, "ended once");
         f.pop_sent();
         assert_eq!(f.book.requests().open_count(), 0);
         assert!(f.answering.is_empty() && !f.busy());
+    }
+
+    #[test]
+    fn a_have_not_yet_written_answers_from_what_is_served_now() {
+        // A `have` queued for a hash list withdrawn before it is written (NFX-02 §6) goes out as
+        // `missing`, as a `list` asked now would be answered; one for a list still served answers
+        // from its count now. One written already is left as it is.
+        let x = fixture();
+        let now = Instant::now();
+        let mut f = chan(now);
+        let (mut yes, mut yes2) = (|| true, || true);
+        let mut read = |f: &mut FileChan, m: Message<'_>| {
+            f.read(
+                &m.encode().unwrap(),
+                &x.files,
+                &x.store,
+                now,
+                &mut yes,
+                &mut yes2,
+            )
+        };
+        let list = |req| Message::List {
+            req,
+            root: sha(&x.root),
+        };
+        let hello = Message::Hello {
+            version: 1,
+            flags: 0,
+        };
+        assert_eq!(read(&mut f, hello), Verdict::Fine);
+        assert_eq!(read(&mut f, list(1)), Verdict::Fine);
+        let queued =
+            |f: &FileChan| -> Vec<Vec<u8>> { f.out.iter().map(|(_, b)| b.to_vec()).collect() };
+        let have = |whole: &[u8], part: &[u8]| {
+            let have = fc::Have {
+                whole: whole.to_vec(),
+                part: part.to_vec(),
+            };
+            Message::Have { req: 1, have }.encode().unwrap()
+        };
+        let missing = Message::Missing { req: 1 }.encode().unwrap();
+        assert_eq!(queued(&f), [have(&[0], &[1])], "a held whole, b in part");
+
+        // Still served, and counted again since: the count now.
+        let mut served = x.files.clone();
+        served.set_have(
+            &x.root,
+            &fc::Have {
+                whole: vec![0, 1],
+                part: vec![],
+            },
+        );
+        f.withdraw(&served, &x.store);
+        assert_eq!(queued(&f), [have(&[0, 1], &[])]);
+        assert_eq!(f.book.requests().open_count(), 1, "still open");
+
+        // Withdrawn before it is written: `missing`, once.
+        f.withdraw(&VideoFiles::default(), &x.store);
+        assert_eq!(queued(&f), std::slice::from_ref(&missing));
+        f.withdraw(&served, &x.store);
+        assert_eq!(queued(&f), [missing], "ended once");
+        f.pop_sent();
+        assert_eq!(f.book.requests().open_count(), 0);
+        assert!(f.listing.is_empty());
+
+        // Written already: nothing to answer again.
+        assert_eq!(read(&mut f, list(2)), Verdict::Fine);
+        f.pop_sent();
+        assert!(f.listing.is_empty());
+        f.withdraw(&VideoFiles::default(), &x.store);
+        assert!(f.out.is_empty());
+        assert_eq!(f.book.requests().open_count(), 0);
     }
 
     #[test]

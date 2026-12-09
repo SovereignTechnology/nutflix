@@ -915,8 +915,11 @@ name the roles in one exchange.
   then `end`; or with `missing` (it does not hold the file, or will not serve it); or with
   `busy` (it is over a limit now: ask elsewhere). A server that stops serving a file whose
   answer has begun (its revision withdrawn) ends that answer with `missing` in place of the
-  rest; the requester discards the bytes it got. A requester accepts answers to different
-  requests interleaved.
+  rest, while the channel stays open; the requester discards the bytes it got. If the channel
+  or its connection closes instead, no `missing` comes, and the requester discards the bytes
+  it got as well. This happens, for example, when the last revision of the video is withdrawn
+  and the server leaves its rooms. A requester accepts answers to different requests
+  interleaved.
 - `cancel` ends an open request: the server sends nothing more for it. A requester ignores
   any answer for a `req` that is not open; it may have crossed a `cancel`. One such answer
   still counts: the first `data` of a `get` it cancelled, toward that file's two sends
@@ -1405,4 +1408,5 @@ and, where the session asks origins, over HTTP (§1).
 - Draft 2026-12-09 (§6.10): a `have` names only renditions whose segments the server also
   serves in their stream rooms, so a page is never offered a rendition whose start-up files
   a server holds but whose segments it does not send. A server that stops serving a file
-  whose answer has begun ends that answer with `missing`.
+  whose answer has begun ends that answer with `missing` while the channel stays open; if the
+  channel or its connection closes instead, the requester discards the bytes it got.

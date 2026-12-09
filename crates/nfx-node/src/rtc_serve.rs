@@ -326,11 +326,12 @@ impl Conn {
         self.files.as_ref().map_or(0, FileChan::queued)
     }
 
-    /// The swarm serves `segments` now (the revision it served was withdrawn, NFX-02 §6): an
-    /// upload of a segment they no longer name at its id ends. Its messages not yet written are
-    /// dropped and the request is answered `Absent`, which p2p-media-loader takes at any point
-    /// of a transfer: it cancels that download and asks elsewhere. An upload whose segment is
-    /// still named there, or whose last message has been written, is left as it is.
+    /// The swarm serves `segments` now (the revision it served was withdrawn, NFX-02 §6, or
+    /// another was admitted and is served there last): an upload of a segment they no longer
+    /// name at its id ends. Its messages not yet written are dropped and the request is answered
+    /// `Absent`, which p2p-media-loader takes at any point of a transfer: it cancels that
+    /// download and asks elsewhere. An upload whose segment is still named there, or whose last
+    /// message has been written, is left as it is.
     pub(crate) fn remapped(&mut self, segments: &[String]) {
         let Some(u) = &self.upload else {
             return;
