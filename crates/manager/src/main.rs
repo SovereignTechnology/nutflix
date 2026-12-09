@@ -83,18 +83,6 @@ fn target(args: Vec<std::ffi::OsString>) -> Result<Option<Target>, String> {
     if let Some(t) = chosen {
         return Ok(Some(t));
     }
-    let app = node::app_dir()?;
-    if node::socket(&app).exists() {
-        return Ok(Some(Target::Own(app)));
-    }
-    if let Some(run) = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-    {
-        let service = run.join("nutflixd").join("control.sock");
-        if service.exists() {
-            return Ok(Some(Target::Service(service)));
-        }
-    }
-    Ok(Some(Target::Own(app)))
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    Target::pick(node::app_path(), runtime.as_deref()).map(Some)
 }

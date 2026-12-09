@@ -6,12 +6,17 @@
 //! app's state directory (mode 0700), not in `$XDG_RUNTIME_DIR`, which logind empties at
 //! logout while the node lives on. Stopping it is `shutdown` over its socket.
 
-use std::fs::OpenOptions;
+use std::collections::hash_map::RandomState;
+use std::fs::{File, OpenOptions};
+use std::hash::{BuildHasher as _, Hasher as _};
 use std::io::Write as _;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, mpsc};
 
 use serde::{Deserialize, Serialize};
 
@@ -43,9 +48,10 @@ pub const REFUSED_ENV: [&str; 9] = [
     "ALL_PROXY",
 ];
 
-/// This app's directory: `$XDG_STATE_HOME/nutflix-manager`, else `~/.local/state/nutflix-manager`.
-/// Made if missing, and refused unless it is this user's and closed to everyone else.
-pub fn app_dir() -> Result<PathBuf, String> {
+/// This app's directory, by name only: `$XDG_STATE_HOME/nutflix-manager`, else
+/// `~/.local/state/nutflix-manager`. Nothing is made or checked here; [`prepare`] does that
+/// once the own node is the one the window is for.
+pub fn app_path() -> Result<PathBuf, String> {
     let base = match std::env::var_os("XDG_STATE_HOME").map(PathBuf::from) {
         Some(p) if p.is_absolute() => p,
         _ => match std::env::var_os("HOME").map(PathBuf::from) {
@@ -53,10 +59,16 @@ pub fn app_dir() -> Result<PathBuf, String> {
             _ => return Err("neither XDG_STATE_HOME nor HOME names an absolute directory".into()),
         },
     };
-    std::fs::create_dir_all(&base).map_err(|e| format!("{}: {e}", base.display()))?;
-    let dir = base.join("nutflix-manager");
-    private_dir(&dir)?;
-    Ok(dir)
+    Ok(base.join("nutflix-manager"))
+}
+
+/// Make this app's directory `dir` if it is missing (and the directories above it), and
+/// refuse it unless it is this user's and closed to everyone else.
+pub fn prepare(dir: &Path) -> Result<(), String> {
+    if let Some(base) = dir.parent() {
+        std::fs::create_dir_all(base).map_err(|e| format!("{}: {e}", base.display()))?;
+    }
+    private_dir(dir)
 }
 
 /// The own node's control socket.
@@ -75,27 +87,67 @@ pub fn load(app: &Path) -> Option<Setup> {
     serde_json::from_slice(&bytes).ok()
 }
 
-/// Keep `setup` for the next start (mode 0600).
+/// Keep `setup` for the next start (mode 0600). Each save writes a file of its own and
+/// renames only that one, so two windows saving at once never put a half-written file in
+/// place.
 pub fn save(app: &Path, setup: &Setup) -> Result<(), String> {
     let path = app.join("node.json");
-    let tmp = app.join("node.json.new");
     let body = serde_json::to_vec_pretty(setup).map_err(|e| e.to_string())?;
-    let _ = std::fs::remove_file(&tmp);
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-        .open(&tmp)
-        .map_err(|e| format!("{}: {e}", tmp.display()))?;
-    f.write_all(&body)
+    let (tmp, mut f) = fresh_file(app, "node.json")?;
+    let kept = f
+        .write_all(&body)
         .and_then(|()| f.sync_all())
-        .map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))
+        .map_err(|e| format!("{}: {e}", tmp.display()))
+        .and_then(|()| {
+            std::fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))
+        });
+    if kept.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    kept
+}
+
+/// A name in `dir` for a file on its way to becoming `name`, used by no other save or start
+/// in this process or another: `.<name>.<pid>-<random>.new`.
+fn fresh_name(dir: &Path, name: &str) -> PathBuf {
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    let mut h = RandomState::new().build_hasher();
+    h.write_u64(CALLS.fetch_add(1, Ordering::Relaxed));
+    dir.join(format!(
+        ".{name}.{}-{:016x}.new",
+        std::process::id(),
+        h.finish()
+    ))
+}
+
+/// A new file of mode 0600 at a [`fresh_name`], opened for writing.
+fn fresh_file(dir: &Path, name: &str) -> Result<(PathBuf, File), String> {
+    let mut last = None;
+    for _ in 0..4 {
+        let tmp = fresh_name(dir, name);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .open(&tmp)
+        {
+            Ok(f) => return Ok((tmp, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some(e),
+            Err(e) => return Err(format!("{}: {e}", tmp.display())),
+        }
+    }
+    Err(format!(
+        "{}: {}",
+        dir.display(),
+        last.map_or_else(String::new, |e| e.to_string())
+    ))
 }
 
 /// The relays as the node will take them: one to [`proto::limit::RELAYS`], each `wss://`
-/// and no longer than [`proto::limit::URL`].
+/// and no longer than [`proto::limit::URL`], with a host the node's URL parser takes and a
+/// port, if one is given, of 1 to 65535. A relay the node would refuse at its start is
+/// refused here, before it is saved.
 pub fn check_relays(relays: &[String]) -> Result<(), String> {
     if relays.is_empty() {
         return Err("give at least one relay".into());
@@ -104,12 +156,14 @@ pub fn check_relays(relays: &[String]) -> Result<(), String> {
         return Err(format!("at most {} relays", proto::limit::RELAYS));
     }
     for r in relays {
-        let rest = r.strip_prefix("wss://").unwrap_or("");
-        if rest.is_empty()
-            || r.len() > proto::limit::URL
-            || r.contains(['?', '#', '@'])
-            || r.chars().any(char::is_whitespace)
-        {
+        let ok = r.len() <= proto::limit::URL
+            && !r.contains(['?', '#', '@', '\\'])
+            && !r.chars().any(|c| c.is_whitespace() || c.is_control())
+            && r.strip_prefix("wss://").is_some_and(|rest| {
+                let authority = rest.split('/').next().unwrap_or("");
+                host_and_port(authority)
+            });
+        if !ok {
             return Err(format!(
                 "not a relay this node takes: {}",
                 text::line(r, 60)
@@ -117,6 +171,57 @@ pub fn check_relays(relays: &[String]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// `host[:port]` as a relay URL's authority, checked more strictly than the node's URL
+/// parser checks it: a host name of ASCII letters, digits, `-` and `_` in dot-separated
+/// labels, an IPv4 address in four decimal parts, or an IPv6 address in brackets; a port of
+/// decimal digits only, 1 to 65535.
+fn host_and_port(authority: &str) -> bool {
+    let (host, port) = match authority.strip_prefix('[') {
+        Some(v6) => match v6.split_once(']') {
+            Some((ip, rest)) if ip.parse::<Ipv6Addr>().is_ok() => match rest {
+                "" => return true,
+                rest => match rest.strip_prefix(':') {
+                    Some(port) => (None, Some(port)),
+                    None => return false,
+                },
+            },
+            _ => return false,
+        },
+        None => match authority.split_once(':') {
+            Some((host, port)) => (Some(host), Some(port)),
+            None => (Some(authority), None),
+        },
+    };
+    let port_ok = port.is_none_or(|p| {
+        !p.is_empty()
+            && p.bytes().all(|b| b.is_ascii_digit())
+            && p.parse::<u16>().is_ok_and(|n| n > 0)
+    });
+    port_ok && host.is_none_or(host_name)
+}
+
+/// A host name or an IPv4 address as the node's URL parser takes it. A name whose last
+/// label is a number is read there as an IPv4 address, so such a name must be one.
+fn host_name(host: &str) -> bool {
+    let labels = host.strip_suffix('.').unwrap_or(host);
+    if labels.is_empty() {
+        return false;
+    }
+    let last = labels.rsplit('.').next().unwrap_or("");
+    let numeric = last.bytes().all(|b| b.is_ascii_digit())
+        || last.starts_with("0x")
+        || last.starts_with("0X");
+    if numeric {
+        return host.parse::<Ipv4Addr>().is_ok();
+    }
+    labels.split('.').all(|l| {
+        !l.is_empty()
+            && l.len() <= 63
+            && l.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    })
 }
 
 /// A variable from [`REFUSED_ENV`] that is set, if one is.
@@ -159,9 +264,26 @@ pub fn sibling() -> Result<PathBuf, String> {
     Ok(nutflixd)
 }
 
+/// A node this window started, and how it ended, once it has. Dropping it leaves the node
+/// running: nothing here ever stops it.
+#[derive(Debug, Clone, Default)]
+pub struct Launched(Arc<OnceLock<String>>);
+
+impl Launched {
+    /// How the node ended, in the system's words (`exit status: 1`), once it has.
+    pub fn ended(&self) -> Option<&str> {
+        self.0.get().map(String::as_str)
+    }
+}
+
 /// Start the own node with `setup`: make its key on the first start, then run it in the
-/// background. It is not waited for: the window attaches to its socket once it is up.
-pub fn start(app: &Path, setup: &Setup) -> Result<(), String> {
+/// background. It is not waited for: the window attaches to its socket once it is up, and
+/// learns from the [`Launched`] if it ended before that. `wake` is called when it ends.
+pub fn start(
+    app: &Path,
+    setup: &Setup,
+    wake: impl Fn() + Send + 'static,
+) -> Result<Launched, String> {
     if let Some(var) = refused_env() {
         return Err(format!(
             "{var} is set, and the node would start without it: start nutflixd under that wrapper yourself and attach with --socket"
@@ -177,20 +299,22 @@ pub fn start(app: &Path, setup: &Setup) -> Result<(), String> {
     std::fs::create_dir_all(&setup.store).map_err(|e| format!("{}: {e}", setup.store.display()))?;
 
     let key = app.join("node.key");
-    if std::fs::symlink_metadata(&key).is_err() {
+    install_key(&key, |new| {
         let made = fixed_env(Command::new(&nutflixd))
             .arg("key")
             .arg("new")
-            .arg(&key)
+            .arg(new)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
             .map_err(|e| format!("{}: {e}", nutflixd.display()))?;
-        if !made.success() {
-            return Err("nutflixd could not make the node's key".into());
+        if made.success() {
+            Ok(())
+        } else {
+            Err("nutflixd could not make the node's key".into())
         }
-    }
+    })?;
 
     let log = OpenOptions::new()
         .append(true)
@@ -218,17 +342,69 @@ pub fn start(app: &Path, setup: &Setup) -> Result<(), String> {
         .stderr(log)
         // Its own group: a Ctrl-C in the window's terminal does not reach it.
         .process_group(0);
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("{}: {e}", nutflixd.display()))?;
-    // Reap it if it ends while the window is open; once the window is gone it is init's.
+    launch(cmd, wake)
+}
+
+/// The key at `key`, made on the first start: `make` writes a new key to a path that does
+/// not exist yet, a fresh name beside `key`. Only a key made whole is linked into place, and
+/// never over one that is there; whatever a failed `make` left is removed, so the next start
+/// makes the key again. A key that is there is kept.
+pub fn install_key(
+    key: &Path,
+    make: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    if std::fs::symlink_metadata(key).is_ok() {
+        return Ok(());
+    }
+    let (Some(dir), Some(name)) = (key.parent(), key.file_name()) else {
+        return Err(format!("{}: not a file's path", key.display()));
+    };
+    let new = fresh_name(dir, &name.to_string_lossy());
+    let made = make(&new).and_then(|()| match std::fs::hard_link(&new, key) {
+        Ok(()) => Ok(()),
+        // Another start put one there meanwhile: that one is kept.
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(format!("{}: {e}", key.display())),
+    });
+    let _ = std::fs::remove_file(&new);
+    made
+}
+
+/// Run `cmd` in the background. A thread made first starts it and waits for it to end, so
+/// a node is never started that nothing waits for: when the thread cannot be made, nothing
+/// is started. When the node ends, the [`Launched`] says how and `wake` is called. Once the
+/// window is gone the node is init's, and keeps running.
+pub fn launch(mut cmd: Command, wake: impl Fn() + Send + 'static) -> Result<Launched, String> {
+    let program = PathBuf::from(cmd.get_program());
+    let launched = Launched::default();
+    let ended = launched.0.clone();
+    let (started, outcome) = mpsc::sync_channel(1);
     std::thread::Builder::new()
         .name("node-reaper".into())
         .spawn(move || {
-            let _ = child.wait();
+            let mut child = match cmd.spawn() {
+                Ok(child) => {
+                    let _ = started.send(Ok(()));
+                    child
+                }
+                Err(e) => {
+                    let _ = started.send(Err(e));
+                    return;
+                }
+            };
+            let how = match child.wait() {
+                Ok(status) => status.to_string(),
+                Err(e) => format!("not known: {e}"),
+            };
+            let _ = ended.set(how);
+            wake();
         })
-        .map_err(|e| e.to_string())?;
-    Ok(())
+        .map_err(|e| format!("a thread to watch the node: {e}"))?;
+    match outcome.recv() {
+        Ok(Ok(())) => Ok(launched),
+        Ok(Err(e)) => Err(format!("{}: {e}", program.display())),
+        Err(_) => Err(format!("{}: it did not start", program.display())),
+    }
 }
 
 /// `cmd` with the environment emptied but for what a node needs: `HOME`, the locale, and a
@@ -358,8 +534,155 @@ mod tests {
         };
         // A relative store is refused before anything is made or run.
         if refused_env().is_none() {
-            assert!(start(&app, &setup).unwrap_err().contains("absolute"));
+            assert!(start(&app, &setup, || {}).unwrap_err().contains("absolute"));
         }
         assert!(!app.join("run").exists());
+    }
+
+    #[test]
+    fn a_relay_the_node_s_url_parser_refuses_is_refused_here() {
+        let ok = |r: &str| check_relays(&[r.to_owned()]);
+        for good in [
+            "wss://relay.example:443",
+            "wss://relay.example:1/nfx",
+            "wss://relay.example./x",
+            "wss://203.0.113.7",
+            "wss://203.0.113.7:7777",
+            "wss://[2001:db8::1]",
+            "wss://[2001:db8::1]:443/nfx",
+            "wss://relay_1.example",
+        ] {
+            assert!(ok(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "wss://relay.example:65536",
+            "wss://relay.example:99999999",
+            "wss://relay.example:0",
+            "wss://relay.example:abc",
+            "wss://relay.example:+443",
+            "wss://relay.example:",
+            "wss://relay.example:443:1",
+            "wss://:443",
+            "wss:///nfx",
+            "wss://[2001:db8::1",
+            "wss://[relay.example]",
+            "wss://[2001:db8::1]x",
+            "wss://203.0.113.256",
+            "wss://relay.123",
+            "wss://relay.0x1f",
+            "wss://re..lay.example",
+            "wss://relay%2eexample",
+            "wss://relay.example\\x",
+            "wss://r\u{e9}lay.example",
+            "wss://relay.example/\u{7}",
+        ] {
+            assert!(ok(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn saves_at_once_each_write_their_own_file() {
+        let app = scratch("saves");
+        private_dir(&app.join("app")).unwrap();
+        let app = app.join("app");
+        // What an older window left at the name saves used to share is not touched.
+        std::fs::write(app.join("node.json.new"), b"").unwrap();
+        let saves: Vec<_> = (0..8)
+            .map(|i| {
+                let app = app.clone();
+                std::thread::spawn(move || {
+                    let setup = Setup {
+                        store: format!("/srv/videos-{i}").into(),
+                        relays: vec!["wss://relay.example".into()],
+                    };
+                    save(&app, &setup)
+                })
+            })
+            .collect();
+        for s in saves {
+            s.join().unwrap().unwrap();
+        }
+        // The setup kept is one of them, whole.
+        let kept = load(&app).unwrap();
+        assert!(
+            kept.store.to_string_lossy().starts_with("/srv/videos-"),
+            "{kept:?}"
+        );
+        let mut left: Vec<_> = std::fs::read_dir(&app)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["node.json", "node.json.new"]);
+    }
+
+    #[test]
+    fn a_key_is_put_in_place_only_when_it_was_made_whole() {
+        let app = scratch("key");
+        let key = app.join("node.key");
+        // The first try fails part way through writing: nothing is left, at either name.
+        let failed = install_key(&key, |new| {
+            std::fs::write(new, b"12").unwrap();
+            Err("disk full".into())
+        });
+        assert_eq!(failed.unwrap_err(), "disk full");
+        assert!(std::fs::symlink_metadata(&key).is_err());
+        assert_eq!(std::fs::read_dir(&app).unwrap().count(), 0);
+        // So the next start makes it again.
+        install_key(&key, |new| {
+            assert!(!new.exists() && new.parent() == key.parent());
+            std::fs::write(new, b"made\n").map_err(|e| e.to_string())
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(&key).unwrap(), b"made\n");
+        // A key that is there is kept, and nothing is made.
+        install_key(&key, |_| panic!("made again")).unwrap();
+        assert_eq!(std::fs::read(&key).unwrap(), b"made\n");
+        assert_eq!(std::fs::read_dir(&app).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_key_made_by_another_start_meanwhile_is_kept() {
+        let app = scratch("key-race");
+        let key = app.join("node.key");
+        install_key(&key, |new| {
+            std::fs::write(&key, b"theirs\n").unwrap();
+            std::fs::write(new, b"ours\n").map_err(|e| e.to_string())
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(&key).unwrap(), b"theirs\n");
+        assert_eq!(std::fs::read_dir(&app).unwrap().count(), 1);
+    }
+
+    fn ended(l: &Launched) -> String {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < until {
+            if let Some(how) = l.ended() {
+                return how.to_owned();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("it did not end");
+    }
+
+    #[test]
+    fn a_node_that_ends_says_how_and_wakes_the_window() {
+        let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let w = woken.clone();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "exit 3"]);
+        let launched = launch(cmd, move || w.store(true, Ordering::SeqCst)).unwrap();
+        assert_eq!(ended(&launched), "exit status: 3");
+        // The wake comes right after the outcome is set.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !woken.load(Ordering::SeqCst) && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(woken.load(Ordering::SeqCst));
+
+        // One that cannot start is an error, and there is nothing to wait for.
+        let missing = scratch("launch").join("no-such-nutflixd");
+        let e = launch(Command::new(&missing), || {}).unwrap_err();
+        assert!(e.starts_with(&missing.display().to_string()), "{e}");
     }
 }

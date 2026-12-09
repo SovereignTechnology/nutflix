@@ -80,7 +80,7 @@ pub fn overview(app: &mut App, ui: &mut egui::Ui) {
 
     if let Target::Own(dir) = app.target.clone() {
         if app.state.up() {
-            app.start.started = false;
+            app.start.launched = None;
             ui.label("Your node keeps seeding after you close this window. Opening the window again attaches to it.");
         } else {
             start_form(app, ui, &dir);
@@ -95,10 +95,18 @@ pub fn overview(app: &mut App, ui: &mut egui::Ui) {
 }
 
 fn start_form(app: &mut App, ui: &mut egui::Ui, dir: &std::path::Path) {
-    if app.start.started {
-        ui.label("Starting your node… The window attaches once it is up.");
-        ui.label(RichText::new(format!("Its log: {}", node::log(dir).display())).weak());
-        return;
+    if let Some(launched) = &app.start.launched {
+        let Some(how) = launched.ended() else {
+            ui.label("Starting your node… The window attaches once it is up.");
+            ui.label(RichText::new(format!("Its log: {}", node::log(dir).display())).weak());
+            return;
+        };
+        // It ended before the window could attach: say how, and offer the form again.
+        app.start.error = Some(format!(
+            "Your node stopped before it was up ({how}). Its log: {}",
+            node::log(dir).display()
+        ));
+        app.start.launched = None;
     }
     ui.heading("Start your own node");
     ui.label(SEEDING_NOTICE);
@@ -127,21 +135,31 @@ fn start_form(app: &mut App, ui: &mut egui::Ui, dir: &std::path::Path) {
             .filter(|l| !l.is_empty())
             .map(str::to_owned)
             .collect();
-        if is_secret(&app.start.relays) || is_secret(&app.start.store) {
-            app.start.relays.clear();
-            app.start.error =
-                Some("That was a secret key (nsec): it was not kept. Give relay addresses.".into());
+        let (in_relays, in_store) = (is_secret(&app.start.relays), is_secret(&app.start.store));
+        if in_relays || in_store {
+            // Out of every field it was typed into, so it is never drawn again.
+            if in_relays {
+                app.start.relays.clear();
+            }
+            if in_store {
+                app.start.store.clear();
+            }
+            app.start.error = Some(
+                "That was a secret key (nsec): it was not kept. Give a folder and relay addresses."
+                    .into(),
+            );
             return;
         }
         let setup = Setup {
             store: PathBuf::from(app.start.store.trim()),
             relays,
         };
+        let ctx = ui.ctx().clone();
         let started = node::check_relays(&setup.relays)
             .and_then(|()| node::save(dir, &setup))
-            .and_then(|()| node::start(dir, &setup));
+            .and_then(|()| node::start(dir, &setup, move || ctx.request_repaint()));
         match started {
-            Ok(()) => app.start.started = true,
+            Ok(launched) => app.start.launched = Some(launched),
             Err(e) => app.start.error = Some(text::line(&e, 300)),
         }
     }
@@ -322,10 +340,19 @@ pub fn options(app: &mut App, ui: &mut egui::Ui) {
         ui.label(RichText::new("This node does not take options from the window.").weak());
         return;
     }
+    let refused = app.state.settings_refused.as_ref().map(|why| {
+        RichText::new(format!(
+            "The node did not give its options ({why}); asking again."
+        ))
+        .color(ui.visuals().error_fg_color)
+    });
     let Some(now) = app.state.settings.as_ref().map(|s| s.settings.clone()) else {
-        ui.label(RichText::new("Reading the node's options…").weak());
+        ui.label(refused.unwrap_or_else(|| RichText::new("Reading the node's options…").weak()));
         return;
     };
+    // From a save until the node says what it has after it, the form stays as it is: an
+    // edit made meanwhile would be measured against settings the node no longer has.
+    let saving = app.state.saving();
     // Filled from what the node says, and again when that changes under a form that is not
     // edited, or that now shows what the node has (after a save).
     if app.form.from.as_ref() != Some(&now) && (!edited(&app.form) || !differs(&app.form, &now)) {
@@ -345,7 +372,7 @@ pub fn options(app: &mut App, ui: &mut egui::Ui) {
         .show(ui, |ui| {
             let l = ui.label("Relays (wss://, one a line)");
             ui.add_enabled(
-                !p_relays,
+                !p_relays && !saving,
                 TextEdit::multiline(&mut app.form.relays)
                     .desired_rows(3)
                     .desired_width(380.0),
@@ -359,7 +386,7 @@ pub fn options(app: &mut App, ui: &mut egui::Ui) {
             ui.end_row();
             let l = ui.label("iroh relays (one a line)");
             ui.add_enabled(
-                !p_iroh,
+                !p_iroh && !saving,
                 TextEdit::multiline(&mut app.form.iroh_relays)
                     .desired_rows(2)
                     .desired_width(380.0),
@@ -373,7 +400,7 @@ pub fn options(app: &mut App, ui: &mut egui::Ui) {
             ui.end_row();
             let l = ui.label("Storage cap (GiB)");
             ui.add_enabled(
-                !p_cap,
+                !p_cap && !saving,
                 TextEdit::singleline(&mut app.form.cap_gib).desired_width(120.0),
             )
             .labelled_by(l.id);
@@ -385,7 +412,7 @@ pub fn options(app: &mut App, ui: &mut egui::Ui) {
             ui.end_row();
             ui.label("Seeding");
             ui.add_enabled(
-                !p_seed,
+                !p_seed && !saving,
                 egui::Checkbox::new(&mut app.form.seeding, "Seed what this node holds"),
             );
             if p_seed {
@@ -397,12 +424,16 @@ pub fn options(app: &mut App, ui: &mut egui::Ui) {
         });
     ui.label(RichText::new(SEEDING_NOTICE).weak());
     ui.add_space(8.0);
+    if saving {
+        ui.label(refused.unwrap_or_else(|| {
+            RichText::new("Saving… The form opens again once the node has said what it now has.")
+                .weak()
+        }));
+    }
+    let can = edited(&app.form) && !saving;
     ui.horizontal(|ui| {
         if ui
-            .add_enabled(
-                edited(&app.form),
-                egui::Button::new("Save and restart node"),
-            )
+            .add_enabled(can, egui::Button::new("Save and restart node"))
             .clicked()
         {
             match patch(&app.form) {
@@ -412,7 +443,7 @@ pub fn options(app: &mut App, ui: &mut egui::Ui) {
             }
         }
         if ui
-            .add_enabled(edited(&app.form), egui::Button::new("Undo changes"))
+            .add_enabled(can, egui::Button::new("Undo changes"))
             .clicked()
         {
             app.form = fill(&now);

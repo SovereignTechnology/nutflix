@@ -1,6 +1,8 @@
 //! A node in memory that answers as `nutflixd` does (`docs/nfx/control.md` §4): for the tests,
 //! and for `nutflix-manager --demo`, which shows the window with no node at all.
 
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher as _, Hasher as _};
 use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
@@ -36,9 +38,10 @@ impl Default for Fake {
 
 impl Fake {
     /// A node holding a few videos, one of them with a title that tries to pass for
-    /// something else, offering everything but the wallet.
+    /// something else, offering everything but the wallet. Its node key and its videos'
+    /// creator are drawn afresh for each fake: no key is written into this program.
     pub fn new() -> Self {
-        let creator = "ab".repeat(32);
+        let creator = random_hex();
         let a = |id: &str| format!("38504:{creator}:nfx:testnet:1:{id}");
         let video = |id: &str, title: &str, state: State, size: u64, held: u64| Video {
             a: a(id),
@@ -84,7 +87,7 @@ impl Fake {
             hello: HelloOk {
                 proto: proto::PROTO,
                 version: "0.1.4 (demo)".into(),
-                node: Some("fa".repeat(32)),
+                node: Some(random_hex()),
                 caps: [
                     cap::LIBRARY,
                     cap::LOOKUP,
@@ -249,6 +252,10 @@ impl Fake {
                     self.settings.iroh_relays = iroh.clone();
                 }
                 if let Some(cap_bytes) = p.cap_bytes {
+                    // `list` reports the cap, so a new one is a new revision.
+                    if cap_bytes != self.settings.cap_bytes {
+                        self.rev += 1;
+                    }
                     self.settings.cap_bytes = cap_bytes;
                 }
                 if let Some(seeding) = p.seeding {
@@ -313,7 +320,7 @@ impl Fake {
                     return Err(ErrorBody::about(ErrorCode::NotFound, "key"));
                 }
                 json(&PublishOk {
-                    a: format!("38504:{}:nfx:testnet:1:published", "cd".repeat(32)),
+                    a: format!("38504:{}:nfx:testnet:1:published", random_hex()),
                     relays: 1,
                 })
             }
@@ -336,6 +343,18 @@ impl Fake {
             .position(|v| v.a == a)
             .ok_or_else(|| ErrorBody::about(ErrorCode::NotFound, "a"))
     }
+}
+
+/// 32 bytes in hex, drawn from the standard library's per-process random hash keys: enough
+/// for a demonstration key that is never used to sign, and a different one each time.
+fn random_hex() -> String {
+    let mut hex = String::with_capacity(64);
+    for i in 0..4u64 {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u64(i);
+        hex.push_str(&format!("{:016x}", h.finish()));
+    }
+    hex
 }
 
 fn json<T: Serialize>(v: &T) -> Result<Value, ErrorBody> {
@@ -364,5 +383,75 @@ impl Link for FakeLink {
             )));
         }
         fake.answer(call).map_err(Error::Node)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::{Hello, Publish, SettingsPatch, SettingsSet};
+
+    fn creator(a: &str) -> &str {
+        a.split(':').nth(1).unwrap()
+    }
+
+    fn is_key(hex: &str) -> bool {
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    }
+
+    #[test]
+    fn its_keys_are_drawn_afresh_and_none_is_fixed() {
+        let (one, two) = (Fake::new(), Fake::new());
+        let (a, b) = (&one.videos()[0].a, &two.videos()[0].a);
+        assert!(is_key(creator(a)) && is_key(creator(b)), "{a} {b}");
+        assert_ne!(creator(a), creator(b));
+        // Not one byte said 32 times.
+        assert_ne!(creator(a), creator(a)[..2].repeat(32));
+        let node = |f: &Fake| f.hello.node.clone().unwrap();
+        assert!(is_key(&node(&one)));
+        assert_ne!(node(&one), node(&two));
+        assert_ne!(node(&one), creator(a));
+
+        let mut f = Fake::new();
+        f.answer(&Call::Hello(Hello {
+            proto: proto::PROTO,
+            client: "t".into(),
+        }))
+        .unwrap();
+        let npub: KeyCreateOk =
+            serde_json::from_value(f.answer(&Call::KeyCreate).unwrap()).unwrap();
+        let publish = Call::Publish(Publish {
+            attempt: "0".repeat(proto::ATTEMPT_HEX),
+            package: "/srv/package".into(),
+            key: npub.npub,
+            title: "t".into(),
+            description: None,
+            alt: None,
+            tags: Vec::new(),
+        });
+        let made: PublishOk = serde_json::from_value(f.answer(&publish).unwrap()).unwrap();
+        assert!(is_key(creator(&made.a)), "{}", made.a);
+        assert_ne!(creator(&made.a), creator(&f.videos()[0].a));
+    }
+
+    #[test]
+    fn a_new_cap_is_a_new_revision_and_the_same_cap_is_not() {
+        let mut f = Fake::new();
+        let set = |cap_bytes| {
+            Call::SettingsSet(SettingsSet {
+                settings: SettingsPatch {
+                    cap_bytes: Some(cap_bytes),
+                    ..SettingsPatch::default()
+                },
+            })
+        };
+        let rev = f.rev;
+        f.answer(&set(50 * GIB)).unwrap();
+        assert_eq!(f.rev, rev);
+        f.answer(&set(60 * GIB)).unwrap();
+        assert_eq!(f.rev, rev + 1);
     }
 }

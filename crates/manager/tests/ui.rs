@@ -52,8 +52,14 @@ fn harness(app: App) -> Harness<'static, App> {
         .build_ui_state(|ui, app: &mut App| app.draw(ui), app)
 }
 
+/// The address of the fake's video `id`. Its creator is drawn afresh for each fake.
 fn address(fake: &Fake, id: &str) -> String {
-    let a = format!("38504:{}:nfx:testnet:1:{id}", "ab".repeat(32));
+    let a = fake
+        .videos()
+        .iter()
+        .find(|v| v.a.ends_with(&format!(":nfx:testnet:1:{id}")))
+        .map(|v| v.a.clone())
+        .unwrap_or_else(|| panic!("no video {id}"));
     assert!(fake.video(&a).is_some(), "{a}");
     a
 }
@@ -228,26 +234,89 @@ fn options_send_only_what_changed_and_pinned_ones_are_read_only() {
 
 #[test]
 fn after_a_save_the_form_shows_what_the_node_reports_and_has_nothing_to_save() {
-    let (app, _) = connected(Fake::new(), Tab::Options);
+    let (app, mut fake) = connected(Fake::new(), Tab::Options);
     let mut h = harness(app);
     h.get_by_label("Seed what this node holds").click();
     h.run();
     h.get_by_label("Save and restart node").click();
     h.run();
-    assert_eq!(h.state_mut().take_sent().len(), 1);
-    // The node restarts and reports the saved value.
-    let mut now = h.state().state.settings.clone().unwrap();
-    now.settings.seeding = false;
-    h.state_mut().state.reduce(Msg::Answer {
-        call: Call::SettingsGet,
-        result: Ok(serde_json::to_value(now).unwrap()),
-        polled: true,
-    });
+    let sent = h.state_mut().take_sent();
+    assert_eq!(sent.len(), 1);
+    // The node saves, restarts, and reports the saved value.
+    let saved = sent.into_iter().next().unwrap();
+    feed(h.state_mut(), &mut fake, saved);
+    feed(h.state_mut(), &mut fake, Call::SettingsGet);
     h.run();
     assert!(!nutflix_manager::screens::edited(&h.state().form));
+    assert!(!h.state().form.seeding);
     h.get_by_label("Save and restart node").click();
     h.run();
     assert_eq!(h.state_mut().take_sent(), []);
+}
+
+#[test]
+fn the_form_waits_from_a_save_until_the_node_says_what_it_has_after_it() {
+    let (app, mut fake) = connected(Fake::new(), Tab::Options);
+    let mut h = harness(app);
+    // Seeding off, saved.
+    h.get_by_label("Seed what this node holds").click();
+    h.run();
+    h.get_by_label("Save and restart node").click();
+    h.run();
+    let saved = h.state_mut().take_sent().pop().unwrap();
+    h.run();
+    h.get_by_label_contains("Saving…");
+    // Until the node has read the options back, the form takes no edit: seeding back on
+    // and a new cap, typed now, would be measured against what the node no longer has.
+    h.get_by_label("Seed what this node holds").click();
+    h.run();
+    assert!(!h.state().form.seeding);
+    feed(h.state_mut(), &mut fake, saved);
+    h.run();
+    h.get_by_label("Seed what this node holds").click();
+    h.run();
+    assert!(!h.state().form.seeding);
+    assert!(h.state().state.saving());
+    feed(h.state_mut(), &mut fake, Call::SettingsGet);
+    h.run();
+    assert!(!h.state().state.saving());
+    assert!(h.query_by_label_contains("Saving…").is_none());
+    // Now the same edits are measured against what the node has: both are sent.
+    h.get_by_label("Seed what this node holds").click();
+    h.state_mut().form.cap_gib = "60".into();
+    h.run();
+    h.get_by_label("Save and restart node").click();
+    h.run();
+    assert_eq!(
+        h.state_mut().take_sent(),
+        [Call::SettingsSet(SettingsSet {
+            settings: SettingsPatch {
+                cap_bytes: Some(60 << 30),
+                seeding: Some(true),
+                ..Default::default()
+            }
+        })]
+    );
+}
+
+#[test]
+fn options_the_node_refused_to_give_say_so() {
+    let (mut app, _) = connected(Fake::new().without(proto::cap::SETTINGS), Tab::Options);
+    // As a node that offers settings and refused the first read.
+    let mut hello = app.state.hello.clone().unwrap();
+    hello.caps.push(proto::cap::SETTINGS.into());
+    app.state.reduce(Msg::Up(hello));
+    app.state.reduce(Msg::Answer {
+        call: Call::SettingsGet,
+        result: Err(nutflix_manager::worker::Refusal {
+            code: Some(proto::ErrorCode::Internal),
+            text: "the node failed".into(),
+        }),
+        polled: true,
+    });
+    let h = harness(app);
+    h.get_by_label("The node did not give its options (the node failed); asking again.");
+    assert!(h.query_by_label("Reading the node's options…").is_none());
 }
 
 #[test]
@@ -330,14 +399,69 @@ fn the_own_node_form_checks_relays_and_refuses_a_secret_key() {
     h.get_by_label("give at least one relay");
 
     let nsec = format!("nsec1{}", "z".repeat(58));
-    h.state_mut().start.relays = nsec;
+    h.state_mut().start.relays = nsec.clone();
     h.run();
     h.get_by_label("Start my node").click();
     h.run();
     assert!(h.state().start.relays.is_empty());
     h.get_by_label_contains("That was a secret key (nsec)");
+    // Typed where the folder goes, it is taken out of that field, and only that one.
+    h.state_mut().start.relays = "wss://relay.example".into();
+    h.state_mut().start.store = nsec.clone();
+    h.run();
+    h.get_by_label("Start my node").click();
+    h.run();
+    assert!(h.state().start.store.is_empty());
+    assert_eq!(h.state().start.relays, "wss://relay.example");
+    h.get_by_label_contains("That was a secret key (nsec)");
     // Nothing was saved or started.
     assert!(nutflix_manager::node::load(&dir).is_none());
     assert!(!dir.join("run").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_node_that_ends_before_it_is_up_says_how_and_can_be_started_again() {
+    let dir = std::env::temp_dir().join(format!("nutflix-manager-ui-ended-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    nutflix_manager::node::private_dir(&dir).unwrap();
+    let mut app = App::detached(Target::Own(dir.clone()), Hardened::default());
+    // As `start` leaves it: a node in the background that ends at once.
+    let mut cmd = std::process::Command::new("/bin/sh");
+    cmd.args(["-c", "exit 3"]);
+    let launched = nutflix_manager::node::launch(cmd, || {}).unwrap();
+    app.start.launched = Some(launched.clone());
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while launched.ended().is_none() && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let mut h = harness(app);
+    h.run();
+    assert!(h.query_by_label_contains("Starting your node").is_none());
+    let log = nutflix_manager::node::log(&dir).display().to_string();
+    h.get_by_label(&format!(
+        "Your node stopped before it was up (exit status: 3). Its log: {log}"
+    ));
+    assert!(h.state().start.launched.is_none());
+    // The form is back, to start it again.
+    h.get_by_label("Start my node");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_node_starting_shows_its_log_and_not_the_form() {
+    let dir = std::env::temp_dir().join(format!(
+        "nutflix-manager-ui-starting-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    nutflix_manager::node::private_dir(&dir).unwrap();
+    let mut app = App::detached(Target::Own(dir.clone()), Hardened::default());
+    let mut cmd = std::process::Command::new("/bin/sh");
+    cmd.args(["-c", "sleep 2"]);
+    app.start.launched = Some(nutflix_manager::node::launch(cmd, || {}).unwrap());
+    let h = harness(app);
+    h.get_by_label_contains("Starting your node");
+    assert!(h.query_by_label("Start my node").is_none());
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -8,8 +8,8 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::proto::{
-    self, AddOk, Call, ErrorCode, HelloOk, ListOk, Reason, RemoveOk, SettingsGetOk, SettingsSetOk,
-    StatusOk,
+    self, AddOk, Call, Class, ErrorCode, HelloOk, ListOk, Reason, RemoveOk, SettingsGetOk,
+    SettingsSetOk, StatusOk,
 };
 use crate::text;
 use crate::worker::{Msg, Refusal};
@@ -118,9 +118,14 @@ pub struct State {
     pub held_bytes: Option<u64>,
     pub cap_bytes: Option<u64>,
     pub settings: Option<SettingsGetOk>,
+    /// Why the node refused the last `settings.get` (clean), until one is answered.
+    pub settings_refused: Option<String>,
     pub notices: VecDeque<Notice>,
     /// Requests sent and not yet answered, as `"<method> <address>"`.
     pending: BTreeSet<String>,
+    /// A `settings.set` was answered (or lost), and no `settings.get` since has said what
+    /// the node has now.
+    resync: bool,
     /// The node answered `shutdown`.
     pub stopped: bool,
 }
@@ -163,6 +168,14 @@ impl State {
         self.pending.contains(&format!("{method} {a}"))
     }
 
+    /// A save of the options is on its way, or done and not yet read back: the form waits.
+    pub fn saving(&self) -> bool {
+        self.resync
+            || self
+                .pending
+                .contains(&key(&Call::SettingsSet(Default::default())))
+    }
+
     /// Any request about video `a` is waiting.
     pub fn busy(&self, a: &str) -> bool {
         self.pending
@@ -200,12 +213,30 @@ impl State {
                 polled,
             } => {
                 self.pending.remove(&key(&call));
+                // Whatever came of it, the worker reads the options back next.
+                self.resync |= matches!(call, Call::SettingsSet(_));
                 match result {
                     Ok(value) => self.answered(&call, value),
+                    // Shown in Options until a read is answered; the worker asks again.
+                    Err(r) if matches!(call, Call::SettingsGet) => {
+                        self.settings_refused = Some(text::line(&r.text, text::DETAIL));
+                    }
                     // A poll that fails says so once on the connection, not every tick.
                     Err(_) if polled => {}
                     Err(r) => self.refused(&call, &r),
                 }
+            }
+            Msg::Unknown(call) => {
+                self.pending.remove(&key(&call));
+                self.resync |= matches!(call, Call::SettingsSet(_));
+                let text = match call.class() {
+                    Class::Read => format!("{} failed: the connection was lost", action(&call)),
+                    Class::Change | Class::Destructive => format!(
+                        "{}: the connection was lost before the node answered, so whether it was done is not known",
+                        action(&call)
+                    ),
+                };
+                self.notice(text, true);
             }
         }
     }
@@ -245,6 +276,8 @@ impl State {
                     }
                     s.pinned.truncate(8);
                     self.settings = Some(s);
+                    self.settings_refused = None;
+                    self.resync = false;
                 }
                 None => unreadable(self),
             },
@@ -502,6 +535,118 @@ mod tests {
             polled: true,
         });
         assert_eq!(s.notices.len(), before);
+    }
+
+    #[test]
+    fn a_new_cap_reaches_the_library_on_its_next_read() {
+        let mut fake = Fake::new();
+        let mut s = listed(&mut fake);
+        assert_eq!(s.cap_bytes, Some(50 << 30));
+        s.reduce(answer(
+            &mut fake,
+            Call::SettingsSet(proto::SettingsSet {
+                settings: proto::SettingsPatch {
+                    cap_bytes: Some(60 << 30),
+                    ..Default::default()
+                },
+            }),
+        ));
+        s.reduce(answer(
+            &mut fake,
+            Call::List(List {
+                rev: Some(1),
+                cursor: None,
+            }),
+        ));
+        assert_eq!(s.cap_bytes, Some(60 << 30));
+    }
+
+    #[test]
+    fn a_lost_change_says_its_outcome_is_not_known() {
+        let mut fake = Fake::new();
+        let mut s = listed(&mut fake);
+        let remove = Call::Remove(Remove {
+            a: s.rows[1].a.clone(),
+            delete_files: true,
+        });
+        s.begin(&remove);
+        s.reduce(Msg::Unknown(remove));
+        assert!(!s.busy(&s.rows[1].a.clone()));
+        let n = s.notices.back().unwrap();
+        assert!(n.bad);
+        assert_eq!(
+            n.text,
+            "Removing: the connection was lost before the node answered, so whether it was done is not known"
+        );
+        assert!(!n.text.contains("failed"));
+        // A read lost is only a read that failed.
+        s.reduce(Msg::Unknown(Call::Keys));
+        assert_eq!(
+            s.notices.back().unwrap().text,
+            "Reading the creator keys failed: the connection was lost"
+        );
+    }
+
+    #[test]
+    fn options_wait_from_a_save_until_they_are_read_back() {
+        let mut fake = Fake::new();
+        let mut s = listed(&mut fake);
+        s.reduce(answer(&mut fake, Call::SettingsGet));
+        assert!(!s.saving());
+        let save = Call::SettingsSet(proto::SettingsSet {
+            settings: proto::SettingsPatch {
+                seeding: Some(false),
+                ..Default::default()
+            },
+        });
+        s.begin(&save);
+        assert!(s.saving());
+        s.reduce(answer(&mut fake, save.clone()));
+        assert!(s.saving(), "answered, not yet read back");
+        // A refused read back keeps it waiting, and says why.
+        s.reduce(Msg::Answer {
+            call: Call::SettingsGet,
+            result: Err(Refusal {
+                code: Some(ErrorCode::Unavailable),
+                text: "the node cannot do it now\u{202e}".into(),
+            }),
+            polled: true,
+        });
+        assert!(s.saving());
+        assert_eq!(
+            s.settings_refused.as_deref(),
+            Some("the node cannot do it now")
+        );
+        s.reduce(answer(&mut fake, Call::SettingsGet));
+        assert!(!s.saving() && s.settings_refused.is_none());
+        assert!(!s.settings.as_ref().unwrap().settings.seeding);
+        // A save whose answer was lost waits for the read on the next connection.
+        s.begin(&save);
+        s.reduce(Msg::Unknown(save));
+        s.reduce(Msg::Down("gone".into()));
+        assert!(s.saving());
+        s.reduce(answer(&mut fake, Call::SettingsGet));
+        assert!(!s.saving());
+    }
+
+    #[test]
+    fn a_refused_first_read_of_the_options_is_kept_until_one_is_answered() {
+        let mut fake = Fake::new();
+        let mut s = listed(&mut fake);
+        s.reduce(Msg::Answer {
+            call: Call::SettingsGet,
+            result: Err(Refusal {
+                code: Some(ErrorCode::Internal),
+                text: "the node failed".into(),
+            }),
+            polled: true,
+        });
+        assert!(s.settings.is_none());
+        assert_eq!(s.settings_refused.as_deref(), Some("the node failed"));
+        // No notice: it is shown in Options.
+        assert!(s.notices.is_empty());
+        s.reduce(answer(&mut fake, Call::SettingsGet));
+        assert!(s.settings.is_some() && s.settings_refused.is_none());
     }
 
     #[test]

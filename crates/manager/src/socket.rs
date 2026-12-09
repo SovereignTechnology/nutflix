@@ -8,11 +8,12 @@
 //! window treats it so ([`crate::text`]).
 
 use std::fmt;
-use std::io::{Read as _, Write as _};
+use std::io::{ErrorKind, Read as _, Write as _};
+use std::net::Shutdown;
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -20,9 +21,12 @@ use serde_json::Value;
 use crate::proto::{self, Call, ErrorBody, ErrorCode, Hello, HelloOk, Reply, Request};
 use crate::text;
 
-/// How long a request may wait for its reply. `publish` waits on relays and `settings.set`
-/// restarts the node, so this is well above the protocol's per-frame limit.
+/// How long a request may wait for its reply to start. `publish` waits on relays and
+/// `settings.set` restarts the node, so this is well above the protocol's per-frame limit.
 pub const REPLY: Duration = Duration::from_secs(60);
+/// How long a reply may take to arrive whole once its first byte has
+/// (`docs/nfx/control.md` §2).
+pub const FRAME: Duration = Duration::from_secs(proto::FRAME_SECS);
 
 /// Why a request got no answer.
 #[derive(Debug)]
@@ -79,6 +83,9 @@ pub struct Client {
     stream: UnixStream,
     next: u32,
     hello: HelloOk,
+    /// How long a reply has to wait for its start, and then to arrive whole.
+    reply: Duration,
+    frame: Duration,
 }
 
 impl Client {
@@ -90,7 +97,6 @@ impl Client {
         if peer.uid != rustix::process::geteuid() {
             return Err(Error::Peer);
         }
-        stream.set_read_timeout(Some(REPLY))?;
         stream.set_write_timeout(Some(REPLY))?;
         Self::over(stream)
     }
@@ -100,6 +106,8 @@ impl Client {
         let mut c = Self {
             stream,
             next: 1,
+            reply: REPLY,
+            frame: FRAME,
             hello: HelloOk {
                 proto: 0,
                 version: String::new(),
@@ -135,12 +143,7 @@ impl Client {
         let frame = proto::encode(&Request::new(id, call))
             .map_err(|_| Error::Protocol("a request too large to send"))?;
         self.stream.write_all(&frame)?;
-        let mut header = [0u8; 4];
-        self.stream.read_exact(&mut header)?;
-        let len = proto::frame_len(header)
-            .map_err(|_| Error::Protocol("a reply that is empty or over the frame limit"))?;
-        let mut body = vec![0u8; len];
-        self.stream.read_exact(&mut body)?;
+        let body = self.read_frame()?;
         let reply: Reply =
             proto::decode(&body).map_err(|_| Error::Protocol("a reply that is not one"))?;
         if reply.id != id {
@@ -153,11 +156,67 @@ impl Client {
         }
     }
 
+    /// One reply frame's body. Its first byte may take up to `reply`; from then on the rest
+    /// of it, header and body, must arrive within `frame` all told, however it trickles in.
+    /// A frame that does not ends the connection, as the protocol has it.
+    fn read_frame(&mut self) -> Result<Vec<u8>, Error> {
+        let mut header = [0u8; 4];
+        let start = Instant::now() + self.reply;
+        read_by(
+            &mut self.stream,
+            &mut header[..1],
+            start,
+            "the node did not answer in time",
+        )?;
+        let deadline = Instant::now() + self.frame;
+        let whole = (|| {
+            let late = "the node's reply did not arrive whole in time";
+            read_by(&mut self.stream, &mut header[1..], deadline, late)?;
+            let len = proto::frame_len(header)
+                .map_err(|_| Error::Protocol("a reply that is empty or over the frame limit"))?;
+            let mut body = vec![0u8; len];
+            read_by(&mut self.stream, &mut body, deadline, late)?;
+            Ok(body)
+        })();
+        if whole.is_err() {
+            let _ = self.stream.shutdown(Shutdown::Both);
+        }
+        whole
+    }
+
     /// [`Client::call`], read as the reply type `T`.
     pub fn call_as<T: DeserializeOwned>(&mut self, call: &Call) -> Result<T, Error> {
         let value = self.call(call)?;
         serde_json::from_value(value).map_err(|_| Error::Protocol("a reply of another shape"))
     }
+}
+
+/// Fill `buf` from `stream` by `deadline`, each read waiting no longer than what is left.
+/// Running out of time is an error that says `late`.
+fn read_by(
+    stream: &mut UnixStream,
+    mut buf: &mut [u8],
+    deadline: Instant,
+    late: &'static str,
+) -> Result<(), Error> {
+    let timed_out = || Error::Io(std::io::Error::new(ErrorKind::TimedOut, late));
+    while !buf.is_empty() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(timed_out());
+        }
+        stream.set_read_timeout(Some(left))?;
+        match stream.read(buf) {
+            Ok(0) => return Err(Error::Io(ErrorKind::UnexpectedEof.into())),
+            Ok(n) => buf = &mut buf[n..],
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                return Err(timed_out());
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
 }
 
 /// Refuse a socket another user could have put there: its directory must be a directory
@@ -232,24 +291,7 @@ mod tests {
 
     /// A node that reads each request and answers with what `answer` makes of it.
     fn node(dir: &Path, answer: impl Fn(&Request) -> Vec<u8> + Send + 'static) -> PathBuf {
-        let path = dir.join("control.sock");
-        let listener = UnixListener::bind(&path).unwrap();
-        std::thread::spawn(move || {
-            let (mut s, _) = listener.accept().unwrap();
-            loop {
-                let mut header = [0u8; 4];
-                if s.read_exact(&mut header).is_err() {
-                    return;
-                }
-                let mut body = vec![0u8; proto::frame_len(header).unwrap()];
-                s.read_exact(&mut body).unwrap();
-                let request: Request = proto::decode(&body).unwrap();
-                if s.write_all(&answer(&request)).is_err() {
-                    return;
-                }
-            }
-        });
-        path
+        node_with(dir, move |request, s| s.write_all(&answer(request)))
     }
 
     fn honest(request: &Request) -> Vec<u8> {
@@ -382,6 +424,102 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(e.contains("no socket there"), "{e}");
+    }
+
+    /// A node that says `hello`, then answers each request as `answer` writes it to the
+    /// stream, slowly if it likes.
+    fn writing_node(
+        dir: &Path,
+        answer: impl Fn(&Request, &mut UnixStream) -> std::io::Result<()> + Send + 'static,
+    ) -> PathBuf {
+        node_with(dir, move |request, s| {
+            if request.method == "hello" {
+                s.write_all(&honest(request))
+            } else {
+                answer(request, s)
+            }
+        })
+    }
+
+    /// A node that reads each request and lets `answer` write what it sends back.
+    fn node_with(
+        dir: &Path,
+        answer: impl Fn(&Request, &mut UnixStream) -> std::io::Result<()> + Send + 'static,
+    ) -> PathBuf {
+        let path = dir.join("control.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            loop {
+                let mut header = [0u8; 4];
+                if s.read_exact(&mut header).is_err() {
+                    return;
+                }
+                let mut body = vec![0u8; proto::frame_len(header).unwrap()];
+                if s.read_exact(&mut body).is_err() {
+                    return;
+                }
+                let request: Request = proto::decode(&body).unwrap();
+                if answer(&request, &mut s).is_err() {
+                    return;
+                }
+            }
+        });
+        path
+    }
+
+    #[test]
+    fn a_reply_that_trickles_in_past_the_frame_limit_ends_the_connection() {
+        let dir = scratch("trickle");
+        let path = writing_node(&dir, |request, s| {
+            let frame = proto::encode(&Reply::ok(request.id, &Done {})).unwrap();
+            if request.method == "status" {
+                // Slow to start, then whole at once: within the limit, which runs from the
+                // first byte.
+                std::thread::sleep(Duration::from_millis(600));
+                return s.write_all(&frame);
+            }
+            // Each byte well within one read's wait, the whole far beyond the frame's.
+            for b in frame {
+                s.write_all(&[b])?;
+                std::thread::sleep(Duration::from_millis(60));
+            }
+            Ok(())
+        });
+        let mut c = Client::connect(&path).unwrap();
+        c.frame = Duration::from_millis(400);
+        c.call(&Call::Status).unwrap();
+        let began = Instant::now();
+        let late = c.call(&Call::Keys);
+        let took = began.elapsed();
+        match late {
+            Err(Error::Io(e)) => {
+                assert_eq!(e.kind(), ErrorKind::TimedOut);
+                assert!(e.to_string().contains("did not arrive whole"), "{e}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(took < Duration::from_millis(900), "{took:?}");
+        // The connection is closed: nothing more is read from it.
+        assert!(matches!(c.call(&Call::Status), Err(Error::Io(_))));
+    }
+
+    #[test]
+    fn a_reply_that_never_starts_is_given_up_on() {
+        let dir = scratch("silent");
+        let path = writing_node(&dir, |_, _| {
+            std::thread::sleep(Duration::from_secs(2));
+            Ok(())
+        });
+        let mut c = Client::connect(&path).unwrap();
+        c.reply = Duration::from_millis(300);
+        match c.call(&Call::Status) {
+            Err(Error::Io(e)) => {
+                assert_eq!(e.kind(), ErrorKind::TimedOut);
+                assert!(e.to_string().contains("did not answer"), "{e}");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

@@ -4,7 +4,7 @@
 //! frame the outbox goes to the worker ([`crate::worker`]), and answers come back as
 //! messages that [`State::reduce`] applies at the start of the next frame.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use eframe::egui::{self, Id, RichText, Sense, ViewportCommand};
@@ -43,6 +43,29 @@ impl Target {
             Self::Own(_) => "your own node".into(),
             Self::Demo => "a demonstration node in memory".into(),
         }
+    }
+
+    /// The node to show when none is named: the own node if its socket is there, else the
+    /// service node if its socket is in `runtime` (`$XDG_RUNTIME_DIR`), else the own node,
+    /// to start. `app` is the own node's directory ([`node::app_path`]); it is made and
+    /// checked only once the own node is the one picked, so a state directory that cannot be
+    /// made never hides the service node.
+    pub fn pick(app: Result<PathBuf, String>, runtime: Option<&Path>) -> Result<Self, String> {
+        if let Ok(app) = &app
+            && node::socket(app).exists()
+        {
+            node::prepare(app)?;
+            return Ok(Self::Own(app.clone()));
+        }
+        if let Some(run) = runtime.filter(|p| p.is_absolute()) {
+            let service = run.join("nutflixd").join("control.sock");
+            if service.exists() {
+                return Ok(Self::Service(service));
+            }
+        }
+        let app = app?;
+        node::prepare(&app)?;
+        Ok(Self::Own(app))
     }
 
     /// How the worker connects to it.
@@ -107,8 +130,9 @@ pub struct StartForm {
     pub store: String,
     pub relays: String,
     pub error: Option<String>,
-    /// Started from this window; the worker attaches once its socket is up.
-    pub started: bool,
+    /// Started from this window and not up yet; the worker attaches once its socket is.
+    /// Through it the window learns if the node ended before that.
+    pub launched: Option<node::Launched>,
 }
 
 pub struct App {
@@ -308,5 +332,78 @@ fn resize_grip(ui: &mut egui::Ui) {
             ],
             stroke,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::net::UnixListener;
+
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let d =
+            std::env::temp_dir().join(format!("nutflix-manager-app-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn a_state_directory_that_cannot_be_made_does_not_hide_the_service_node() {
+        let d = scratch("pick-service");
+        // Under a file: no one can make it, root included.
+        std::fs::write(d.join("file"), b"").unwrap();
+        let app = d.join("file").join("state").join("nutflix-manager");
+        let run = d.join("run");
+        std::fs::create_dir_all(run.join("nutflixd")).unwrap();
+        let service = run.join("nutflixd").join("control.sock");
+        let _listening = UnixListener::bind(&service).unwrap();
+        assert_eq!(
+            Target::pick(Ok(app.clone()), Some(run.as_path())),
+            Ok(Target::Service(service))
+        );
+        assert!(!app.exists());
+        // With no service node either, the own node is picked and its directory is refused.
+        let nothing = d.join("nothing");
+        assert!(Target::pick(Ok(app.clone()), Some(nothing.as_path())).is_err());
+        // As it is with no state directory at all.
+        assert_eq!(
+            Target::pick(Err("no HOME".into()), Some(nothing.as_path())),
+            Err("no HOME".into())
+        );
+        assert!(matches!(
+            Target::pick(Err("no HOME".into()), Some(run.as_path())),
+            Ok(Target::Service(_))
+        ));
+        // A relative runtime directory is not looked in.
+        assert!(Target::pick(Ok(app), Some(Path::new("run"))).is_err());
+    }
+
+    #[test]
+    fn the_own_node_comes_first_and_its_directory_is_made_private_when_picked() {
+        let d = scratch("pick-own");
+        let app = d.join("state").join("nutflix-manager");
+        let run = d.join("run");
+        std::fs::create_dir_all(run.join("nutflixd")).unwrap();
+        // Nothing running: the own node, to start, its directory made 0700.
+        assert_eq!(
+            Target::pick(Ok(app.clone()), Some(d.join("none").as_path())),
+            Ok(Target::Own(app.clone()))
+        );
+        let mode = std::fs::metadata(&app).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        // Its socket there: the own node, before the service node.
+        let _service = UnixListener::bind(run.join("nutflixd").join("control.sock")).unwrap();
+        node::private_dir(&app.join("run")).unwrap();
+        let _own = UnixListener::bind(node::socket(&app)).unwrap();
+        assert_eq!(
+            Target::pick(Ok(app.clone()), Some(run.as_path())),
+            Ok(Target::Own(app.clone()))
+        );
+        // And a directory others can reach is still refused.
+        std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(Target::pick(Ok(app), Some(run.as_path())).is_err());
     }
 }
