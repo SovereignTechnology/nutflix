@@ -171,15 +171,19 @@ edit in this spec is ever required to grow the relay set.
     keep room for **15**. Within the bound neither pushes the other out: a flood of asks
     leaves the beacons at least 15 a minute, and a large catalog leaves the tells their 10.
 
-  **Back-off, on every relay, scoped or general.** A `rate-limited:` or `blocked:` answer
-  (NIP-01 `OK` false) to a beacon or to a tell pauses the seeder's beacons and tells to
-  that relay alike: for 1 minute from the answer, and each such answer after a pause
-  doubles it, up to 30 minutes. An event that relay accepts after a pause ends the
-  doubling, so the next pause is 1 minute again. An answer that arrives during a pause is
-  to an event sent before it and changes nothing, so one burst of refusals is one pause and
-  a late acceptance does not cut it short; no answer, and any other refusal, change
-  nothing either. So a pause is the one way tells can hold back beacons: on the relay that
-  refused, for the length of the pause.
+  **Back-off, on every relay, scoped or general.** A `rate-limited:` answer (NIP-01 `OK`
+  false) to a beacon or to a tell, or a `blocked:` answer to a beacon, pauses the seeder's
+  beacons and tells to that relay alike: for 1 minute from the answer, and each such answer
+  after a pause doubles it, up to 30 minutes. An event that relay accepts after a pause
+  ends the doubling, so the next pause is 1 minute again. A `blocked:` answer to a tell
+  says the relay does not carry tells (NFX-17 §4 reads it the same way): it pauses only
+  tells to that relay, for the same lengths on a count of their own, and beacons go on
+  within their share. A tell the relay accepts after that pause ends its doubling; an
+  accepted beacon says nothing about tells and does not. An answer to an event of a kind
+  that is paused there is to one sent before the pause and changes nothing, so one burst
+  of refusals is one pause and a late acceptance does not cut it short; no answer, and any
+  other refusal, change nothing either. So a `rate-limited:` answer to a tell is the one
+  way tells can hold back beacons: on that relay, for the length of the pause.
 
   Scoped relays are otherwise bound only by NFX-04 §2 and NFX-17's own limits. Why the
   bound: a busy network at TTL 60 is O(swarm) messages a minute, and a public relay
@@ -263,3 +267,9 @@ edit in this spec is ever required to grow the relay set.
   in part as NFX-10 §6.10 "Which levels" allows, so a page with no origin may select a
   rendition its peers hold only in part (was: only beacons' endpoints and configured sources
   held renditions).
+- Draft 2026-12-02 (sovtech's decision; decision record 0111, Decision 1). §7: a `blocked:`
+  answer to an NFX-17 tell pauses only tells to that relay, on a count of its own that an
+  accepted tell ends, and beacons go on within their share; a `rate-limited:` answer to
+  either, and a `blocked:` answer to a beacon, still pause both. Why: a relay that does not
+  carry kind 20465, as NFX-17 §4 reads `blocked:`, cost the seeder its beacons there for up
+  to 30 minutes at a time. No artifact, schema or vector changes.

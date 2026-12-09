@@ -111,6 +111,12 @@ Merged after the 0.1.4 cut (`78eb6a8`), so in no release's notes:
 - **2026-12-01, nothing is frozen before 0.10.0** ([`spec/README.md`](../../spec/README.md)):
   NFX-01 to NFX-06 return from Frozen to Draft by the maintainer's decision of 2026-11-27; no
   rule changes with it. Until 0.10.0 a spec change is an edit in place with a changelog line.
+- **A `blocked:` answer to a tell pauses only tells** (#156, decided 2026-12-02;
+  [`relay_share.rs`](../../crates/nfx-node/src/relay_share.rs), NFX-03 §7, NFX-17 §3 and §4,
+  record 0111): it pauses tells to that relay on a count of its own, which an accepted tell
+  ends, and beacons go on within their share. A `rate-limited:` answer to either, and a
+  `blocked:` answer to a beacon, still pause both. It changes the 2026-11-30 entry above on
+  what a `blocked:` answer pauses.
 
 ## Since 2026-10-25
 

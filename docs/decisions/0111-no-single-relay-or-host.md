@@ -8,6 +8,9 @@ Accepted 2026-11-26. Decided by the maintainer (sovtech). It changes NFX-03 §5 
 NFX-04 §4 and §7 in place, with a line in each one's changelog: both are Draft until nfx
 0.10.0 (`spec/README.md`, status model).
 
+Decision 1's back-off narrowed 2026-12-02, by the maintainer: a `blocked:` answer to an
+NFX-17 tell pauses only tells to that relay, and beacons go on.
+
 ## Context
 
 - On 2026-11-26, from 07:08 to 07:52 UTC, one host was unreachable from a home network. It
@@ -35,8 +38,10 @@ NFX-04 §4 and §7 in place, with a line in each one's changelog: both are Draft
    cadence, rotated above that), NFX-17 tells 10 reserved and up to 15. Within that bound
    beacons and tells cannot push each other out: tells keep 10 whatever the catalog, and
    beacons at least 15 whatever the asks. On any relay, scoped or general, a `rate-limited:`
-   or `blocked:` answer to either pauses both to that relay, from 1 minute doubling up to
-   30, until the relay accepts again.
+   answer to either, or a `blocked:` answer to a beacon, pauses both to that relay, from 1
+   minute doubling up to 30, until the relay accepts again. A `blocked:` answer to a tell
+   pauses only tells there, the same way on a count of its own, until it accepts a tell;
+   beacons go on (2026-12-02).
 2. **Clients read scoped and general relays together and merge** (NFX-03 §5, NFX-04 §4), for
    the catalog and for beacons, and say "no relay answered" rather than "no videos".
 3. **Manifests go to the relays clients read by default**, not only to the scoped relay.
