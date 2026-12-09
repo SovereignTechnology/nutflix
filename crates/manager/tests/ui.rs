@@ -470,6 +470,45 @@ fn options_from_before_a_reconnect_are_not_shown_as_the_node_s() {
 }
 
 #[test]
+fn an_edit_made_before_a_reconnect_is_kept_on_top_of_what_the_node_has_now() {
+    // Seeding on and a 50 GiB cap; the cap is edited to 60.
+    let (app, mut fake) = connected(Fake::new(), Tab::Options);
+    let mut h = harness(app);
+    h.state_mut().form.cap_gib = "60".into();
+    h.run();
+    // The node comes back with seeding off, set elsewhere meanwhile.
+    fake.answer(&Call::SettingsSet(SettingsSet {
+        settings: SettingsPatch {
+            seeding: Some(false),
+            ..Default::default()
+        },
+    }))
+    .unwrap();
+    let hello = h.state().state.hello.clone().unwrap();
+    h.state_mut().state.reduce(Msg::Down("gone".into()));
+    h.run();
+    h.state_mut().state.reduce(Msg::Up(hello));
+    h.run();
+    feed(h.state_mut(), &mut fake, Call::SettingsGet);
+    h.run();
+    // The edit is kept; the field not edited shows what the node has now.
+    assert_eq!(h.state().form.cap_gib, "60");
+    assert!(!h.state().form.seeding);
+    // So a save sends the edit alone, and leaves the node with what the form shows.
+    h.get_by_label("Save and restart node").click();
+    h.run();
+    assert_eq!(
+        h.state_mut().take_sent(),
+        [Call::SettingsSet(SettingsSet {
+            settings: SettingsPatch {
+                cap_bytes: Some(60 << 30),
+                ..Default::default()
+            }
+        })]
+    );
+}
+
+#[test]
 fn a_node_that_ends_before_it_is_up_says_how_and_can_be_started_again() {
     let dir = std::env::temp_dir().join(format!("nutflix-manager-ui-ended-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

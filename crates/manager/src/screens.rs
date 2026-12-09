@@ -355,10 +355,11 @@ pub fn options(app: &mut App, ui: &mut egui::Ui) {
     // From a save until the node says what it has after it, the form stays as it is: an
     // edit made meanwhile would be measured against settings the node no longer has.
     let saving = app.state.saving();
-    // Filled from what the node says, and again when that changes under a form that is not
-    // edited, or that now shows what the node has (after a save).
-    if app.form.from.as_ref() != Some(&now) && (!edited(&app.form) || !differs(&app.form, &now)) {
-        app.form = fill(&now);
+    // Filled from what the node says, and put on top of it again whenever that changes (a
+    // reconnect, a save read back, a change made elsewhere): edits are kept, and every other
+    // field shows what the node has now.
+    if app.form.from.as_ref() != Some(&now) {
+        app.form = rebase(&app.form, &now);
     }
     let pinned = |name: &str| app.state.pinned(name);
     let (p_relays, p_iroh, p_cap, p_seed) = (
@@ -451,6 +452,40 @@ pub fn options(app: &mut App, ui: &mut egui::Ui) {
             app.form = fill(&now);
         }
     });
+}
+
+/// The form put on top of `now`, what the node has now: each field edited since the form
+/// was filled keeps its edit, and every other field shows `now`'s value. So the form never
+/// shows a value the node does not have unless it was typed, and a save, which sends only
+/// what differs from `now`, leaves the node with what the form shows.
+fn rebase(f: &Form, now: &Settings) -> Form {
+    let Some(from) = &f.from else {
+        return fill(now);
+    };
+    let fresh = fill(now);
+    Form {
+        relays: if lines(&f.relays) != from.relays {
+            f.relays.clone()
+        } else {
+            fresh.relays
+        },
+        iroh_relays: if lines(&f.iroh_relays) != from.iroh_relays {
+            f.iroh_relays.clone()
+        } else {
+            fresh.iroh_relays
+        },
+        cap_gib: if f.cap_gib.trim() != fill(from).cap_gib {
+            f.cap_gib.clone()
+        } else {
+            fresh.cap_gib
+        },
+        seeding: if f.seeding != from.seeding {
+            f.seeding
+        } else {
+            now.seeding
+        },
+        from: Some(now.clone()),
+    }
 }
 
 fn fill(s: &Settings) -> Form {

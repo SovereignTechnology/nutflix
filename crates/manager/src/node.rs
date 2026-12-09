@@ -83,9 +83,13 @@ fn prepare_with(
 
 /// Make `dir` and each directory above it that is missing, as `create_dir_all` does, and
 /// sync the directory each was made in, from the top down: a directory made is there after
-/// a power cut only once the directory that names it is synced.
+/// a power cut only once the directory that names it is synced. The directory found there
+/// first is synced into its own parent too: an earlier start may have made it and failed
+/// to sync it, or not synced it yet. What is there must be a directory, or a symlink to one;
+/// anything else, and any error but "not there", is refused.
 fn make_dirs(dir: &Path, sync: &mut dyn FnMut(&Path) -> Result<(), String>) -> Result<(), String> {
     let mut missing = Vec::new();
+    let mut found = None;
     let mut at = Some(dir);
     while let Some(d) = at.filter(|d| !d.as_os_str().is_empty()) {
         match std::fs::symlink_metadata(d) {
@@ -93,7 +97,20 @@ fn make_dirs(dir: &Path, sync: &mut dyn FnMut(&Path) -> Result<(), String>) -> R
                 missing.push(d);
                 at = d.parent();
             }
-            _ => break,
+            Err(e) => return Err(format!("{}: {e}", d.display())),
+            Ok(_) => {
+                found = Some(d);
+                break;
+            }
+        }
+    }
+    if let Some(d) = found {
+        let m = std::fs::metadata(d).map_err(|e| format!("{}: {e}", d.display()))?;
+        if !m.is_dir() {
+            return Err(format!("{}: is not a directory", d.display()));
+        }
+        if let Some(parent) = d.parent().filter(|p| !p.as_os_str().is_empty()) {
+            sync(parent)?;
         }
     }
     for d in missing.into_iter().rev() {
@@ -721,19 +738,22 @@ mod tests {
             sync_dir(d)
         })
         .unwrap();
-        // From the top down, the app's own directory last.
+        // From the top down, the app's own directory last; first the directory found
+        // there, into its parent.
+        let top = root.parent().unwrap().to_owned();
         let (a, b) = (root.join("a"), root.join("a").join("b"));
-        assert_eq!(synced, [root.clone(), a.clone(), b.clone()]);
+        assert_eq!(synced, [top.clone(), root.clone(), a.clone(), b.clone()]);
         let mode = std::fs::metadata(&app).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o700);
-        // Once they are there, only the app's directory is synced again, into its parent.
+        // Once they are there, the directory above the app's and the app's own are synced
+        // again, each into its parent.
         synced.clear();
         prepare_with(&app, &mut |d: &Path| {
             synced.push(d.to_owned());
             Ok(())
         })
         .unwrap();
-        assert_eq!(synced, std::slice::from_ref(&b));
+        assert_eq!(synced, [a.clone(), b.clone()]);
         // So is a storage folder made on the way.
         synced.clear();
         let store = root.join("s").join("t");
@@ -743,13 +763,80 @@ mod tests {
         })
         .unwrap();
         assert!(store.is_dir());
-        assert_eq!(synced, [root.clone(), root.join("s")]);
+        assert_eq!(synced, [top.clone(), root.clone(), root.join("s")]);
         // A sync that fails is the failure, and names the directory.
         let e = prepare_with(&root.join("c").join("app"), &mut |d: &Path| {
             Err(format!("{}: refused", d.display()))
         })
         .unwrap_err();
+        assert_eq!(e, format!("{}: refused", top.display()));
+    }
+
+    #[test]
+    fn a_directory_whose_sync_failed_is_synced_on_the_next_start() {
+        let root = scratch("retry");
+        let app = root.join("a").join("app");
+        // The first start makes `a`, and the sync that names it fails.
+        let mut refused = false;
+        let e = prepare_with(&app, &mut |d: &Path| {
+            if d == root && !refused {
+                refused = true;
+                return Err(format!("{}: refused", d.display()));
+            }
+            Ok(())
+        })
+        .unwrap_err();
         assert_eq!(e, format!("{}: refused", root.display()));
+        assert!(root.join("a").is_dir() && !app.exists());
+        // The next finds `a` there and syncs it into its parent all the same.
+        let mut synced = Vec::new();
+        prepare_with(&app, &mut |d: &Path| {
+            synced.push(d.to_owned());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(synced, [root.clone(), root.join("a")]);
+    }
+
+    #[test]
+    fn a_storage_folder_must_be_a_directory_or_a_link_to_one() {
+        let root = scratch("store");
+        let mut ok = |_: &Path| -> Result<(), String> { Ok(()) };
+        let file = root.join("file");
+        std::fs::write(&file, b"").unwrap();
+        for bad in [file.clone(), file.join("videos")] {
+            let e = make_dirs(&bad, &mut ok).unwrap_err();
+            assert!(e.starts_with(&file.display().to_string()), "{e}");
+            assert!(e.to_lowercase().contains("not a directory"), "{e}");
+        }
+        let real = root.join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, root.join("link")).unwrap();
+        make_dirs(&root.join("link"), &mut ok).unwrap();
+        make_dirs(&root.join("link").join("videos"), &mut ok).unwrap();
+        assert!(real.join("videos").is_dir());
+        // A link to nothing is not a directory there.
+        std::os::unix::fs::symlink(root.join("nowhere"), root.join("dangling")).unwrap();
+        let e = make_dirs(&root.join("dangling"), &mut ok).unwrap_err();
+        assert!(
+            e.starts_with(&root.join("dangling").display().to_string()),
+            "{e}"
+        );
+        assert!(!root.join("nowhere").exists());
+        // A path that cannot be looked at is refused, not taken to be there (root sees
+        // through permissions, so this part needs another user).
+        if rustix::process::geteuid().as_raw() != 0 {
+            let shut = root.join("shut");
+            std::fs::create_dir(&shut).unwrap();
+            std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let e = make_dirs(&shut.join("x").join("y"), &mut ok).unwrap_err();
+            std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(
+                e.starts_with(&shut.join("x").join("y").display().to_string()),
+                "{e}"
+            );
+            assert!(!shut.join("x").exists());
+        }
     }
 
     #[test]

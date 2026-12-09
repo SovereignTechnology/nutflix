@@ -19,7 +19,7 @@ use serde_json::Value;
 
 use crate::proto::{
     Call, ErrorBody, ErrorCode, HelloOk, List, ListOk, MAX_LIST_PAGES, MAX_LISTED, MAX_PER_SEC,
-    Publish, PublishOk, PublishStatus, PublishStatusOk, SettingsGetOk, cap,
+    Publish, PublishStatus, PublishStatusOk, SettingsGetOk, cap,
 };
 use crate::socket::{self, Error};
 
@@ -582,9 +582,12 @@ fn fetch(
 }
 
 /// Ask how each publish in `lost` went, once each, of a node that offers `publish`
-/// (`offered`). One that ended reaches the window as that publish's own answer, one the node
-/// does not hold (or will not say) as [`Msg::Unknown`], and either is forgotten; one still
-/// running is asked about again. A publish is never sent again.
+/// (`offered`). One that ended reaches the window as that publish's own answer, and is
+/// forgotten. Only `not_found` (or a node without `publish`) says the node no longer holds
+/// it: that one reaches the window as [`Msg::Unknown`], and is forgotten too. Any other is
+/// asked about again: one still running, one the node will not speak of now (`unavailable`
+/// while it restarts, say), and one whose answer cannot be read. A publish is never sent
+/// again.
 fn recover(
     link: &mut dyn Link,
     budget: &mut Budget,
@@ -600,16 +603,14 @@ fn recover(
             });
             match budget.call(link, &status) {
                 Ok(value) => match serde_json::from_value::<PublishStatusOk>(value) {
-                    Ok(s) if s.running => {
-                        i += 1;
-                        continue;
-                    }
                     Ok(PublishStatusOk {
+                        running: false,
                         a: Some(a),
                         relays: Some(relays),
                         ..
-                    }) => serde_json::to_value(PublishOk { a, relays }).ok().map(Ok),
+                    }) => Some(Ok(serde_json::json!({"a": a, "relays": relays}))),
                     Ok(PublishStatusOk {
+                        running: false,
                         error: Some(code),
                         field,
                         ..
@@ -618,10 +619,17 @@ fn recover(
                         body.field = field;
                         Some(Err(Refusal::from(&Error::Node(body))))
                     }
-                    // Not one of the three forms: how it went cannot be read.
-                    _ => None,
+                    // Still running, or not one of the three forms: asked again.
+                    _ => {
+                        i += 1;
+                        continue;
+                    }
                 },
-                Err(Error::Node(_)) => None,
+                Err(Error::Node(e)) if e.code == ErrorCode::NotFound => None,
+                Err(Error::Node(_)) => {
+                    i += 1;
+                    continue;
+                }
                 Err(e) => return Asked::Lost(e.to_string()),
             }
         } else {
@@ -649,7 +657,7 @@ mod tests {
 
     use super::*;
     use crate::fake::Fake;
-    use crate::proto::{ListOk, Remove, VideoRef};
+    use crate::proto::{ListOk, PublishOk, Remove, VideoRef};
 
     /// The worker's messages as a test reads them: in order, none lost. What came after the
     /// one waited for stays for the next wait.
@@ -713,8 +721,12 @@ mod tests {
         blank_settings: Arc<Mutex<usize>>,
         lose_on: Option<&'static str>,
         lose_after: Option<&'static str>,
-        slow_pages: Duration,
+        during_pass: Interjection,
     }
+
+    /// A request for the worker, sent as if from the window while the first page of the
+    /// next pass is read, before its answer.
+    type Interjection = Arc<Mutex<Option<(Sender<Cmd>, Cmd)>>>;
 
     /// How a [`Watched`] connection misbehaves.
     #[derive(Default)]
@@ -728,8 +740,8 @@ mod tests {
         /// The connection is lost on this method's answer: the node did it, and its answer
         /// never came.
         lose_after: Option<&'static str>,
-        /// Each page of a pass after the first takes this long.
-        slow_pages: Duration,
+        /// See [`Interjection`]; armed by the test.
+        during_pass: Interjection,
     }
 
     impl Link for Watched {
@@ -746,8 +758,10 @@ mod tests {
             if self.lose_on == Some(call.method()) {
                 return Err(Error::Io(std::io::ErrorKind::ConnectionReset.into()));
             }
-            if name == "list page" {
-                std::thread::sleep(self.slow_pages);
+            if name == "list"
+                && let Some((window, cmd)) = self.during_pass.lock().unwrap().take()
+            {
+                window.send(cmd).unwrap();
             }
             if matches!(call, Call::SettingsGet) {
                 let mut left = self.refuse_settings.lock().unwrap();
@@ -802,7 +816,7 @@ mod tests {
                     blank_settings: blanks.clone(),
                     lose_on: opts.lose_on,
                     lose_after: opts.lose_after,
-                    slow_pages: opts.slow_pages,
+                    during_pass: opts.during_pass.clone(),
                 }) as Box<dyn Link>)
             }),
             || {},
@@ -1494,10 +1508,11 @@ mod tests {
         let fake = Arc::new(Mutex::new(Fake::new().paging(1)));
         let pages = fake.lock().unwrap().videos().len() - 1;
         assert!(pages >= 3, "too few videos to page");
+        let during_pass = Interjection::default();
         let (worker, log) = watch(
             &fake,
             Opts {
-                slow_pages: Duration::from_millis(300),
+                during_pass: during_pass.clone(),
                 ..Opts::default()
             },
         );
@@ -1510,14 +1525,11 @@ mod tests {
             .unwrap()
             .answer(&Call::Resume(VideoRef { a: first }))
             .unwrap();
-        // The next pass has begun.
-        let until = Instant::now() + Duration::from_secs(10);
-        while times(&log, "list").len() < 2 {
-            assert!(Instant::now() < until, "no second pass");
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        // The window asks for something while the next pass's first page is read: it is
+        // waiting before any page after it, however fast or slow the machine.
         let a = fake.lock().unwrap().videos()[1].a.clone();
-        worker.send(Call::Pause(VideoRef { a }));
+        *during_pass.lock().unwrap() =
+            Some((worker.tx.clone(), Cmd::Do(Call::Pause(VideoRef { a }))));
         let seen = inbox.wait_for(|m| {
             matches!(
                 m,
@@ -1527,7 +1539,8 @@ mod tests {
                 }
             )
         });
-        // The pass stopped for it, part way, and none of it reached the window.
+        // The pass stopped for it after its first page, and none of it reached the window.
+        assert!(during_pass.lock().unwrap().is_none(), "not sent");
         assert!(!seen.iter().any(is_list), "{seen:?}");
         let names: Vec<&str> = log.lock().unwrap().iter().map(|(n, _)| *n).collect();
         let second = names
@@ -1542,7 +1555,7 @@ mod tests {
             .iter()
             .filter(|n| **n == "list page")
             .count();
-        assert!(read < pages, "{names:?}");
+        assert_eq!(read, 0, "{names:?}");
         // Then the pass is read again from the start, whole, with no revision kept from it.
         let seen = inbox.wait_for(is_list);
         let Some(Msg::Answer {
@@ -1656,6 +1669,85 @@ mod tests {
         assert!(down < up && up < seen.len() - 1, "{seen:?}");
         assert_eq!(times(&log, "publish").len(), 1);
         assert_eq!(times(&log, "publish.status").len(), 1);
+    }
+
+    /// A node that answers each request with the next of `.1`, and is asked no more.
+    struct Script(HelloOk, VecDeque<Result<Value, Error>>);
+
+    impl Link for Script {
+        fn hello(&self) -> &HelloOk {
+            &self.0
+        }
+
+        fn call(&mut self, _: &Call) -> Result<Value, Error> {
+            self.1.pop_front().expect("asked once too often")
+        }
+    }
+
+    #[test]
+    fn a_lost_publish_ends_only_with_how_it_went_or_not_found() {
+        let refused = |code| Err(Error::Node(crate::proto::ErrorBody::new(code)));
+        let a = "38504:ab:nfx:testnet:1:published";
+        let mut node = Script(
+            HelloOk::default(),
+            VecDeque::from([
+                // The node restarting, then an answer of none of the three forms, then
+                // still running: each is asked about again.
+                refused(ErrorCode::Unavailable),
+                Ok(serde_json::json!({"running": true, "a": a})),
+                Ok(serde_json::json!({"running": true})),
+                Ok(serde_json::json!({"running": false, "a": a, "relays": 2})),
+                refused(ErrorCode::NotFound),
+            ]),
+        );
+        let publish =
+            publish_under("npub14w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w4scf6zts");
+        let sent = Mutex::new(Vec::new());
+        let send = |m: Msg| {
+            sent.lock().unwrap().push(m);
+            true
+        };
+        let mut lost = vec![publish.clone()];
+        for _ in 0..3 {
+            let asked = recover(&mut node, &mut Budget::new(), true, &mut lost, &send);
+            assert!(matches!(asked, Asked::Answered));
+            assert_eq!(lost, std::slice::from_ref(&publish));
+            assert!(sent.lock().unwrap().is_empty());
+        }
+        // How it went: the publish's own answer, and it is forgotten.
+        recover(&mut node, &mut Budget::new(), true, &mut lost, &send);
+        assert!(lost.is_empty());
+        let answered = std::mem::take(&mut *sent.lock().unwrap());
+        let [
+            Msg::Answer {
+                call: Call::Publish(p),
+                result: Ok(v),
+                polled: false,
+            },
+        ] = answered.as_slice()
+        else {
+            panic!("{answered:?}");
+        };
+        assert_eq!(*p, publish);
+        let done: PublishOk = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!((done.a.as_str(), done.relays), (a, 2));
+        // `not_found`: not known, and forgotten.
+        lost.push(publish.clone());
+        recover(&mut node, &mut Budget::new(), true, &mut lost, &send);
+        assert!(lost.is_empty());
+        let unknown = std::mem::take(&mut *sent.lock().unwrap());
+        assert!(
+            matches!(unknown.as_slice(), [Msg::Unknown(Call::Publish(p))] if *p == publish),
+            "{unknown:?}"
+        );
+        // A node without `publish` is asked nothing: not known at once.
+        lost.push(publish.clone());
+        recover(&mut node, &mut Budget::new(), false, &mut lost, &send);
+        assert!(lost.is_empty() && node.1.is_empty());
+        assert!(matches!(
+            sent.lock().unwrap().as_slice(),
+            [Msg::Unknown(Call::Publish(_))]
+        ));
     }
 
     #[test]
