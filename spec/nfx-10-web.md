@@ -43,7 +43,10 @@ through WebRTC and plain HTTPS. The key design point: **the files are identical*
 - **Trackers admit only NFX swarms they can name.** A tracker SHOULD refuse any
   `info_hash` that is not the §2 infohash of a rendition it holds a verified hash list
   for, so it cannot be used as a general signalling service. It relays SDP only, never
-  segment bytes.
+  segment bytes. A deletion (NFX-02 §6) withdraws the hash lists of the revisions it
+  covers: a tracker stops admitting a swarm, and a bridge leaves it, once no hash list it
+  still holds names it. A swarm that a later revision, or another creator's video, still
+  names stays open, and a bridge serves it with that revision's segments.
 - **STUN, from the network itself; no TURN.** A browser learns its public UDP mapping (a
   server-reflexive candidate) only from the STUN servers in the page's `iceServers`, so a
   page that names none (the default) reaches peers only through the addresses they can
@@ -1410,3 +1413,5 @@ and, where the session asks origins, over HTTP (§1).
   a server holds but whose segments it does not send. A server that stops serving a file
   whose answer has begun ends that answer with `missing` while the channel stays open; if the
   channel or its connection closes instead, the requester discards the bytes it got.
+- Draft 2026-12-14 (§1): a deletion withdraws the hash lists of the revisions it covers from
+  trackers and bridges, which drop a swarm only once no hash list they still hold names it.

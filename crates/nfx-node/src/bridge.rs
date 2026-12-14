@@ -229,8 +229,15 @@ impl Bridge {
             .iter()
             .map(|r| video.web_tracker_infohash(&r.id))
             .collect();
+        self.leave(hashes).await
+    }
+
+    /// Leave these swarms, by tracker infohash, and drop their connections, as
+    /// [`Bridge::forget`] does: for a caller that knows which of a video's swarms no hash list
+    /// it still serves names.
+    pub async fn leave(&self, info_hashes: Vec<String>) -> Result<()> {
         self.control
-            .send(Control::Forget(hashes))
+            .send(Control::Forget(info_hashes))
             .await
             .map_err(|_| NodeError::Transport("the bridge stopped".into()))
     }

@@ -1727,9 +1727,32 @@ async fn two_rendition_package(
     dir: &Path,
     creator: &Keys,
 ) -> (Event, Verified<Manifest>, HashList) {
-    use nfx_proto::hashlist::{FileEntry, Rendition};
     let store = FsStore::open(dir.join("store")).unwrap();
     let video = "nfx:testnet:1:two-renditions";
+    let list = rendition_list(
+        &store,
+        video,
+        &[("720p", "1280x720"), ("360p", "640x360")],
+        "",
+    );
+    let bytes = list.render();
+    let root = store.put(&bytes).unwrap();
+    let meta = serde_json::json!({ "root": root, "video": video, "segs": list.files.len() });
+    std::fs::write(dir.join("nfx.json"), meta.to_string()).unwrap();
+    let package = Package::open(dir).unwrap();
+    let now = unix_now();
+    let manifest = package
+        .manifest("Two renditions", "a test video", None, &[], now)
+        .unwrap();
+    let (event, manifest) = sign_manifest(creator, &manifest, now).await.unwrap();
+    (event, manifest, list)
+}
+
+/// The hash list of a video at `video` in the renditions `specs` (id and resolution; three 2 s
+/// segments each, fabricated bytes that `salt` makes its own), with every file in `store`. The
+/// list itself is not stored.
+fn rendition_list(store: &FsStore, video: &str, specs: &[(&str, &str)], salt: &str) -> HashList {
+    use nfx_proto::hashlist::{FileEntry, Rendition};
     let entry = |name: String, role: Role, bytes: &[u8], dur_ms: Option<u64>| FileEntry {
         name,
         role,
@@ -1741,8 +1764,8 @@ async fn two_rendition_package(
     let mut playlists = Vec::new();
     let mut renditions = Vec::new();
     let mut media = Vec::new();
-    for (id, res) in [("720p", "1280x720"), ("360p", "640x360")] {
-        let init = format!("init of {id}").into_bytes();
+    for &(id, res) in specs {
+        let init = format!("{salt}init of {id}").into_bytes();
         let mut text = format!(
             "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"{}.mp4\"\n#EXT-X-INDEPENDENT-SEGMENTS\n",
             hex::encode(nfx_proto::sha256(&init))
@@ -1750,7 +1773,7 @@ async fn two_rendition_package(
         media.push(entry(format!("init-{id}.mp4"), Role::Init, &init, None));
         store.put(&init).unwrap();
         for i in 0..3 {
-            let seg = format!("{id} segment {i} ").repeat(64).into_bytes();
+            let seg = format!("{salt}{id} segment {i} ").repeat(64).into_bytes();
             text.push_str(&format!(
                 "#EXTINF:2.000,\n{}.m4s\n",
                 hex::encode(nfx_proto::sha256(&seg))
@@ -1792,23 +1815,12 @@ async fn two_rendition_package(
     ));
     files.extend(playlists);
     files.extend(media);
-    let list = HashList {
+    HashList {
         v: 1,
         video: video.into(),
         files,
         renditions,
-    };
-    let bytes = list.render();
-    let root = store.put(&bytes).unwrap();
-    let meta = serde_json::json!({ "root": root, "video": video, "segs": list.files.len() });
-    std::fs::write(dir.join("nfx.json"), meta.to_string()).unwrap();
-    let package = Package::open(dir).unwrap();
-    let now = unix_now();
-    let manifest = package
-        .manifest("Two renditions", "a test video", None, &[], now)
-        .unwrap();
-    let (event, manifest) = sign_manifest(creator, &manifest, now).await.unwrap();
-    (event, manifest, list)
+    }
 }
 
 /// The files of one rendition: its init and segments.
@@ -2676,6 +2688,165 @@ async fn a_deletion_withdraws_what_a_watch_alone_served() {
     relays.shutdown().await;
     viewer.shutdown().await;
     general.shutdown();
+}
+
+/// Which deletions `a_deletion_withdraws_tracker_and_bridge_swarms_by_revision` publishes, and
+/// what serves A and B.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WebReach {
+    CoversB,
+    BetweenThenLater,
+    BServedAfter,
+    WatchAlone,
+}
+
+/// The embedded tracker and the bridge withdraw by revision (NFX-02 §6), on a node with no mesh.
+/// Revision A holds 720p and 360p, and B, published later, 720p and 1080p: 720p's swarm is
+/// theirs to share, 360p's is A's own and 1080p's B's. The seed task holds A; a watch serves B,
+/// and the seed task checks its deletions.
+/// - A deletion after B withdraws all three swarms.
+/// - One between them withdraws A's own only: the shared swarm and B's stay, with the bridge in
+///   them, until a later deletion covers B.
+/// - B published, and watched, only after A's deletion: its swarms open, and a later deletion
+///   withdraws them.
+/// - A watched, with no task for it: a check of the watch's own sees its deletion.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deletion_withdraws_tracker_and_bridge_swarms_by_revision() {
+    use WebReach::{BServedAfter, BetweenThenLater, CoversB, WatchAlone};
+    let creator = Keys::generate();
+    for reach in [CoversB, BetweenThenLater, BServedAfter, WatchAlone] {
+        let dir = tmp(&format!("web-reach-{reach:?}"));
+        let (_, manifest, _) = two_rendition_package(&dir, &creator).await;
+        let a = manifest.a_tag();
+        // B: another hash list at the same address, in the same store.
+        let store = FsStore::open(dir.join("store")).unwrap();
+        let video = manifest.addr.to_string();
+        let specs = [("720p", "1280x720"), ("1080p", "1920x1080")];
+        let list = rendition_list(&store, &video, &specs, "b ");
+        let bytes = list.render();
+        store.put(&bytes).unwrap();
+        let b_manifest = Manifest {
+            root: nfx_proto::sha256(&bytes),
+            segs: list.files.len() as u64,
+            ..(*manifest).clone()
+        };
+        let node = Daemon::start(Config {
+            keys: (reach != WatchAlone).then(Keys::generate),
+            store: dir.join("store"),
+            seed: if reach == WatchAlone {
+                vec![]
+            } else {
+                vec![a.clone()]
+            },
+            namespaces: vec![manifest.addr.namespace().clone()],
+            internal_origin: true,
+            embed_relay: Some("127.0.0.1:0".parse().unwrap()),
+            embed_tracker: Some("127.0.0.1:0".parse().unwrap()),
+            bridge: Some("127.0.0.1:0".parse().unwrap()),
+            deletion_check_every: Some(Duration::from_millis(500)),
+            ..Config::default()
+        })
+        .await
+        .unwrap();
+        let relays = Relays::connect(
+            std::slice::from_ref(node.relay_url.as_ref().unwrap()),
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+        let delete = |at: u64| {
+            let (relays, creator, a) = (&relays, &creator, &a);
+            async move {
+                let del = nfx_node::nostr::sign_deletion(creator, std::slice::from_ref(a), at)
+                    .await
+                    .unwrap();
+                relays.publish(&del).await.unwrap();
+            }
+        };
+        // A swarm is open when the tracker admits it and the bridge is in it, and closed when
+        // neither: the bridge is its only peer.
+        let tracker = node.tracker().unwrap();
+        let swarm = |id: &str| {
+            let h = manifest.addr.web_tracker_infohash(id);
+            (tracker.admits(&h), tracker.peers(&h))
+        };
+        let until_swarms = |open: &'static [&'static str], closed: &'static [&'static str]| {
+            let swarm = &swarm;
+            async move {
+                tokio::time::timeout(WAIT, async {
+                    while !(open.iter().all(|id| swarm(id) == (true, 1))
+                        && closed.iter().all(|id| swarm(id) == (false, 0)))
+                    {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    let seen: Vec<_> = ["720p", "360p", "1080p"].map(|id| (id, swarm(id))).into();
+                    panic!("{reach:?}: want {open:?} open and {closed:?} closed: {seen:?}")
+                });
+            }
+        };
+        let now = unix_now();
+
+        // Revision A, seeded (or watched).
+        let (ev, _) = sign_manifest(&creator, &manifest, now - 40).await.unwrap();
+        relays.publish(&ev).await.unwrap();
+        if reach == WatchAlone {
+            node.watch(&a, WAIT).await.unwrap();
+            assert_eq!(node.state()[&a], VideoState::Serving);
+        } else {
+            until_state(&node, &a, &VideoState::Seeding).await;
+        }
+        until_swarms(&["720p", "360p"], &["1080p"]).await;
+        if reach == WatchAlone {
+            delete(now - 30).await;
+            until_swarms(&[], &["720p", "360p", "1080p"]).await;
+            relays.shutdown().await;
+            node.shutdown().await;
+            continue;
+        }
+        if reach == BServedAfter {
+            delete(now - 30).await;
+            until_state(&node, &a, &VideoState::Deleted).await;
+            until_swarms(&[], &["720p", "360p", "1080p"]).await;
+        }
+
+        // Revision B, later: a watch resolves it and serves it, beside A or after it.
+        let (ev, b) = sign_manifest(&creator, &b_manifest, now - 20)
+            .await
+            .unwrap();
+        relays.publish(&ev).await.unwrap();
+        let watched = node.watch(&a, WAIT).await.unwrap();
+        assert_eq!(watched.root, b.root, "the watch serves B");
+        if reach == BServedAfter {
+            until_swarms(&["720p", "1080p"], &["360p"]).await;
+        } else {
+            until_swarms(&["720p", "360p", "1080p"], &[]).await;
+        }
+
+        // The seed task's check of A sees each deletion.
+        match reach {
+            CoversB => {
+                delete(now - 10).await;
+                until_state(&node, &a, &VideoState::Deleted).await;
+            }
+            BetweenThenLater => {
+                delete(now - 30).await;
+                until_state(&node, &a, &VideoState::Deleted).await;
+                until_swarms(&["720p", "1080p"], &["360p"]).await;
+                // And so they stay: the seed task's check goes on, and sees no later deletion.
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                until_swarms(&["720p", "1080p"], &["360p"]).await;
+                delete(now - 10).await;
+            }
+            BServedAfter => delete(now - 10).await,
+            WatchAlone => unreachable!(),
+        }
+        until_swarms(&[], &["720p", "360p", "1080p"]).await;
+        relays.shutdown().await;
+        node.shutdown().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

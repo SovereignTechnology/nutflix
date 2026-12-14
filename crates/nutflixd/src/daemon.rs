@@ -65,6 +65,7 @@ use nostr_sdk::prelude::Keys;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+use crate::web_swarms::WebSwarms;
 use crate::{Error, Result};
 
 /// How often a missing manifest or an unfetched video is retried.
@@ -347,8 +348,10 @@ struct Shared {
     tracker_public_url: Option<String>,
     /// The STUN address announced as a `stun` beacon endpoint.
     stun_public: Option<SocketAddr>,
-    /// Renditions the bridge serves, by `a` tag, for the `webrtc` beacon endpoint.
-    bridged: Mutex<BTreeMap<String, Vec<String>>>,
+    /// The tracker's swarms and the bridge's, by revision: what each revision registered, and
+    /// what its deletion withdraws. The renditions the bridge joined for a revision are its
+    /// `webrtc` beacon endpoint's.
+    web: WebSwarms,
     /// The only renditions held, by `a` tag ([`Config::renditions`]).
     renditions: BTreeMap<String, Vec<String>>,
     /// This node's own pubkey: its own beacons and envelopes are never learned.
@@ -368,9 +371,9 @@ enum Checker {
     /// Its seed, fetch or pull task, from when that task's own check starts, for as long as the
     /// daemon runs.
     Task,
-    /// A watch that admitted a revision of it to the mesh with no such check running (no seed,
-    /// fetch or pull task for it, `seed_watched` off, or no key; or one not checking yet): until
-    /// the mesh serves no revision of it, or that task's check starts.
+    /// A watch that admitted a revision of it to the mesh or the embedded tracker with no such
+    /// check running (no seed, fetch or pull task for it, `seed_watched` off, or no key; or one
+    /// not checking yet): until neither serves a revision of it, or that task's check starts.
     Watch,
 }
 
@@ -447,7 +450,8 @@ impl Shared {
     /// Open `manifest`'s browser-mesh swarms on the embedded tracker, from its hash list in
     /// the store (verified against the manifest again here). The tracker admits every
     /// rendition's swarm (NFX-10 §1: those of a hash list it holds); with a bridge, it also
-    /// joins those of the renditions held (`only`; every one when `None`).
+    /// joins those of the renditions held (`only`; every one when `None`). Like the mesh, neither
+    /// takes a revision a deletion already withdrew ([`WebSwarms::admit`]).
     async fn admit_swarms(&self, manifest: &Verified<Manifest>, only: Option<&[String]>) {
         if self.tracker.is_none() && self.mesh.is_none() {
             return;
@@ -459,15 +463,10 @@ impl Shared {
             return;
         };
         if let Some(tracker) = &self.tracker {
-            let _ = tracker.admit(&list);
-            if let Some(bridge) = &self.bridge
-                && let Ok(renditions) = bridge.serve(&list, &*self.store, only).await
-            {
-                self.bridged
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(manifest.a_tag(), renditions);
-            }
+            let bridge = self.bridge.as_deref();
+            self.web
+                .admit(tracker, bridge, &*self.store, manifest, &list, only)
+                .await;
         }
         // The mesh joins the rooms of the renditions held, as the bridge their swarms, and
         // counts the STUN servers the video's beacons name (NFX-10 §1). Beside a stream room
@@ -491,52 +490,58 @@ impl Shared {
     /// the deletion and admitted after it included), and needs no hash list for it: their rooms
     /// and files go even when the list can no longer be read or verified, and in one step, so no
     /// request is answered from the files without the segments or the segments without the files.
+    /// The tracker and the bridge withdraw the same revisions, up to the same date, the same way:
+    /// a swarm goes once no revision left registered it ([`WebSwarms::withdraw`]).
     async fn forget_swarms(&self, manifest: &Verified<Manifest>, deleted_at: u64) {
         if let Some(mesh) = &self.mesh {
             let _ = mesh.forget(manifest, deleted_at).await;
         }
-        let Ok(bytes) = self.store.get(&manifest.root_hex()) else {
-            return;
-        };
-        let Ok(list) = HashList::verify_for(&bytes, manifest) else {
-            return;
-        };
         if let Some(tracker) = &self.tracker {
-            if let Some(bridge) = &self.bridge {
-                let _ = bridge.forget(&list).await;
-                self.bridged
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .remove(&manifest.a_tag());
-            }
-            let _ = tracker.forget(&list);
+            // Never earlier than the manifest's own date, as the mesh's.
+            let cutoff = deleted_at.max(manifest.created_at);
+            let bridge = self.bridge.as_deref();
+            self.web
+                .withdraw(tracker, bridge, &*self.store, &manifest.a_tag(), cutoff)
+                .await;
+        }
+    }
+
+    /// Whether a revision of `a` (a manifest address) is served in the mesh, or has a swarm on
+    /// the embedded tracker.
+    async fn serves(&self, a: &str) -> bool {
+        if self.web.serves(a) {
+            return true;
+        }
+        match &self.mesh {
+            Some(mesh) => mesh.serves(a).await,
+            None => false,
         }
     }
 
     /// A deletion dated `cutoff` withdrew `manifest` and every revision of its address up to then
     /// (NFX-02 §6), and this video is announced no more. A revision published after it, which a
-    /// watch serves in the mesh, stays served until a later deletion covers it, and nothing else
-    /// checks for one: the address's task checks it ([`Checker::Task`]), so a watch starts no
-    /// check of its own. So the check goes on, asking the relays only while the mesh serves a
-    /// revision of the address, and each later deletion withdraws what it covers. A deletion that
-    /// covers a later revision covers `manifest` too, so asking for `manifest`'s finds it. The
-    /// task's check never ends while the daemon runs: a watch may serve a later revision at any
-    /// time.
+    /// watch serves in the mesh or on the tracker, stays served until a later deletion covers it,
+    /// and nothing else checks for one: the address's task checks it ([`Checker::Task`]), so a
+    /// watch starts no check of its own. So the check goes on, asking the relays only while a
+    /// revision of the address is served ([`Shared::serves`]), and each later deletion withdraws
+    /// what it covers. A deletion that covers a later revision covers `manifest` too, so asking for
+    /// `manifest`'s finds it. The task's check never ends while the daemon runs: a watch may serve
+    /// a later revision at any time.
     ///
     /// A watch's check ([`Checker::Watch`], [`Daemon::watch`], from `cutoff` 0) is the same, but
-    /// it ends once the mesh serves no revision of the address, and the next watch that admits
-    /// one starts another; and it ends once the address's task starts checking. Without a mesh
-    /// it does nothing.
+    /// it ends once no revision of the address is served, and the next watch that admits one
+    /// starts another; and it ends once the address's task starts checking. With neither a mesh
+    /// nor a tracker it does nothing.
     async fn keep_withdrawing(&self, manifest: &Verified<Manifest>, mut cutoff: u64, by: Checker) {
-        let Some(mesh) = &self.mesh else {
+        if !self.withdraws() {
             return;
-        };
+        }
         let a = manifest.a_tag();
         let mut check = tokio::time::interval(self.deletion_check_every);
         loop {
             check.tick().await;
-            let served = mesh.serves(&a).await;
-            if by == Checker::Watch && !self.watch_check_goes_on(mesh, &a, served).await {
+            let served = self.serves(&a).await;
+            if by == Checker::Watch && !self.watch_check_goes_on(&a, served).await {
                 return;
             }
             if !served {
@@ -551,11 +556,17 @@ impl Shared {
         }
     }
 
-    /// Whether a watch's check of `a`'s deletions goes on, `served` whether the mesh serves a
-    /// revision of `a` now: not once `a`'s task checks them, nor once nothing of `a` is served.
-    /// Before it ends for the latter, it lets `a` go and looks once more: a watch that admitted a
-    /// revision meanwhile found `a` checked, and started no check.
-    async fn watch_check_goes_on(&self, mesh: &Mesh, a: &str, served: bool) -> bool {
+    /// Whether a deletion withdraws anything here: the mesh's rooms and files, or the tracker's
+    /// swarms and the bridge's.
+    fn withdraws(&self) -> bool {
+        self.mesh.is_some() || self.tracker.is_some()
+    }
+
+    /// Whether a watch's check of `a`'s deletions goes on, `served` whether a revision of `a` is
+    /// served now ([`Shared::serves`]): not once `a`'s task checks them, nor once nothing of `a` is
+    /// served. Before it ends for the latter, it lets `a` go and looks once more: a watch that
+    /// admitted a revision meanwhile found `a` checked, and started no check.
+    async fn watch_check_goes_on(&self, a: &str, served: bool) -> bool {
         {
             let mut checks = self
                 .deletion_checks
@@ -569,7 +580,7 @@ impl Shared {
             }
             checks.remove(a);
         }
-        mesh.serves(a).await && self.start_check(a, Checker::Watch)
+        self.serves(a).await && self.start_check(a, Checker::Watch)
     }
 
     /// Note that `by` checks `a`'s deletions: a task's check replaces a watch's (which ends at its
@@ -981,15 +992,11 @@ impl Shared {
         }
         if let Some(url) = &self.tracker_public_url
             && self.bridge.as_ref().is_some_and(|b| b.is_running())
-            && let Some(renditions) = self
-                .bridged
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get(&manifest.a_tag())
+            && let Some(renditions) = self.web.bridged(manifest)
         {
             endpoints.push(Endpoint::Webrtc {
                 tracker_urls: vec![url.clone()],
-                renditions: renditions.clone(),
+                renditions,
             });
         }
         if let Some(addr) = self.stun_public {
@@ -1474,7 +1481,7 @@ impl Daemon {
             mesh,
             tracker_public_url: cfg.tracker_public_url.clone(),
             stun_public,
-            bridged: Mutex::new(BTreeMap::new()),
+            web: WebSwarms::default(),
             renditions: cfg.renditions.clone(),
             lookup: lookup.clone(),
             share,
@@ -1687,10 +1694,10 @@ impl Daemon {
                 shared.set(a, VideoState::Serving);
             }
         }
-        // What it admitted to the mesh has its deletions checked (NFX-02 §6): by the address's
-        // seed, fetch or pull task once that task's check runs; until then, or with no such
-        // task, by a check of the watch's own. One per address.
-        if shared.mesh.is_some() && shared.start_check(a, Checker::Watch) {
+        // What it admitted to the mesh or the tracker has its deletions checked (NFX-02 §6): by
+        // the address's seed, fetch or pull task once that task's check runs; until then, or with
+        // no such task, by a check of the watch's own. One per address.
+        if shared.withdraws() && shared.start_check(a, Checker::Watch) {
             let (shared, manifest) = (shared.clone(), manifest.clone());
             self.spawn(async move {
                 shared.keep_withdrawing(&manifest, 0, Checker::Watch).await;
