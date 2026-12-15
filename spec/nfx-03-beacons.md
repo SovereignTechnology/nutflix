@@ -171,6 +171,14 @@ edit in this spec is ever required to grow the relay set.
     keep room for **15**. Within the bound neither pushes the other out: a flood of asks
     leaves the beacons at least 15 a minute, and a large catalog leaves the tells their 10.
 
+  **What a beacon on general relays promises.** Which general relays a seeder publishes to is
+  its own choice (this section says only that it MAY), and a client reads beacons from the
+  general relays it reads its catalog from (§5). So such a beacon reaches a client only when
+  the two share a relay. The path a client always reads is the scoped relays; a beacon on
+  general relays is a second path that improves the odds when the scoped relays are
+  unreachable, and is not a guarantee. (NFX-04 §4 has manifests mirrored to the relays
+  clients read by default; beacons carry no such rule.)
+
   **Back-off, on every relay, scoped or general.** A `rate-limited:` or `blocked:` answer
   (NIP-01 `OK` false) to a beacon or to a tell pauses the seeder's beacons and tells to
   that relay alike: for 1 minute from the answer, and each such answer after a pause
@@ -253,7 +261,7 @@ edit in this spec is ever required to grow the relay set.
   on any relay, scoped or general, pauses beacons and tells alike on a `rate-limited:` or
   `blocked:` answer, 1 minute doubling to 30, until the relay accepts again; the "split by
   churn" rule, under which beacons lived only on NFX-04 relays, is gone, and a note says
-  what a general relay does not check. §5 step 1: a client SHOULD also read beacons from
+  what a general relay does not check, and what a beacon there promises. §5 step 1: a client SHOULD also read beacons from
   the general relays it reads its catalog from, and merges by §2. Why: on 2026-11-26 the
   network's one scoped relay was unreachable for 45 minutes and no client found any seeder.
   No artifact, schema or vector changes; a seeder that publishes to scoped relays only, and
