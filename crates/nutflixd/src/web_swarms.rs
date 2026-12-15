@@ -108,13 +108,21 @@ impl WebSwarms {
     }
 
     /// The renditions whose swarms the bridge joined for `manifest`, this revision (the `webrtc`
-    /// beacon endpoint's): `None` when it joined none for it, or the bridge refused.
+    /// beacon endpoint's): `None` when it joined none for it, or the bridge refused. Never
+    /// empty: an endpoint with no `renditions` names every one (NFX-03 §4).
     pub(crate) fn bridged(&self, manifest: &Manifest) -> Option<Vec<String>> {
         let registry = self.registry();
         let r = registry.revisions.iter().find(|r| r.is(manifest))?;
         r.bridged
             .as_ref()
-            .map(|b| b.iter().map(|(id, _)| id.clone()).collect())
+            .map(|b| b.iter().map(|j| j.id.clone()).collect::<Vec<_>>())
+            .filter(|ids| !ids.is_empty())
+    }
+
+    /// Hold the turn: an admission or a withdrawal waits until the guard is dropped.
+    #[cfg(test)]
+    pub(crate) async fn hold_turn(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.turn.lock().await
     }
 }
 
@@ -124,9 +132,10 @@ struct Registry {
     /// By manifest address, the latest date up to which a deletion withdrew its revisions: one
     /// dated then or before is not registered again.
     withdrawn: BTreeMap<String, u64>,
-    /// In the order they were last admitted: the bridge serves a swarm with the segments of the
-    /// last revision that joined it.
+    /// In the order they were last admitted.
     revisions: Vec<Registered>,
+    /// Admissions in which the bridge joined a swarm, counted: what [`Joined::at`] counts.
+    joins: u64,
 }
 
 /// A revision and its swarms.
@@ -135,8 +144,21 @@ struct Registered {
     manifest: Manifest,
     /// The tracker infohash of every rendition of its hash list: the tracker admits them all.
     tracked: Vec<String>,
-    /// The renditions whose swarms the bridge joined for it, each with its tracker infohash.
-    bridged: Option<Vec<(String, String)>>,
+    /// The swarms the bridge joined for it.
+    bridged: Option<Vec<Joined>>,
+}
+
+/// A swarm the bridge joined for a revision.
+struct Joined {
+    /// Its rendition id.
+    id: String,
+    /// Its tracker infohash.
+    h: String,
+    /// When the bridge last joined it with this revision's segments ([`Registry::joins`]): the
+    /// bridge serves a swarm with the segments of the revision that joined it last, its owner.
+    /// An admission again in which the bridge did not join it (its playlist unreadable then)
+    /// leaves this as it was: the bridge still serves whichever revision's segments it did.
+    at: u64,
 }
 
 impl Registered {
@@ -147,12 +169,8 @@ impl Registered {
             && self.manifest.root == m.root
     }
 
-    fn bridges(&self, h: &str) -> Option<&str> {
-        self.bridged
-            .iter()
-            .flatten()
-            .find(|(_, ih)| ih == h)
-            .map(|(id, _)| id.as_str())
+    fn bridges(&self, h: &str) -> Option<&Joined> {
+        self.bridged.iter().flatten().find(|j| j.h == h)
     }
 }
 
@@ -184,23 +202,24 @@ impl Registry {
     }
 
     /// `m` was admitted from its hash list `list`, and the bridge joined the swarms of the
-    /// renditions `bridged`. Admitted again, it moves to the end, and keeps the swarms the bridge
-    /// joined for it before: the bridge is still in them.
+    /// renditions `bridged` now, with its segments: `m` owns them. Admitted again, it moves to the
+    /// end, and keeps the swarms the bridge joined for it before: the bridge is still in them. Of
+    /// those it did not join now, it owns only the ones it owned already: another revision's
+    /// segments may be what the bridge serves there.
     fn register(&mut self, m: &Manifest, list: &HashList, bridged: Option<Vec<String>>) {
         let ih = |id: &str| m.addr.web_tracker_infohash(id);
-        let mut bridged: Option<Vec<(String, String)>> = bridged.map(|ids| {
+        self.joins += 1;
+        let at = self.joins;
+        let mut bridged: Option<Vec<Joined>> = bridged.map(|ids| {
             ids.into_iter()
-                .map(|id| {
-                    let h = ih(&id);
-                    (id, h)
-                })
+                .map(|id| Joined { h: ih(&id), id, at })
                 .collect()
         });
         if let Some(i) = self.revisions.iter().position(|r| r.is(m)) {
-            for swarm in self.revisions.remove(i).bridged.into_iter().flatten() {
+            for before in self.revisions.remove(i).bridged.into_iter().flatten() {
                 let b = bridged.get_or_insert_with(Vec::new);
-                if !b.contains(&swarm) {
-                    b.push(swarm);
+                if !b.iter().any(|j| j.h == before.h) {
+                    b.push(before);
                 }
             }
         }
@@ -230,17 +249,19 @@ impl Registry {
                     w.refuse.push(h.clone());
                 }
             }
-            for (_, h) in r.bridged.iter().flatten() {
+            for Joined { h, .. } in r.bridged.iter().flatten() {
                 if w.leave.contains(h) {
                     continue;
                 }
-                // The bridge serves the swarm with the segments of the last revision that joined
-                // it, the owner. An owner left, or one whose hash list is the heir's, stays.
+                // The bridge serves the swarm with the segments of the revision that joined it
+                // last, the owner. An owner left, or one whose hash list is the heir's, stays.
                 let last = |left: bool| {
                     self.revisions
                         .iter()
-                        .rev()
-                        .find(|k| !(left && gone(k)) && k.bridges(h).is_some())
+                        .filter(|k| !(left && gone(k)))
+                        .filter_map(|k| k.bridges(h).map(|j| (j.at, k)))
+                        .max_by_key(|(at, _)| *at)
+                        .map(|(_, k)| k)
                 };
                 let (Some(owner), heir) = (last(false), last(true)) else {
                     continue;
@@ -250,9 +271,9 @@ impl Registry {
                 }
                 w.leave.push(h.clone());
                 if let Some(heir) = heir
-                    && let Some(id) = heir.bridges(h)
+                    && let Some(j) = heir.bridges(h)
                 {
-                    let swarm = (id.to_owned(), h.clone());
+                    let swarm = (j.id.clone(), h.clone());
                     match w.rejoin.iter_mut().find(|x| heir.is(&x.manifest)) {
                         Some(x) => x.swarms.push(swarm),
                         None => w.rejoin.push(Heir {
@@ -271,14 +292,14 @@ impl Registry {
     fn unbridge(&mut self, hashes: &[String]) {
         for r in &mut self.revisions {
             if let Some(b) = &mut r.bridged {
-                b.retain(|(_, h)| !hashes.contains(h));
+                b.retain(|j| !hashes.contains(&j.h));
             }
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -307,7 +328,7 @@ mod tests {
 
     /// `author`'s revision dated `at` of a video in renditions `ids`, its hash list and every
     /// playlist in `store`: segments that `salt` makes its own, a different hash list.
-    fn revision(
+    pub(crate) fn revision(
         store: &FsStore,
         author: &str,
         at: u64,
@@ -511,6 +532,48 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Two creators' videos of one video-id share 720p's swarm (NFX-10 §2): A is admitted, then
+    /// C, so the bridge serves C's segments there. A admitted again, with the bridge joining no
+    /// swarm for it (its playlist unreadable then, or the bridge refusing), is still in that swarm
+    /// but owns it no more than before: C's deletion leaves it and joins it again with A's
+    /// segments. A admitted again with the bridge joining 720p owns it: C's deletion touches
+    /// nothing.
+    #[test]
+    fn a_repeat_the_bridge_did_not_join_takes_over_no_swarm() {
+        let (dir, store) = store("repeat");
+        let (a, la) = revision(&store, &creator('a'), 100, &["720p"], "a");
+        let (c, lc) = revision(&store, &creator('c'), 100, &["720p"], "c");
+        for joined in [Some(vec![]), None] {
+            let mut r = Registry::default();
+            register(&mut r, &a, &la);
+            register(&mut r, &c, &lc);
+            r.register(&a, &la, joined.clone());
+            assert!(r.revisions.last().unwrap().is(&a), "A admitted last");
+            assert_eq!(
+                r.withdraw(&c.a_tag(), 100),
+                Withdrawal {
+                    refuse: vec![],
+                    leave: vec![ih("720p")],
+                    rejoin: vec![Heir {
+                        manifest: a.clone(),
+                        swarms: vec![("720p".into(), ih("720p"))],
+                    }],
+                },
+                "{joined:?}: C's segments are what the bridge serves there"
+            );
+        }
+        let mut r = Registry::default();
+        register(&mut r, &a, &la);
+        register(&mut r, &c, &lc);
+        register(&mut r, &a, &la);
+        assert_eq!(
+            r.withdraw(&c.a_tag(), 100),
+            Withdrawal::default(),
+            "A's segments are what the bridge serves there"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     async fn until(what: &str, ok: impl Fn() -> bool) {
         tokio::time::timeout(Duration::from_secs(10), async {
             while !ok() {
@@ -576,6 +639,42 @@ mod tests {
         })
         .await;
         assert!(!web.serves(&addr));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The same with a real tracker and bridge: A, then C, in 720p's swarm. A's playlist gone
+    /// from the store, A admitted again: the bridge joins nothing for it, and still serves C's
+    /// segments there. C's deletion makes the bridge leave the swarm, and A's segments cannot be
+    /// joined again (no playlist), so it stays left: C's are no longer served. The tracker still
+    /// admits the swarm, which A's hash list names.
+    #[tokio::test]
+    async fn a_withdrawn_revision_s_segments_are_not_left_after_a_repeat_the_bridge_skipped() {
+        let (dir, store) = store("repeat-io");
+        let (a, la) = revision(&store, &creator('a'), 100, &["720p"], "a");
+        let (c, lc) = revision(&store, &creator('c'), 100, &["720p"], "c");
+        let tracker = Arc::new(Tracker::new());
+        let bridge = Bridge::start(&tracker, store.clone(), "127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let web = WebSwarms::default();
+        let h = ih("720p");
+        web.admit(&tracker, Some(&bridge), &*store, &a, &la, None)
+            .await;
+        web.admit(&tracker, Some(&bridge), &*store, &c, &lc, None)
+            .await;
+        until("720p open", || tracker.admits(&h) && tracker.peers(&h) == 1).await;
+        let playlist = &la.files.iter().find(|f| f.name == "720p.m3u8").unwrap();
+        store.remove(&playlist.sha256).unwrap();
+        web.admit(&tracker, Some(&bridge), &*store, &a, &la, None)
+            .await;
+        assert_eq!(web.bridged(&a), Some(vec!["720p".into()]), "still in it");
+
+        web.withdraw(&tracker, Some(&bridge), &*store, &c.a_tag(), 100)
+            .await;
+        until("the bridge left 720p", || tracker.peers(&h) == 0).await;
+        assert!(tracker.admits(&h), "A's hash list names it");
+        assert_eq!(web.bridged(&a), None, "the bridge is in no swarm for A");
+        assert!(web.serves(&a.a_tag()) && !web.serves(&c.a_tag()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

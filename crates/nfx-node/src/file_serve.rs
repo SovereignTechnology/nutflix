@@ -95,29 +95,39 @@ impl VideoFiles {
         }
     }
 
-    /// Whether `sha` may be served on a channel of this video: one of its hash lists, or a
-    /// file one of them names with a role other than `segment`.
-    pub(crate) fn servable(&self, sha: &str) -> bool {
-        self.lists.contains_key(sha)
-            || self.lists.values().any(|l| {
-                l.files
-                    .iter()
-                    .any(|f| f.role != Role::Segment && f.sha256 == sha)
+    /// The roots of its hash lists that name `sha`: the list itself, or one that names it as a
+    /// file with a role other than `segment`.
+    fn naming<'a>(&'a self, sha: &'a str) -> impl Iterator<Item = &'a String> + 'a {
+        self.lists
+            .iter()
+            .filter(move |(root, l)| {
+                root.as_str() == sha
+                    || l.files
+                        .iter()
+                        .any(|f| f.role != Role::Segment && f.sha256 == sha)
             })
+            .map(|(root, _)| root)
+    }
+
+    /// Whether `sha` may be served on a channel of this video: one of its hash lists, or a
+    /// file one of them names with a role other than `segment`, whether the store holds them or
+    /// not.
+    #[cfg(test)]
+    pub(crate) fn servable(&self, sha: &str) -> bool {
+        self.naming(sha).next().is_some()
     }
 
     /// Whether a `get` of `sha` is answered with the file now: the store holds it, and a hash
-    /// list that names it ([`VideoFiles::servable`]) is still held, verified when it was served
-    /// (NFX-10 §6.10). One such list is enough: a file two lists name stays served while the
-    /// store holds either.
+    /// list that names it is still held, verified when it was served (NFX-10 §6.10). One such
+    /// list is enough: a file two lists name stays served while the store holds either.
     pub(crate) fn serves(&self, sha: &str, store: &dyn ContentStore) -> bool {
-        self.lists.iter().any(|(root, l)| {
-            (root == sha
-                || l.files
-                    .iter()
-                    .any(|f| f.role != Role::Segment && f.sha256 == sha))
-                && store.has(root)
-        }) && store.has(sha)
+        self.named_by_held(sha, store) && store.has(sha)
+    }
+
+    /// Whether a hash list that names `sha` is still held: what keeps an answer under way going
+    /// ([`FileChan::withdraw`]), whose bytes are read already.
+    pub(crate) fn named_by_held(&self, sha: &str, store: &dyn ContentStore) -> bool {
+        self.naming(sha).any(|root| store.has(root))
     }
 
     /// The answer to `list` for `root`: `None` when the video has no such hash list or the
@@ -312,7 +322,7 @@ pub(crate) struct FileChan {
     answering: BTreeMap<u32, String>,
     /// The `list` answers queued and not yet written, by request, each with its hash list's root,
     /// until written or cancelled: [`FileChan::withdraw`] answers them again from what the channel
-    /// serves now, a `missing` it queued for a list withdrawn included.
+    /// serves now, a `missing` for a list not served when asked, or withdrawn since, included.
     listing: BTreeMap<u32, String>,
     /// Messages ready to write, each with the request it answers (`None`: our `hello`). Taken
     /// off with [`FileChan::pop_sent`] once written.
@@ -453,13 +463,13 @@ impl FileChan {
             }
             Asked::List(root) => {
                 let root = hex::encode(root);
-                match files.have(&root, store) {
-                    Some(have) => {
-                        self.answer(req, &Message::Have { req, have });
-                        self.listing.insert(req, root);
-                    }
-                    None => self.answer(req, &Message::Missing { req }),
-                }
+                let answer = match files.have(&root, store) {
+                    Some(have) => Message::Have { req, have },
+                    None => Message::Missing { req },
+                };
+                self.answer(req, &answer);
+                // Either answer, until written: a list served by then is answered `have`.
+                self.listing.insert(req, root);
             }
             // The beacons bit is not set: a peer that asks anyway gets `missing`.
             Asked::Beacons => self.answer(req, &Message::Missing { req }),
@@ -484,12 +494,13 @@ impl FileChan {
     }
 
     /// What the channel serves now is `files`: each file answer under way, its `data` queued
-    /// or partly written, for a file `files` no longer names (its revision was withdrawn,
-    /// NFX-02 §6) ends at once. Its `data` not yet written is dropped and the request is answered
-    /// `missing` ("it will not serve it", NFX-10 §6.10), which ends the request for both sides;
-    /// the requester discards the bytes it had, and a send already counted stays counted on
-    /// both. The channel stays open, and the answers for files still named go on as they were.
-    /// Bytes already in the transport cannot be called back.
+    /// or partly written, for a file no hash list of `files` that `store` still holds names (its
+    /// revision was withdrawn, NFX-02 §6, or the store lost the last list that named it) ends at
+    /// once. Its `data` not yet written is dropped and the request is answered `missing` ("it
+    /// will not serve it", NFX-10 §6.10), which ends the request for both sides; the requester
+    /// discards the bytes it had, and a send already counted stays counted on both. The channel
+    /// stays open, and the answers for files a held list still names go on as they were. Bytes
+    /// already in the transport cannot be called back.
     ///
     /// A `list` answer queued and not yet written is answered again from `files` and `store`, as
     /// a `list` asked now would be: `missing` for a hash list no longer served, so no `have` goes
@@ -500,7 +511,7 @@ impl FileChan {
         let gone: Vec<u32> = self
             .answering
             .iter()
-            .filter(|(_, sha)| !files.servable(sha))
+            .filter(|(_, sha)| !files.named_by_held(sha, store))
             .map(|(req, _)| *req)
             .collect();
         for req in gone {
@@ -1940,6 +1951,79 @@ mod tests {
             missing(4),
             "gone by its turn"
         );
+    }
+
+    #[test]
+    fn an_answer_under_way_ends_once_no_held_hash_list_names_its_file() {
+        // An answer under way goes on while the store holds a hash list that names its file,
+        // whichever, and ends `missing` once it holds none (NFX-10 §6.10), though what the
+        // channel serves still names the file and the store still holds the file itself.
+        let x = fixture();
+        let now = Instant::now();
+        // Another hash list of the video that names the big file, held too.
+        let list: HashList = serde_json::from_value(serde_json::json!({
+            "v": 1,
+            "video": "nfx:mainnet:1:salt-flats-dusk",
+            "files": [{"name": "t.jpg", "role": "thumb", "sha256": x.big_sha, "size": x.big.len()}],
+            "renditions": [],
+        }))
+        .unwrap();
+        let other_root = x.store.put(&serde_json::to_vec(&list).unwrap()).unwrap();
+        let mut files = x.files.clone();
+        files.insert(other_root.clone(), Arc::new(list));
+        let get = Message::Get {
+            req: 1,
+            sha: sha(&x.big_sha),
+        };
+        let mut f = asked(&files, &x.store, now, &[get]);
+        // The transport takes one message: the first `data` goes, the rest waits.
+        f.refill(
+            fc::MAX_QUEUED - FRAME,
+            usize::MAX,
+            &files,
+            &x.store,
+            &mut |s| x.store.get(s).ok().map(Bytes::from),
+        );
+        assert_eq!(f.out.len(), 1);
+        f.pop_sent();
+        assert!(f.sending.is_some(), "under way");
+        x.store.remove(&x.root).unwrap();
+        f.withdraw(&files, &x.store);
+        assert!(f.sending.is_some(), "the other list still names it");
+        x.store.remove(&other_root).unwrap();
+        assert!(files.servable(&x.big_sha) && x.store.has(&x.big_sha));
+        f.withdraw(&files, &x.store);
+        assert!(f.sending.is_none());
+        let queued: Vec<Vec<u8>> = f.out.iter().map(|(_, b)| b.to_vec()).collect();
+        assert_eq!(queued, [Message::Missing { req: 1 }.encode().unwrap()]);
+        f.pop_sent();
+        assert_eq!(f.book.requests().open_count(), 0);
+    }
+
+    #[test]
+    fn a_list_answered_missing_is_answered_have_if_served_before_it_is_written() {
+        // A `list` asked before its hash list is served is answered `missing`. Served before
+        // that is written, it goes out as the `have` a `list` asked now gets, in its place:
+        // one answer, as for one first answered `have`.
+        let x = fixture();
+        let now = Instant::now();
+        let ask = Message::List {
+            req: 1,
+            root: sha(&x.root),
+        };
+        let mut f = asked(&VideoFiles::default(), &x.store, now, &[ask]);
+        let queued =
+            |f: &FileChan| -> Vec<Vec<u8>> { f.out.iter().map(|(_, b)| b.to_vec()).collect() };
+        assert_eq!(queued(&f), [Message::Missing { req: 1 }.encode().unwrap()]);
+        f.withdraw(&x.files, &x.store);
+        let have = x.files.have(&x.root, &x.store).unwrap();
+        assert_eq!(
+            queued(&f),
+            [Message::Have { req: 1, have }.encode().unwrap()]
+        );
+        f.pop_sent();
+        assert_eq!(f.book.requests().open_count(), 0);
+        assert!(f.listing.is_empty());
     }
 
     #[test]

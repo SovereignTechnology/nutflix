@@ -433,6 +433,26 @@ impl Relays {
             .max())
     }
 
+    /// The `created_at` of the latest valid deletion from `manifest`'s author that names its
+    /// address, whichever revisions it withdraws, or `None` when there is none. It withdraws
+    /// every revision at the address up to its own `created_at` (NFX-02 §6): one older than
+    /// `manifest` withdraws only the revisions before it, which a node may still serve, and
+    /// never `manifest` itself ([`Relays::deleted`] counts only one that withdraws `manifest`).
+    /// Only an actual deletion counts.
+    pub async fn latest_deletion(
+        &self,
+        manifest: &Manifest,
+        timeout: Duration,
+    ) -> Result<Option<u64>> {
+        self.require_connected().await?;
+        let deletions = self.deletions(&[manifest], timeout).await?;
+        Ok(deletions
+            .iter()
+            .filter(|d| d.author == manifest.author && d.addresses.contains(&manifest.addr))
+            .map(|d| d.created_at)
+            .max())
+    }
+
     /// Valid NFX deletions by the authors of `manifests`, naming their addresses.
     async fn deletions(&self, manifests: &[&Manifest], timeout: Duration) -> Result<Vec<Deletion>> {
         let authors = manifests

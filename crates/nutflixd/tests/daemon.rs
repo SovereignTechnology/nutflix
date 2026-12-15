@@ -2849,6 +2849,137 @@ async fn a_deletion_withdraws_tracker_and_bridge_swarms_by_revision() {
     }
 }
 
+/// A deletion withdraws the revisions at its address up to its own `created_at` (NFX-02 §6),
+/// whichever revision the address's check started with. A watch resolves revision A (720p and
+/// 360p) and waits for its hash list. Meanwhile A is deleted and B (720p and 1080p) published,
+/// and a second watch serves B and starts the address's check, with B. Then A's hash list comes
+/// and the first watch admits A: the deletion between the two withdraws A, so A's own swarm and
+/// stream room stay closed, and B stays served on the tracker, the bridge and the mesh until a
+/// later deletion covers it too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_started_with_a_later_revision_withdraws_an_earlier_one_served_after_it() {
+    use nostr_sdk::prelude as ns;
+    let general = ns::LocalRelay::builder().build();
+    general.run().await.unwrap();
+    let general_url = general.url().await.to_string();
+    let creator = Keys::generate();
+    let dir = tmp("deletion-earlier-served-later");
+    let (_, manifest, _) = two_rendition_package(&dir, &creator).await;
+    let a = manifest.a_tag();
+    // B: another hash list at the same address, in the same store.
+    let store = FsStore::open(dir.join("store")).unwrap();
+    let video = manifest.addr.to_string();
+    let specs = [("720p", "1280x720"), ("1080p", "1920x1080")];
+    let list = rendition_list(&store, &video, &specs, "b ");
+    let bytes = list.render();
+    store.put(&bytes).unwrap();
+    let b_manifest = Manifest {
+        root: nfx_proto::sha256(&bytes),
+        segs: list.files.len() as u64,
+        ..(*manifest).clone()
+    };
+    // A's hash list is not in the store yet: a watch of A waits for it.
+    let a_list = store.get(&manifest.root_hex()).unwrap();
+    store.remove(&manifest.root_hex()).unwrap();
+    let node = Daemon::start(Config {
+        store: dir.join("store"),
+        namespaces: vec![manifest.addr.namespace().clone()],
+        internal_origin: true,
+        embed_relay: Some("127.0.0.1:0".parse().unwrap()),
+        embed_tracker: Some("127.0.0.1:0".parse().unwrap()),
+        bridge: Some("127.0.0.1:0".parse().unwrap()),
+        mesh_relays: vec![general_url.clone()],
+        mesh_bind: Some("127.0.0.1:0".parse().unwrap()),
+        no_portmapper: true,
+        deletion_check_every: Some(Duration::from_millis(500)),
+        ..Config::default()
+    })
+    .await
+    .unwrap();
+    let relays = Relays::connect(
+        std::slice::from_ref(node.relay_url.as_ref().unwrap()),
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+    let delete = |at: u64| {
+        let (relays, creator, a) = (&relays, &creator, &a);
+        async move {
+            let del = nfx_node::nostr::sign_deletion(creator, std::slice::from_ref(a), at)
+                .await
+                .unwrap();
+            relays.publish(&del).await.unwrap();
+        }
+    };
+    // A swarm is open when the tracker admits it and the bridge is in it, and closed when
+    // neither: the bridge is its only peer.
+    let tracker = node.tracker().unwrap();
+    let swarm = |id: &str| {
+        let h = manifest.addr.web_tracker_infohash(id);
+        (tracker.admits(&h), tracker.peers(&h))
+    };
+    let until_swarms = |open: &'static [&'static str], closed: &'static [&'static str]| {
+        let swarm = &swarm;
+        async move {
+            tokio::time::timeout(WAIT, async {
+                while !(open.iter().all(|id| swarm(id) == (true, 1))
+                    && closed.iter().all(|id| swarm(id) == (false, 0)))
+                {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                let seen: Vec<_> = ["720p", "360p", "1080p"].map(|id| (id, swarm(id))).into();
+                panic!("want {open:?} open and {closed:?} closed: {seen:?}")
+            });
+        }
+    };
+    let b_only = |s: &nfx_node::mesh::MeshStatus| s.rooms == 2 && s.video_rooms == 1;
+    let now = unix_now();
+
+    // Revision A: the first watch resolves it, then waits for its hash list.
+    let (ev, _) = sign_manifest(&creator, &manifest, now - 40).await.unwrap();
+    relays.publish(&ev).await.unwrap();
+    let first = node.watch(&a, WAIT);
+    tokio::pin!(first);
+    tokio::select! {
+        r = &mut first => panic!("A held with no hash list: {r:?}"),
+        () = tokio::time::sleep(Duration::from_secs(3)) => {}
+    }
+
+    // A deleted, B published: the second watch serves B, and its check starts with B.
+    delete(now - 30).await;
+    let (ev, b) = sign_manifest(&creator, &b_manifest, now - 20)
+        .await
+        .unwrap();
+    relays.publish(&ev).await.unwrap();
+    let watched = node.watch(&a, WAIT).await.unwrap();
+    assert_eq!(watched.root, b.root, "the second watch serves B");
+    until_swarms(&["720p", "1080p"], &["360p"]).await;
+    until_mesh(&node, b_only).await;
+
+    // A's hash list comes: the first watch admits A, which the deletion withdrew.
+    store.put(&a_list).unwrap();
+    let first = first.await.unwrap();
+    assert_eq!(first.created_at, now - 40, "the first watch admitted A");
+    until_swarms(&["720p", "1080p"], &["360p"]).await;
+    until_mesh(&node, b_only).await;
+    // And so it stays: B's check looks every 0.5 s.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    until_swarms(&["720p", "1080p"], &["360p"]).await;
+    let s = node.mesh_status().unwrap();
+    assert!(b_only(&s), "B's rooms alone: {s:?}");
+
+    // A deletion that covers B withdraws it too.
+    delete(now - 10).await;
+    until_swarms(&[], &["720p", "360p", "1080p"]).await;
+    until_mesh(&node, |s| s.rooms == 0 && s.video_rooms == 0).await;
+    relays.shutdown().await;
+    node.shutdown().await;
+    general.shutdown();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn with_mesh_public_the_mesh_offers_that_address_and_not_the_bound_one() {
     use nostr_sdk::prelude as ns;

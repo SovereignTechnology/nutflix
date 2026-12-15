@@ -238,6 +238,7 @@ async fn readers_honour_deletions_even_on_a_relay_that_keeps_the_manifest() {
         vec![m.clone()]
     );
     assert_eq!(client.deleted(&m, WAIT).await.unwrap(), None);
+    assert_eq!(client.latest_deletion(&m, WAIT).await.unwrap(), None);
 
     // Someone else cannot delete it: not a valid NFX deletion, never counted.
     assert!(
@@ -271,6 +272,12 @@ async fn readers_honour_deletions_even_on_a_relay_that_keeps_the_manifest() {
         vec![back.clone()]
     );
     assert_eq!(client.deleted(&back, WAIT).await.unwrap(), None);
+    // The address's latest deletion is still there, older than this revision: it withdraws
+    // the revisions before it, never this one.
+    assert_eq!(
+        client.latest_deletion(&back, WAIT).await.unwrap(),
+        Some(now - 20)
+    );
     client.shutdown().await;
     relay.shutdown();
 }

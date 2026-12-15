@@ -2431,6 +2431,113 @@ async fn a_withdrawn_revision_s_file_answer_under_way_ends_missing() {
     assert!(!s.links[0].conn.dead);
 }
 
+/// The store loses a served hash list (NFX-10 §6.10: a server serves only files of a hash list
+/// it holds): at the next refresh, a file answer under way for a file only that list names ends
+/// with `missing`, though no rendition's count changed; the answer for a file a list still held
+/// names goes on.
+#[tokio::test]
+async fn a_hash_list_the_store_lost_ends_the_answers_under_way_at_the_next_refresh() {
+    use bytes::Bytes;
+    use nfx_proto::file_channel::{self as fc, Message};
+    use str0m::channel::ChannelConfig;
+    let (hi, _) = peers();
+    let mut s = state(16).await;
+    let store = s.uploader.store.clone();
+    feed(&mut s, &hi[0].connect(&room(), unix_now()).unwrap());
+    let (root_a, list_a, _) = stored_list(&*store, "a", &[]);
+    let (root_b, list_b, _) = stored_list(&*store, "b", &[]);
+    for (r, list) in [
+        (rev(&owner(), 100, &root_a), list_a.clone()),
+        (rev(&owner(), 200, &root_b), list_b.clone()),
+    ] {
+        s.control(Control::ServeFiles { revision: r, list }).await;
+    }
+    let init = |l: &Arc<nfx_proto::hashlist::HashList>| {
+        l.files
+            .iter()
+            .find(|f| f.name == "i.mp4")
+            .unwrap()
+            .sha256
+            .clone()
+    };
+    let (init_a, init_b) = (init(&list_a), init(&list_b));
+    let stream = room().pubkey().to_owned();
+    {
+        let State {
+            links,
+            rooms,
+            uploader,
+            ..
+        } = &mut s;
+        let l = &mut links[0];
+        let id = l.conn.rtc.direct_api().create_data_channel(ChannelConfig {
+            label: fc::LABEL.into(),
+            ..Default::default()
+        });
+        let mut f = FileChan::new(id, Instant::now(), 65_536, true);
+        f.out.clear(); // our hello
+        let files = &rooms[&stream].files;
+        let store = &*uploader.store;
+        let raw = |h: &str| {
+            let mut b = [0u8; 32];
+            hex::decode_to_slice(h, &mut b).unwrap();
+            b
+        };
+        for m in [
+            Message::Hello {
+                version: fc::VERSION,
+                flags: 0,
+            },
+            Message::Get {
+                req: 1,
+                sha: raw(&init_a),
+            },
+            Message::Get {
+                req: 2,
+                sha: raw(&init_b),
+            },
+        ] {
+            let read = f.read(
+                &m.encode().unwrap(),
+                files,
+                store,
+                Instant::now(),
+                &mut || true,
+                &mut || true,
+            );
+            assert_eq!(read, crate::file_serve::Verdict::Fine);
+        }
+        // Both answers queued, none written.
+        f.refill(0, usize::MAX, files, store, &mut |h| {
+            store.get(h).ok().map(Bytes::from)
+        });
+        assert_eq!(f.out.len(), 4);
+        l.conn.files = Some(f);
+    }
+
+    // A's hash list goes; its playlist, init and segments stay, so no count changes.
+    store.remove(&root_a).unwrap();
+    s.refresh_haves();
+    let f = s.links[0]
+        .conn
+        .files
+        .as_ref()
+        .expect("the channel stays open");
+    let got: Vec<Message<'_>> = f
+        .out
+        .iter()
+        .map(|(_, b)| Message::decode(b).unwrap())
+        .collect();
+    assert_eq!(got.len(), 3, "{got:?}");
+    assert!(
+        matches!(got[0], Message::Data { req: 2, .. }),
+        "B's init goes on"
+    );
+    assert_eq!(got[1], Message::End { req: 2 });
+    assert_eq!(got[2], Message::Missing { req: 1 }, "A's ends");
+    assert!(!s.links[0].conn.dead);
+}
+
 /// Creators a, b and c share the room's stream room (NFX-10 §2), a's segments served there
 /// last. Forgetting c, which was not serving, leaves a connection's upload of a's segment as it
 /// is. Forgetting a switches the room to b's segments: that upload ends, `Absent` instead of the

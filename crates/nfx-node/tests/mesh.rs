@@ -690,7 +690,7 @@ async fn a_browser_with_only_the_manifest_takes_the_start_up_files_in_the_video_
     );
 
     // Forgotten: it leaves the video room.
-    mesh.forget_files(&v.manifest, v.manifest.created_at)
+    mesh.forget_files(&v.manifest.a_tag(), v.manifest.created_at)
         .await
         .unwrap();
     until(&mesh, "the video room is left", |s| {

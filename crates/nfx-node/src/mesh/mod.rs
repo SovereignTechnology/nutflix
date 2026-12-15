@@ -710,22 +710,23 @@ impl Mesh {
         Ok(ids)
     }
 
-    /// A deletion dated `deleted_at` withdrew `manifest` (its creator deleted it, NFX-02 §6):
-    /// stop serving the start-up files of every revision of its address up to that date (never
-    /// earlier than `manifest`'s own), as [`Mesh::forget_files`] does, and leave their stream
-    /// rooms, a later one served meanwhile that the deletion covers included, and drop their
-    /// connections. Both in one step: no request is answered from the files without the
-    /// segments, or the segments without the files. Serve none of those revisions again, even
-    /// one resolved before the deletion and served after it; and once no revision of it is
-    /// served, stop reading its beacons. It needs no hash list: what each room was joined for
-    /// is kept. A stream room that a revision published after the deletion, or another
-    /// creator's video of its video-id (§2), still needs stays, serving that one's segments (an
-    /// upload of a withdrawn one's segment there ends); and so does that one's video room.
-    pub async fn forget(&self, manifest: &Manifest, deleted_at: u64) -> Result<()> {
+    /// A deletion dated `deleted_at` withdrew the revisions of manifest address `manifest_a`
+    /// (`38504:<creator>:<namespace>:<video-id>`) up to that date (its creator deleted them,
+    /// NFX-02 §6): stop serving their start-up files, as [`Mesh::forget_files`] does, and leave
+    /// their stream rooms and drop their connections. Both in one step: no request is answered
+    /// from the files without the segments, or the segments without the files. Serve none of
+    /// those revisions again, even one resolved before the deletion and served after it; and
+    /// once no revision of it is served, stop reading its beacons. It needs no hash list: what
+    /// each room was joined for is kept. `deleted_at` is the deletion's own date, whichever
+    /// revision's check found it: a revision dated after it is not withdrawn, and a stream room
+    /// that it, or another creator's video of its video-id (§2), still needs stays, serving that
+    /// one's segments (an upload of a withdrawn one's segment there ends); and so does that
+    /// one's video room.
+    pub async fn forget(&self, manifest_a: &str, deleted_at: u64) -> Result<()> {
         self.control
             .send(Control::Forget {
-                manifest_a: manifest.a_tag(),
-                created_at: deleted_at.max(manifest.created_at),
+                manifest_a: manifest_a.to_owned(),
+                created_at: deleted_at,
             })
             .await
             .map_err(|_| NodeError::Transport("the mesh stopped".into()))
@@ -748,19 +749,19 @@ impl Mesh {
             .map_err(|_| NodeError::Transport("the mesh stopped".into()))
     }
 
-    /// A deletion dated `deleted_at` withdrew `manifest` (NFX-02 §6): stop serving the start-up
-    /// files of every revision of its address up to that date (never earlier than `manifest`'s
-    /// own), and serve none of them again; a hash list that a revision published after the
-    /// deletion served with [`Mesh::serve_files`] shares stays served. A file answer under way on
-    /// a file channel for a file no list served there names any more ends with `missing`, and so
-    /// does a `have` not yet written for a list no longer served. Its video room is left once no
-    /// revision of the address is served. The files alone: their stream rooms stay, and are
-    /// admitted as before; [`Mesh::forget`] withdraws the files with the stream rooms.
-    pub async fn forget_files(&self, manifest: &Manifest, deleted_at: u64) -> Result<()> {
+    /// A deletion dated `deleted_at` withdrew the revisions of manifest address `manifest_a` up
+    /// to that date (NFX-02 §6): stop serving their start-up files, and serve none of them
+    /// again; a revision dated after it stays served, and so does a hash list that one served
+    /// with [`Mesh::serve_files`] shares. A file answer under way on a file channel for a file no
+    /// list served there names any more ends with `missing`, and so does a `have` not yet
+    /// written for a list no longer served. Its video room is left once no revision of the
+    /// address is served. The files alone: their stream rooms stay, and are admitted as before;
+    /// [`Mesh::forget`] withdraws the files with the stream rooms.
+    pub async fn forget_files(&self, manifest_a: &str, deleted_at: u64) -> Result<()> {
         self.control
             .send(Control::ForgetFiles {
-                manifest_a: manifest.a_tag(),
-                created_at: deleted_at.max(manifest.created_at),
+                manifest_a: manifest_a.to_owned(),
+                created_at: deleted_at,
             })
             .await
             .map_err(|_| NodeError::Transport("the mesh stopped".into()))
@@ -1044,6 +1045,10 @@ struct Served {
     counted: fc::Have,
     /// The stream room of each rendition a `have` can name (the first 32), by index.
     rooms: Vec<String>,
+    /// Whether the store held the hash list itself at the last count. Once it does not, a file
+    /// only it names is served no more, and an answer under way for one ends
+    /// ([`FileChan::withdraw`]), though no rendition's count changed.
+    list_held: bool,
 }
 
 /// The part of `served`'s last count that this node serves in a stream room: a rendition
@@ -1419,6 +1424,7 @@ impl State {
                     held,
                     counted,
                     rooms,
+                    list_held: self.uploader.store.has(&revision.root),
                 };
                 self.holdings.insert(revision.root.clone(), served);
                 self.files
@@ -2363,14 +2369,17 @@ impl State {
     /// Count again what the store holds of the served hash lists' renditions (the init and the
     /// segments not found yet: [`file_serve::Holdings`]), and give every room the `have` it
     /// answers `list` with now. Here, not when a channel asks: a `list` costs no look per
-    /// segment, however often it comes.
+    /// segment, however often it comes. A hash list the store lost, or holds again, changes
+    /// what the channels serve too: the answers under way are looked at again.
     fn refresh_haves(&mut self) {
         let store = &*self.uploader.store;
         let mut changed = false;
-        for served in self.holdings.values_mut() {
+        for (root, served) in &mut self.holdings {
             let counted = served.held.count(store);
-            changed |= counted != served.counted;
+            let list_held = store.has(root);
+            changed |= counted != served.counted || list_held != served.list_held;
             served.counted = counted;
+            served.list_held = list_held;
         }
         if changed {
             self.refresh_files();
