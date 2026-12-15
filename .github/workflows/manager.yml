@@ -1,0 +1,63 @@
+# The manager window (crates/manager: a workspace and lock of its own) in the image `check`
+# uses: formatting, clippy with and without the `a11y` feature, the tests (egui drawn
+# headless, no display), and its cargo-deny policy for both builds, all by
+# crates/manager/check.sh. Nothing here builds or reads the money crates, so it is a job of
+# its own rather than more minutes in ci.yml's `check`. The lock pins this file with the
+# rest of .github/workflows.
+name: manager
+
+on:
+  push:
+    branches: ['**', '!probe/**']
+    paths:
+      - 'crates/manager/**'
+      - 'crates/nutflixd/src/control/proto.rs'
+      - 'crates/nutflixd/src/control/vectors.json'
+      - '.github/workflows/manager.yml'
+  pull_request:
+    paths:
+      - 'crates/manager/**'
+      - 'crates/nutflixd/src/control/proto.rs'
+      - 'crates/nutflixd/src/control/vectors.json'
+      - '.github/workflows/manager.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: manager-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+  CARGO_DENY_VERSION: "0.20.2"
+  CARGO_DENY_SHA256: "9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f"
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    container:
+      image: rust:1.98.0-bookworm@sha256:82150a52ec202c1b14d7817e14516c392bb7f5cfebd88f1ed531cb37ebd39922
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup component add clippy rustfmt
+          # Retries with backoff, as in ci.yml: release-download 504s turned CI red on 2026-11-09.
+          curl -sSfL --retry 8 --retry-all-errors -o /tmp/deny.tgz "https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+          echo "${CARGO_DENY_SHA256}  /tmp/deny.tgz" | sha256sum -c -
+          tar -xzf /tmp/deny.tgz -C /tmp && install -m 0755 "/tmp/cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl/cargo-deny" /usr/local/bin/
+      - name: check
+        shell: bash
+        run: |
+          git config --system --add safe.directory "$(pwd -P)"
+          crates/manager/check.sh
