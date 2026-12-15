@@ -97,9 +97,9 @@ A seeder that answers lookups:
   rest unverified. It checks that its overall and per-video budgets have room before verifying, and
   charges them only after. It keeps per-asker state only for an ask it answered, in a capped map.
 - **Treats each relay separately.** It remembers an ask by (id, relay) for at least 120 s. It answers
-  on every relay the ask arrives on within 10 s of the first arrival, reusing one signed tell per
-  address class (below) and charging the budgets in the table once, so one relay that swallows tells
-  cannot silence it on the others.
+  on every relay the ask arrives on within 10 s of the first arrival, reusing one signed tell and
+  charging the budgets in the table once, so one relay that swallows tells cannot silence it on the
+  others.
 - **Keeps within each general relay's share** (NFX-03 §7). On a general relay every tell, a reused
   one included, comes out of the seeder's share of that relay, counted over the last minute: at
   most 15 tells, and at most 30 events with its beacons. Its beacons stop at 20, so 10 tells always
@@ -111,14 +111,16 @@ A seeder that answers lookups:
   answer to a beacon does. The pause is 1 minute from the answer, and each such answer after a pause
   doubles it, up to 30 minutes. An event that relay accepts after a pause ends the doubling. An
   answer that arrives during a pause changes nothing, and neither do no answer and other refusals.
-- Embeds its **newest periodic beacon for the relay's address class**. A tell sent to a relay the
-  seeder reaches at a public address embeds a beacon that names only public and configured
-  external addresses; a beacon naming private, shared, loopback, link-local or unique-local
-  addresses goes only in a tell to a relay reached at such an address (NFX-03 §4, decision record
-  0114). When the two beacons differ, it signs a tell for each and never sends a tell made for one
-  class to a relay of the other. A relay whose class is not known is treated as public. It signs a
-  new beacon only if the newest has under 30 s to live, which keeps a tell useful to a viewer whose
-  clock differs from the seeder's by up to 30 s.
+- Embeds its **newest public beacon**: the beacon it sends to relays it reaches at a public
+  address, which names only public and configured external addresses (NFX-03 §4), or one it signs
+  for the tell (next item) and dates no later than the tell. Every tell embeds it, on every relay,
+  one on the seeder's own networks included (decision record 0114, point 4). So no tell carries
+  the beacon for its own networks, which NFX-03 §4 dates a second after the public one: a tell
+  dated `now` (§1.2) in the same second as the public beacon would predate it, which §2 rejects.
+- Signs a new public beacon for a tell unless the newest has **more than 40 s** to live when it
+  signs the tell. A copy of the tell may go out up to 10 s later (above), so every copy leaves
+  with more than 30 s to live, which keeps it unexpired (§2: `now < expiration`) for a viewer
+  whose clock runs up to 30 s ahead of the seeder's, less the time the copy takes to arrive.
 - On an empty budget or share simply does not answer. The periodic beacon covers it.
 
 | Budget | Value |
@@ -281,9 +283,12 @@ asks or not.
 viewer and a seeder need one relay in common. Lookups work on general relays: a tell is sent only
 in reply to an ask, within the budgets of §3 and the seeder's share of each general relay (NFX-03
 §7), and NFX-04 §4 lets beacons, and so tells, which embed one, reach general relays within that
-share. **Which general relays:** the ones the client reads its catalog and beacons from (NFX-04 §4).
-A seeder listens for asks there, and a viewer sends its ask to at most 3 of them (§4). Nothing in
-this document names a relay.
+share. **Which general relays:** a viewer reads its catalog and beacons from some (NFX-04 §4) and
+sends its ask to at most 3 of them (§4); a seeder listens for asks on the relays it publishes
+beacons to and on the general relays it is configured with (§3). Nothing in this document names a
+relay or makes those two sets meet, so, as with a beacon on general relays (NFX-03 §7), a lookup
+there reaches a seeder only when the two share a relay (§8). A viewer whose ask reaches no seeder
+waits for beacons, as one that does not ask does (§4).
 
 A **scoped relay** (NFX-04) refuses kind 20465 unless it lists 20465 in its NIP-11 `nfx.kinds`
 and `lookup` in its `roles`, which NFX-04 §§1–3 allow (decision record 0105; NFX-04's changelog).
@@ -384,11 +389,11 @@ checks both.
 - Whether asks need proof of work in practice.
 - Whether stock relays keep ephemeral events, and for how long, in the default configurations of
   the relays this project tests against.
-- Which general relays a seeder publishes its beacons to. NFX-03 §7 leaves the choice to the
-  seeder, so a beacon on general relays reaches a client only when the two share a relay; a
-  lookup (§5) does not depend on that, because a seeder listens for asks on the relays a client
-  reads by default. A placement rule that gives beacons the discovery NFX-04 §4 gives manifests
-  would be decided here.
+- Which general relays a seeder publishes its beacons to and listens for asks on. NFX-03 §7 leaves
+  where it publishes to the seeder, and §3 has it listen there and on the general relays it is
+  configured with, so a beacon or a lookup on general relays reaches a client only when the two
+  share a relay (§5). A placement rule that gives beacons and lookups the discovery NFX-04 §4 gives
+  manifests would be decided here.
 
 ## Changelog
 
@@ -408,3 +413,14 @@ checks both.
   general-relay and scoped-relay items of §8.
 - Draft 2026-12-15 — §8 adds which general relays a seeder publishes beacons to, a gap NFX-03 §7 now
   states (decision record 0111); no rule changes.
+- Draft 2026-12-15 — after review. §3: every tell embeds the seeder's public beacon, on every relay,
+  as decision record 0114 (point 4) says (was: a tell per address class, the beacon for the
+  seeder's own networks on relays there); that beacon, dated a second after the public one, would
+  also have predated a tell dated the same second as the public one. A seeder signs a new public
+  beacon for a tell unless the newest has more than 40 s to live (was: only when it had under
+  30 s), and dates it no later than the tell, so a copy sent up to 10 s later still leaves with
+  more than 30 s to live. §5 and §8: a seeder listens for asks where §3 says, the relays it
+  publishes beacons to and the general relays it is configured with, so a lookup on general relays
+  needs a relay it shares with the viewer, as a beacon there does; which relays that is stays open
+  in §8, reopening the item the 2026-11-26 entry closed (was: a seeder listens on the relays the
+  client reads, and a lookup does not depend on where beacons go).
