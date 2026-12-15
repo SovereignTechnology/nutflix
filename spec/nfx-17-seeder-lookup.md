@@ -384,6 +384,11 @@ checks both.
 - Whether asks need proof of work in practice.
 - Whether stock relays keep ephemeral events, and for how long, in the default configurations of
   the relays this project tests against.
+- Which general relays a seeder publishes its beacons to. NFX-03 §7 leaves the choice to the
+  seeder, so a beacon on general relays reaches a client only when the two share a relay; a
+  lookup (§5) does not depend on that, because a seeder listens for asks on the relays a client
+  reads by default. A placement rule that gives beacons the discovery NFX-04 §4 gives manifests
+  would be decided here.
 
 ## Changelog
 
@@ -401,3 +406,5 @@ checks both.
   closes that §8 item; §8 adds on-demand beacons for kept videos. §5: NFX-04 §§1–3 now let a
   scoped relay carry the kind (listing 20465 and the role `lookup`), which closes the last
   general-relay and scoped-relay items of §8.
+- Draft 2026-12-15 — §8 adds which general relays a seeder publishes beacons to, a gap NFX-03 §7 now
+  states (decision record 0111); no rule changes.
