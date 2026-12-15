@@ -15,9 +15,9 @@ money-build nfx-pay-wire 0.1.0 -
 money-build pin-project-lite 0.2.19 -
 money-build proc-macro2 1.0.107 default,proc-macro
 money-build quote 1.0.47 default,proc-macro
-money-build serde 1.0.229 default,derive,serde_derive,std
-money-build serde_core 1.0.229 result,std
-money-build serde_derive 1.0.229 default
+money-build serde 1.0.230 default,derive,serde_derive,std
+money-build serde_core 1.0.230 result,std
+money-build serde_derive 1.0.230 default
 money-build serde_json 1.0.157 default,std
 money-build sha1 0.11.0 -
 money-build sha2 0.11.0 -
@@ -74,9 +74,9 @@ money-dep r-efi 6.0.0 registry+https://github.com/rust-lang/crates.io-index f8dc
 money-dep rand_core 0.10.1 registry+https://github.com/rust-lang/crates.io-index 63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69 -
 money-dep rustversion 1.0.23 registry+https://github.com/rust-lang/crates.io-index cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f -
 money-dep same-file 1.0.6 registry+https://github.com/rust-lang/crates.io-index 93fc1dc3aaa9bfed95e02e6eadabb4baf7e3078b0bd1b4d7b6b0b68378900502 -
-money-dep serde 1.0.229 registry+https://github.com/rust-lang/crates.io-index 4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba alloc,default,derive,rc,serde_derive,std
-money-dep serde_core 1.0.229 registry+https://github.com/rust-lang/crates.io-index 67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48 alloc,rc,result,std
-money-dep serde_derive 1.0.229 registry+https://github.com/rust-lang/crates.io-index e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348 default
+money-dep serde 1.0.230 registry+https://github.com/rust-lang/crates.io-index 8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9 alloc,default,derive,rc,serde_derive,std
+money-dep serde_core 1.0.230 registry+https://github.com/rust-lang/crates.io-index 10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28 alloc,rc,result,std
+money-dep serde_derive 1.0.230 registry+https://github.com/rust-lang/crates.io-index b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e default
 money-dep serde_json 1.0.157 registry+https://github.com/rust-lang/crates.io-index debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc alloc,default,std
 money-dep sha1 0.11.0 registry+https://github.com/rust-lang/crates.io-index aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214 alloc,default,oid
 money-dep sha2 0.11.0 registry+https://github.com/rust-lang/crates.io-index 446ba717509524cb3f22f17ecc096f10f4822d76ab5c0b9822c5f9c284e825f4 -
