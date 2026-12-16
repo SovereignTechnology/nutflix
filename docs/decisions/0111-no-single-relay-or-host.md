@@ -55,7 +55,13 @@ NFX-17 tell pauses only tells to that relay, and beacons go on.
 
 ## Consequences
 
-- A network keeps its catalog and its availability while any one relay or host is down.
+- This decision improves availability; it does not guarantee it. Manifests go to the relays
+  clients read by default, so a catalog survives any one relay being down. Beacons on
+  general relays reach a client only when the seeder and the client share a relay
+  (NFX-03 §7), so with the scoped relays unreachable a client can still find no seeder.
+  Nor does it remove every host dependency: until the changes of item 5 land, a browser
+  still needs the one HTTPS origin to fetch start-up files, and each of those is removed
+  in its own change.
 - General relays see more NFX traffic: today about 4 beacons a minute per relay from each
   seeder of 2 videos, and at most 30 events a minute per seeder whatever its catalog.
 - Beacons on general relays are unfiltered: anyone can publish one for any video. They were

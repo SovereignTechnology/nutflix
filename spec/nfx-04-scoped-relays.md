@@ -152,6 +152,12 @@ Content moderation policy (operators choose independently), persistence guarante
 (ephemerals are volatile by design), inter-relay sync (scoped relays don't replicate;
 redundancy comes from many operators).
 
+One moderation policy §1 refers to is a **creator allow-list**: a list of creator keys, kept
+by the operator. Where §1 has a relay admit an event only if its allow-list admits the
+creator of the event's video, that creator is the key the event's `a` tag names
+(`38504:<creator-pubkey>:…`), and a relay whose operator keeps no allow-list admits every
+creator.
+
 ## Changelog
 
 - Draft 2026-09-16 — initial. Replaces the design note's "kind-38502-style private
@@ -234,3 +240,8 @@ redundancy comes from many operators).
   event carries `n`, so the relay scopes it to its networks. The decision and the
   alternatives considered (a version bump; lookups on general relays only) are in issue
   #140.
+- Draft 2026-12-15 (review fix, no decision record). §8 defines the creator allow-list that
+  §1 cites there: a list of creator keys kept by the operator, the creator of an event's
+  video being the key its `a` tag names, and a relay with no allow-list admits every
+  creator. §8 named only content moderation as the operators' choice, so §1 said neither
+  what the list holds nor what a relay without one admits.
