@@ -18,9 +18,9 @@ use tokio::net::UdpSocket;
 
 use super::book::{OfferBackoff, PENDING_OFFERS_PER_ROOM, PresenceBook, SeenIds, SenderLimiter};
 use super::{
-    Control, FAILURES_KEPT, FailStage, LinkFailure, MAX_NAMED, MAX_PEERS_PER_ROOM, MAX_ROOMS,
-    MeshStatus, NAMED_PER_KEY, NostrStun, PRESENCE_MIN_GAP, Revision, RoomKind, RoomSpec,
-    RoomState, State, Stun, StunFallback, stream_room_files,
+    Admitted, Control, FAILURES_KEPT, FailStage, LinkFailure, MAX_NAMED, MAX_PEERS_PER_ROOM,
+    MAX_ROOMS, MeshStatus, NAMED_PER_KEY, NostrStun, PRESENCE_MIN_GAP, Revision, RoomKind,
+    RoomSpec, RoomState, State, Stun, StunFallback, stream_room_files,
 };
 use crate::file_serve::{FileChan, VideoFiles};
 use crate::nostr::to_nostr;
@@ -360,6 +360,33 @@ async fn a_failed_offer_backs_off_and_events_that_fail_the_checks_are_not_taken(
     );
     feed(&mut s, &hi[0].connect(&room(), now + 1).unwrap());
     assert!(s.links.is_empty(), "backing off");
+}
+
+/// A connection whose file channel served a start-up file whole (its `end` written) and no
+/// segment served something: its end is no failure, and its peer is offered to again at its next
+/// presence. One that opened and served nothing backs off.
+#[tokio::test]
+async fn a_link_that_served_only_start_up_files_is_offered_to_again() {
+    let (hi, _) = peers();
+    let now = unix_now();
+    for (files_served, backs_off) in [(1, false), (0, true)] {
+        let mut s = state(16).await;
+        feed(&mut s, &hi[0].connect(&room(), now).unwrap());
+        assert_eq!(s.links.len(), 1);
+        let l = &mut s.links[0];
+        let peer = l.conn.remote.clone();
+        l.opened = true;
+        l.conn.files_served = files_served;
+        l.conn.dead = true;
+        s.pump_all();
+        assert!(s.links.is_empty());
+        assert_eq!(s.counts.failed, 0, "it opened");
+        assert_eq!(s.counts.served, 0, "segments only");
+        let allowed = s.rooms[room().pubkey()]
+            .backoff
+            .allowed(&peer, Instant::now());
+        assert_eq!(allowed, !backs_off, "{files_served} files served");
+    }
 }
 
 /// Kinds are counted and nothing else is said: no address of ours or a peer's reaches a log.
@@ -2893,4 +2920,98 @@ async fn an_admission_that_remaps_a_room_ends_an_upload_it_names_no_more() {
     assert_eq!(s.rooms[&stream].swarm.segments[0], seg("c's 0"));
     assert_eq!(queued(&s), want, "an upload under c is c's");
     assert!(!s.links[0].conn.dead);
+}
+
+/// [`Control::Admit`] for `revision`: what the endpoint did with it.
+async fn admit(
+    s: &mut State,
+    specs: Vec<RoomSpec>,
+    revision: &Revision,
+    list: Arc<nfx_proto::hashlist::HashList>,
+) -> Admitted {
+    let (reply, got) = tokio::sync::oneshot::channel();
+    s.control(Control::Admit {
+        specs,
+        revision: revision.clone(),
+        list,
+        reply,
+    })
+    .await;
+    got.await.unwrap()
+}
+
+/// An admission serves a revision's start-up files only beside a stream room of it that the
+/// endpoint took: joined, or waiting for candidates to be gathered (NFX-10 §6.9). With every one
+/// it needs refused at [`MAX_ROOMS`], none: no video room waits for a slot, no file of it is
+/// registered, and the caller is told. A revision a deletion withdrew is refused whole.
+#[tokio::test]
+async fn an_admission_serves_files_only_beside_a_stream_room_it_took() {
+    let video = Room::video(&owner()).unwrap().pubkey().to_owned();
+    let kind = RoomKind::Video {
+        manifest_a: owner(),
+    };
+    let video_waits = |s: &State| s.waiting.iter().any(|w| w.kind == kind);
+
+    // At the cap, its only room (1080p) refused: nothing of it.
+    let mut s = state(16).await;
+    let store = s.uploader.store.clone();
+    for i in 1..MAX_ROOMS {
+        let v = format!("nfx:mainnet:1:filler-{i}");
+        let room = Room::derive(&format!("nfx/1/web/{v}/720p"));
+        s.rooms.insert(
+            room.pubkey().to_owned(),
+            room_state(room, &v, RoomKind::Stream),
+        );
+    }
+    let (root, list, _) = stored_list(&*store, "a", &[]);
+    let r = rev(&owner(), 1, &root);
+    let got = admit(&mut s, vec![stream_spec("1080p", &r)], &r, list.clone()).await;
+    assert_eq!(got, Admitted::NoRoom);
+    assert!(!s.rooms.contains_key(&stream_key("1080p")));
+    assert!(
+        !s.rooms.contains_key(&video) && !video_waits(&s),
+        "no video room"
+    );
+    assert!(s.file_revisions.is_empty() && !s.files.contains_key(&owner()));
+    assert!(!s.holdings.contains_key(&root));
+    // ... and none with no stream room asked at all.
+    let mut s = state(16).await;
+    assert_eq!(
+        admit(&mut s, vec![], &r, list.clone()).await,
+        Admitted::NoRoom
+    );
+    assert!(s.file_revisions.is_empty() && !video_waits(&s));
+
+    // A room taken (720p, joined already): its files beside it, and its video room.
+    let mut s = state(16).await;
+    let got = admit(&mut s, vec![stream_spec("720p", &r)], &r, list.clone()).await;
+    assert_eq!(got, Admitted::Rooms);
+    assert!(s.rooms.contains_key(&video), "joined");
+    assert!(s.rooms[&video].files.has_list(&root));
+    assert_eq!(s.file_revisions, std::slice::from_ref(&r));
+
+    // Candidates not gathered yet: its room waits, and so do its files' video room.
+    let mut s = state(16).await;
+    s.gathered = false;
+    let got = admit(&mut s, vec![stream_spec("1080p", &r)], &r, list.clone()).await;
+    assert_eq!(got, Admitted::Rooms);
+    assert!(
+        s.waiting
+            .iter()
+            .any(|w| w.owner == r && w.kind == RoomKind::Stream)
+    );
+    assert!(video_waits(&s));
+    assert_eq!(s.file_revisions, std::slice::from_ref(&r));
+
+    // Withdrawn by a deletion first: refused, nothing kept, nothing waits.
+    let mut s = state(16).await;
+    s.control(Control::Forget {
+        manifest_a: owner(),
+        created_at: 5,
+    })
+    .await;
+    let got = admit(&mut s, vec![stream_spec("1080p", &r)], &r, list).await;
+    assert_eq!(got, Admitted::Withdrawn);
+    assert!(s.waiting.is_empty() && s.file_revisions.is_empty());
+    assert!(!s.rooms.contains_key(&stream_key("1080p")));
 }

@@ -28,7 +28,7 @@ use str0m::net::{Protocol, Receive};
 use str0m::{Event, IceConnectionState, Input, Output, Rtc};
 use tokio::net::UdpSocket;
 
-use crate::file_serve::{FileChan, Verdict, VideoFiles};
+use crate::file_serve::{FILES_IN_FLIGHT, FileChan, InFlight, Verdict, VideoFiles};
 use crate::p2pml::{self, Command, Reassembler};
 use crate::store::ContentStore;
 
@@ -248,6 +248,9 @@ pub(crate) struct Conn {
     pub dead: bool,
     /// Segment requests answered with data.
     pub served: u64,
+    /// File answers written whole on the file channel: their `end` went to the transport (not
+    /// merely queued). Service as much as a segment, for a link's backoff, but no segment.
+    pub files_served: u64,
     /// How far the handshake got, for the one line a link that never opened is logged with:
     /// ICE found a working pair, and DTLS is up on it.
     pub ice_up: bool,
@@ -285,6 +288,7 @@ impl Conn {
             active: now,
             dead: false,
             served: 0,
+            files_served: 0,
             ice_up: false,
             dtls_up: false,
             files_allowed: false,
@@ -319,6 +323,12 @@ impl Conn {
             .channel(f.id)
             .map_or(0, |mut c| c.buffered_amount());
         Some(f.idle_for(now, buffered))
+    }
+
+    /// Whether it served anything: a segment, or a start-up file written whole
+    /// ([`Conn::files_served`]). A link that did is worth offering to again (the mesh's backoff).
+    pub(crate) fn served_anything(&self) -> bool {
+        self.served > 0 || self.files_served > 0
     }
 
     /// Bytes waiting in the file channel's queue.
@@ -368,12 +378,14 @@ impl Conn {
 }
 
 /// What every connection of one endpoint shares: its socket, the store it serves from, the
-/// verified-bytes cache and the global request budget.
+/// verified-bytes cache, the global request budget, and the budget of the files its file
+/// channels hold for answers under way.
 pub(crate) struct Uploader {
     pub socket: Arc<UdpSocket>,
     pub store: Arc<dyn ContentStore + Send + Sync>,
     cache: Cache,
     budget: Bucket,
+    in_flight: Arc<InFlight>,
 }
 
 impl Uploader {
@@ -387,6 +399,7 @@ impl Uploader {
             store,
             cache: Cache::default(),
             budget: Bucket::new(GLOBAL_BURST, now),
+            in_flight: InFlight::new(FILES_IN_FLIGHT),
         }
     }
 
@@ -494,12 +507,14 @@ impl Uploader {
 
     /// Write the next message of the file channel, reading the next file's bytes in while the
     /// channel holds less than 256 KiB and the connection's queues less than [`MAX_QUEUED`].
-    /// `files` is what the channel serves now. Whether one went.
+    /// `files` is what the channel serves now. Whether one went. A file answer's `end` the
+    /// transport takes counts in [`Conn::files_served`].
     fn write_files(&mut self, p: &mut Conn, files: Option<&VideoFiles>) -> bool {
         let Conn {
             rtc,
             files: chan,
             queued,
+            files_served,
             ..
         } = p;
         let Some(f) = chan else {
@@ -515,13 +530,15 @@ impl Uploader {
         f.refill(ch.buffered_amount(), room, files, store, &mut |sha| {
             cache.get(sha, store)
         });
-        // A `list` answer is what holds now, when it is written.
+        // A `list` answer, and a file answer's next message, are what holds now, when written.
         let Some(msg) = f.next_out(files, store) else {
             return false;
         };
         match ch.write(true, msg) {
             Ok(true) => {
-                f.pop_sent();
+                if f.pop_sent() {
+                    *files_served += 1;
+                }
                 true
             }
             Ok(false) => false,
@@ -562,7 +579,8 @@ impl Uploader {
             Event::ChannelOpen(id, label) if p.files_allowed => {
                 if label == fc::LABEL && p.files.is_none() && p.max_message >= MIN_FILES_MESSAGE {
                     let answers = files.is_none_or(VideoFiles::answers);
-                    p.files = Some(FileChan::new(id, now, p.max_message, answers));
+                    let chan = FileChan::new(id, now, p.max_message, answers);
+                    p.files = Some(chan.within(self.in_flight.clone()));
                     p.active = now;
                 } else if label != fc::LABEL && p.channel.is_none() && !p.files_only {
                     self.open_main(p, id, swarm, now);

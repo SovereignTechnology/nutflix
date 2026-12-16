@@ -91,6 +91,8 @@ class Server {
   cancels = 0;
   /** Of `cancels`, those of a `list`. */
   listCancels = 0;
+  /** When the first `get` arrived (`performance.now()`), or null. */
+  firstGetAt: number | null = null;
   error: string | null = null;
   readonly #reqs = new Set<number>();
   readonly #lists = new Set<number>();
@@ -127,7 +129,10 @@ class Server {
     if (r.asked.t === 'list') {
       this.lists += 1;
       this.#lists.add(r.req);
-    } else this.gets += 1;
+    } else {
+      this.gets += 1;
+      this.firstGetAt ??= performance.now();
+    }
     const { req, asked, admit } = r;
     this.open += 1;
     this.#reqs.add(req);
@@ -425,17 +430,18 @@ const all = new Map([
 }
 {
   // A peer that sends nothing: another joins after 2 s, it is given up on after 4 s.
-  // At 10 times, not 100: the 2 s window checked below is then 200 ms, which a busy host keeps.
-  const SLOWER = 10;
+  // The time checked is when the second peer is asked, not when its bytes arrive, and the clock
+  // runs at 5 times, so a busy host has 400 ms of slack before the 4 s mark.
+  const SLOWER = 5;
   const prov = new FileChannelProvider({ root, ...clockAt(SLOWER), random: () => 0 });
   const quiet = serverFor(prov, 'quiet', all, { mode: 'silent' });
   await sleep(5);
   const t0 = performance.now();
   const p = prov.get(want(sha(init)), checks(sha(init)), new AbortController().signal);
   await sleep(5);
-  serverFor(prov, 'late', all);
+  const late = serverFor(prov, 'late', all);
   const got = await p;
-  const fakeMs = (performance.now() - t0) * SLOWER;
+  const fakeMs = ((late.firstGetAt ?? performance.now()) - t0) * SLOWER;
   eq('provider: a second peer joins the stalled request', got === null ? null : sha(got), sha(init));
   eq('provider: after about 2 s, not 4', fakeMs >= 1500 && fakeMs < 4000, true);
   eq('provider: the stalled request is cancelled', quiet.cancels - quiet.listCancels, 1);

@@ -2764,26 +2764,41 @@ async fn a_deletion_withdraws_tracker_and_bridge_swarms_by_revision() {
             }
         };
         // A swarm is open when the tracker admits it and the bridge is in it, and closed when
-        // neither: the bridge is its only peer.
+        // neither: the bridge is its only peer. The bridge says itself which swarms it is in, as
+        // the tracker's withdrawal drops its peers too: a bridge that never left would look
+        // closed on the tracker alone.
         let tracker = node.tracker().unwrap();
+        let bridge = node.bridge().unwrap();
         let swarm = |id: &str| {
             let h = manifest.addr.web_tracker_infohash(id);
             (tracker.admits(&h), tracker.peers(&h))
         };
         let until_swarms = |open: &'static [&'static str], closed: &'static [&'static str]| {
             let swarm = &swarm;
+            let manifest = &manifest;
             async move {
                 tokio::time::timeout(WAIT, async {
-                    while !(open.iter().all(|id| swarm(id) == (true, 1))
-                        && closed.iter().all(|id| swarm(id) == (false, 0)))
-                    {
+                    loop {
+                        let joined = bridge.swarms().await.unwrap();
+                        let bridged =
+                            |id: &str| joined.contains(&manifest.addr.web_tracker_infohash(id));
+                        if open.iter().all(|id| swarm(id) == (true, 1) && bridged(id))
+                            && closed
+                                .iter()
+                                .all(|id| swarm(id) == (false, 0) && !bridged(id))
+                        {
+                            break;
+                        }
                         tokio::time::sleep(Duration::from_millis(100)).await;
                     }
                 })
                 .await
                 .unwrap_or_else(|_| {
                     let seen: Vec<_> = ["720p", "360p", "1080p"].map(|id| (id, swarm(id))).into();
-                    panic!("{reach:?}: want {open:?} open and {closed:?} closed: {seen:?}")
+                    panic!(
+                        "{reach:?}: want {open:?} open and {closed:?} closed, on the tracker and \
+                         the bridge: {seen:?}"
+                    )
                 });
             }
         };
@@ -2852,10 +2867,10 @@ async fn a_deletion_withdraws_tracker_and_bridge_swarms_by_revision() {
 /// A deletion withdraws the revisions at its address up to its own `created_at` (NFX-02 §6),
 /// whichever revision the address's check started with. A watch resolves revision A (720p and
 /// 360p) and waits for its hash list. Meanwhile A is deleted and B (720p and 1080p) published,
-/// and a second watch serves B and starts the address's check, with B. Then A's hash list comes
-/// and the first watch admits A: the deletion between the two withdraws A, so A's own swarm and
-/// stream room stay closed, and B stays served on the tracker, the bridge and the mesh until a
-/// later deletion covers it too.
+/// and a second watch serves B and starts the address's check, with B, which finds the deletion.
+/// Then A's hash list comes and the first watch tries to admit A: the deletion between the two
+/// withdrew A, so the watch reports the deletion, A's own swarm and stream room stay closed, and
+/// B stays served on the tracker, the bridge and the mesh until a later deletion covers it too.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_check_started_with_a_later_revision_withdraws_an_earlier_one_served_after_it() {
     use nostr_sdk::prelude as ns;
@@ -2912,26 +2927,41 @@ async fn a_check_started_with_a_later_revision_withdraws_an_earlier_one_served_a
         }
     };
     // A swarm is open when the tracker admits it and the bridge is in it, and closed when
-    // neither: the bridge is its only peer.
+    // neither: the bridge is its only peer. The bridge says itself which swarms it is in, as the
+    // tracker's withdrawal drops its peers too: a bridge that never left would look closed on the
+    // tracker alone.
     let tracker = node.tracker().unwrap();
+    let bridge = node.bridge().unwrap();
     let swarm = |id: &str| {
         let h = manifest.addr.web_tracker_infohash(id);
         (tracker.admits(&h), tracker.peers(&h))
     };
     let until_swarms = |open: &'static [&'static str], closed: &'static [&'static str]| {
         let swarm = &swarm;
+        let manifest = &manifest;
         async move {
             tokio::time::timeout(WAIT, async {
-                while !(open.iter().all(|id| swarm(id) == (true, 1))
-                    && closed.iter().all(|id| swarm(id) == (false, 0)))
-                {
+                loop {
+                    let joined = bridge.swarms().await.unwrap();
+                    let bridged =
+                        |id: &str| joined.contains(&manifest.addr.web_tracker_infohash(id));
+                    if open.iter().all(|id| swarm(id) == (true, 1) && bridged(id))
+                        && closed
+                            .iter()
+                            .all(|id| swarm(id) == (false, 0) && !bridged(id))
+                    {
+                        break;
+                    }
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             })
             .await
             .unwrap_or_else(|_| {
                 let seen: Vec<_> = ["720p", "360p", "1080p"].map(|id| (id, swarm(id))).into();
-                panic!("want {open:?} open and {closed:?} closed: {seen:?}")
+                panic!(
+                    "want {open:?} open and {closed:?} closed, on the tracker and the bridge: \
+                     {seen:?}"
+                )
             });
         }
     };
@@ -2960,10 +2990,19 @@ async fn a_check_started_with_a_later_revision_withdraws_an_earlier_one_served_a
     until_swarms(&["720p", "1080p"], &["360p"]).await;
     until_mesh(&node, b_only).await;
 
-    // A's hash list comes: the first watch admits A, which the deletion withdrew.
+    // B's check finds the deletion between A and B.
+    tokio::time::timeout(WAIT, async {
+        while node.deleted_up_to(&a) != Some(now - 30) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the deletion was never found: {:?}", node.deleted_up_to(&a)));
+
+    // A's hash list comes: the first watch reports A withdrawn, and admits nothing of it.
     store.put(&a_list).unwrap();
-    let first = first.await.unwrap();
-    assert_eq!(first.created_at, now - 40, "the first watch admitted A");
+    let first = first.await.expect_err("A was withdrawn").to_string();
+    assert!(first.contains("deleted by its creator"), "{first}");
     until_swarms(&["720p", "1080p"], &["360p"]).await;
     until_mesh(&node, b_only).await;
     // And so it stays: B's check looks every 0.5 s.

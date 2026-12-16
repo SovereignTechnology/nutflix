@@ -6,10 +6,13 @@
 //! files of every role but `segment`, from the content store (which re-verifies on read);
 //! every other `sha` is answered `missing`, whatever else the store holds. Flow control: at
 //! most [`fc::MAX_QUEUED`] bytes of `data` ahead of the transport per channel, so a large
-//! file never holds back the connection's segments.
+//! file never holds back the connection's segments; and at most [`FILES_IN_FLIGHT`] bytes of
+//! files whose answers have begun, across every channel of the endpoint ([`InFlight`]), so
+//! stalled transfers never hold more than that.
 
-use std::collections::{BTreeMap, VecDeque};
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::ops::Deref;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -26,6 +29,125 @@ pub(crate) const VIDEO_ROOM_IDLE: Duration = Duration::from_secs(20);
 /// Every this many counts (5 min at the mesh's 10 s refresh), a [`Holdings`] count looks again
 /// for every file it had found, so one gone behind the store's back is seen.
 pub(crate) const RECHECK_EVERY: u32 = 30;
+/// The most bytes of files the file channels of one endpoint hold for answers under way, at
+/// once ([`InFlight`]): a file is held whole from when its answer begins until its last `data`
+/// is queued, or the answer ends. One file several answers hold counts once. A file that would
+/// pass it is answered `busy` (NFX-10 §6.10: over a limit now, ask elsewhere).
+pub(crate) const FILES_IN_FLIGHT: usize = 64 << 20;
+
+/// The files the file channels of one endpoint hold for their answers under way, by sha256,
+/// each with how many answers hold it: within a byte budget ([`FILES_IN_FLIGHT`]), so channels
+/// whose transport stalls never hold more than that between them, however many there are. One
+/// file is read once for all the answers that hold it at the same time.
+pub(crate) struct InFlight {
+    budget: usize,
+    ledger: Mutex<Ledger>,
+}
+
+#[derive(Default)]
+struct Ledger {
+    files: HashMap<String, (Bytes, usize)>,
+    bytes: usize,
+}
+
+/// What [`InFlight::take`] gives an answer whose turn came.
+enum Take {
+    File(Charged),
+    /// Over the budget: `busy`.
+    Busy,
+    /// Not to be had: `missing`.
+    Missing,
+}
+
+/// A file's bytes, held for one answer: charged to its [`InFlight`] until the last answer that
+/// holds it lets it go (when dropped).
+pub(crate) struct Charged {
+    bytes: Bytes,
+    charge: Option<(Arc<InFlight>, String)>,
+}
+
+impl Deref for Charged {
+    type Target = Bytes;
+
+    fn deref(&self) -> &Bytes {
+        &self.bytes
+    }
+}
+
+impl Drop for Charged {
+    fn drop(&mut self) {
+        if let Some((in_flight, sha)) = self.charge.take() {
+            in_flight.release(&sha);
+        }
+    }
+}
+
+impl InFlight {
+    pub(crate) fn new(budget: usize) -> Arc<Self> {
+        Arc::new(Self {
+            budget,
+            ledger: Mutex::new(Ledger::default()),
+        })
+    }
+
+    fn ledger(&self) -> std::sync::MutexGuard<'_, Ledger> {
+        self.ledger.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Bytes held now.
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> usize {
+        self.ledger().bytes
+    }
+
+    /// The bytes of `sha` for one more answer: those held already for another answer, or read
+    /// by `fetch` and held, unless that would pass the budget.
+    fn take(self: &Arc<Self>, sha: &str, fetch: &mut dyn FnMut(&str) -> Option<Bytes>) -> Take {
+        let held = |bytes: Bytes| Charged {
+            bytes,
+            charge: Some((self.clone(), sha.to_owned())),
+        };
+        {
+            let mut ledger = self.ledger();
+            if let Some((bytes, holders)) = ledger.files.get_mut(sha) {
+                *holders += 1;
+                return Take::File(held(bytes.clone()));
+            }
+            // Full already: nothing is read.
+            if ledger.bytes >= self.budget {
+                return Take::Busy;
+            }
+        }
+        let Some(bytes) = fetch(sha) else {
+            return Take::Missing;
+        };
+        let mut ledger = self.ledger();
+        if let Some((bytes, holders)) = ledger.files.get_mut(sha) {
+            *holders += 1;
+            return Take::File(held(bytes.clone()));
+        }
+        if ledger.bytes + bytes.len() > self.budget {
+            return Take::Busy;
+        }
+        ledger.bytes += bytes.len();
+        ledger.files.insert(sha.to_owned(), (bytes.clone(), 1));
+        Take::File(held(bytes))
+    }
+
+    /// One answer lets `sha` go: the last one frees its bytes from the budget.
+    fn release(&self, sha: &str) {
+        let mut ledger = self.ledger();
+        let Some((bytes, holders)) = ledger.files.get_mut(sha) else {
+            return;
+        };
+        *holders -= 1;
+        if *holders == 0 {
+            let len = bytes.len();
+            ledger.files.remove(sha);
+            ledger.bytes -= len;
+        }
+    }
+}
 
 /// The verified hash lists of one video, by root: what its channels may serve, and the answer
 /// to `list` for each, as last counted ([`Holdings`]).
@@ -328,12 +450,17 @@ pub(crate) struct FileChan {
     /// Files accepted and not yet sent, by sha256, in the order asked (read when their turn
     /// comes, so waiting requests hold no bytes).
     todo: VecDeque<(u32, String)>,
-    /// The file being sent: its request, its bytes, how far.
-    sending: Option<(u32, Bytes, usize)>,
+    /// The file being sent: its request, its bytes (held in `in_flight`), how far.
+    sending: Option<(u32, Charged, usize)>,
+    /// What holds the bytes of the files being sent, within the endpoint's budget; `None`: no
+    /// budget.
+    in_flight: Option<Arc<InFlight>>,
     /// The file answers begun and not yet ended on the wire, by request, each with its file's
-    /// sha256: from when the file's turn comes until its `end` is written. What
-    /// [`FileChan::withdraw`] ends when the file is served no more.
-    answering: BTreeMap<u32, String>,
+    /// sha256 and the roots of the hash lists the channel serves that name it: from when the
+    /// file's turn comes until its `end` is written. What [`FileChan::withdraw`] ends when the
+    /// file is served no more, and [`FileChan::next_out`] ends once the store holds none of those
+    /// lists.
+    answering: BTreeMap<u32, (String, Vec<String>)>,
     /// The `list` answers queued and not yet written, by request, each with its hash list's root,
     /// until written or cancelled: [`FileChan::withdraw`] answers them again from what the channel
     /// serves now, a `missing` for a list not served when asked, or withdrawn since, included; and
@@ -388,6 +515,7 @@ impl FileChan {
             opened: now,
             todo: VecDeque::new(),
             sending: None,
+            in_flight: None,
             answering: BTreeMap::new(),
             listing: BTreeMap::new(),
             out,
@@ -399,6 +527,13 @@ impl FileChan {
             max_data: max_message.saturating_sub(5).clamp(1, fc::MAX_DATA),
             answers,
         }
+    }
+
+    /// The same, the bytes of the files it sends held in `in_flight`, the endpoint's: a file
+    /// that would take it past its budget is answered `busy`.
+    pub(crate) fn within(mut self, in_flight: Arc<InFlight>) -> Self {
+        self.in_flight = Some(in_flight);
+        self
     }
 
     /// Whether our `hello` set the files bit (the room answered when the channel opened).
@@ -522,12 +657,17 @@ impl FileChan {
         let gone: Vec<u32> = self
             .answering
             .iter()
-            .filter(|(_, sha)| !files.named_by_held(sha, store))
+            .filter(|(_, (sha, _))| !files.named_by_held(sha, store))
             .map(|(req, _)| *req)
             .collect();
         for req in gone {
             self.drop_answer(req);
             self.answer(req, &Message::Missing { req });
+        }
+        // The lists that name the files of the answers left, in what is served now: what
+        // `next_out` looks for in the store before each of their messages is written.
+        for (sha, roots) in self.answering.values_mut() {
+            *roots = files.naming(sha).cloned().collect();
         }
         let listed: Vec<(u32, String)> = self
             .listing
@@ -543,22 +683,41 @@ impl FileChan {
         }
     }
 
-    /// The next message to write to the transport: the front of `out`. A `list` answer there is
-    /// answered again first from `files`, what the channel serves now, and `store`, as a `list`
-    /// asked now would be, the `have` counted last included: what goes out is what holds when it
-    /// is written. A hash list the store lost, or holds again, between two of the mesh's counts
-    /// changes no count, so nothing else answers it again ([`FileChan::withdraw`]). One look in
-    /// the store, for a `list` answer only.
+    /// The next message to write to the transport: the front of `out`, as what holds when it is
+    /// written. A hash list the store lost, or holds again, between two of the mesh's counts
+    /// changes no count, so nothing else looks at what is queued again ([`FileChan::withdraw`]):
+    /// - A `list` answer is answered again first from `files`, what the channel serves now, and
+    ///   `store`, as a `list` asked now would be, the `have` counted last included.
+    /// - A file answer's `data` or `end` goes only while the store holds a hash list that names
+    ///   the file, of those the channel serves (as at [`FileChan::withdraw`]). Once it holds none,
+    ///   the answer ends: its messages not yet written are dropped, and `missing` is queued in
+    ///   their place ("it will not serve it", NFX-10 §6.10), as a `get` asked now would be
+    ///   answered. Bytes already in the transport cannot be called back.
+    ///
+    /// One look in the store per list that names the file (one, as a rule), or one for a `list`
+    /// answer.
     pub(crate) fn next_out(
         &mut self,
         files: &VideoFiles,
         store: &dyn ContentStore,
     ) -> Option<&Bytes> {
-        if let Some((Some(req), queued)) = self.out.front_mut()
-            && let Some(root) = self.listing.get(&*req)
-            && let Ok(b) = list_answer(*req, root, files, store).encode()
-        {
-            *queued = Bytes::from(b);
+        while let Some((Some(req), _)) = self.out.front() {
+            let req = *req;
+            if let Some((_, roots)) = self.answering.get(&req) {
+                if roots.iter().any(|root| store.has(root)) {
+                    break;
+                }
+                self.drop_answer(req);
+                self.answer(req, &Message::Missing { req });
+                continue;
+            }
+            if let Some(root) = self.listing.get(&req)
+                && let Ok(b) = list_answer(req, root, files, store).encode()
+                && let Some((_, queued)) = self.out.front_mut()
+            {
+                *queued = Bytes::from(b);
+            }
+            break;
         }
         self.out.front().map(|(_, b)| b)
     }
@@ -567,19 +726,22 @@ impl FileChan {
     /// sends when that was its first `data`, and the request closes when that was its last answer
     /// (`end`, `missing`, `busy` or `have`): a request is open for the server until it has sent
     /// that (NFX-10 §6.10), so no second `get` of a file is admitted while an answer to the first
-    /// still waits here, its `data` not yet counted.
-    pub(crate) fn pop_sent(&mut self) {
+    /// still waits here, its `data` not yet counted. Whether that was a file answer's `end`: the
+    /// file was served whole.
+    pub(crate) fn pop_sent(&mut self) -> bool {
         let Some((Some(req), msg)) = self.out.pop_front() else {
-            return;
+            return false;
         };
         if let Some(sha) = self.unsent.remove(&req) {
             self.book.begin(sha);
         }
+        let ended = is_end(&msg) && self.answering.contains_key(&req);
         if is_last_answer(&msg) {
             self.answering.remove(&req);
             self.listing.remove(&req);
             self.book.answered(req);
         }
+        ended
     }
 
     /// Move the next `data` messages into `out` while each fits: `out` and the transport
@@ -590,7 +752,10 @@ impl FileChan {
     /// hash list naming it by then, even when `fetch` (a cache) still has its bytes, or if
     /// `files`, what the channel serves now, no longer names it (its room turned silent, or the
     /// video was forgotten), so no byte of it goes out under a policy that no longer holds. A file
-    /// whose answer had begun when that changed is ended by [`FileChan::withdraw`].
+    /// whose answer had begun when that changed is ended by [`FileChan::withdraw`], or by
+    /// [`FileChan::next_out`] before its next message is written. With a budget
+    /// ([`FileChan::within`]), a file is held there while its answer is under way, and one that
+    /// would pass the budget is `busy`.
     pub(crate) fn refill(
         &mut self,
         buffered: usize,
@@ -604,9 +769,28 @@ impl FileChan {
                 let Some((req, sha)) = self.todo.pop_front() else {
                     return;
                 };
-                let Some(bytes) = files.serves(&sha, store).then(|| fetch(&sha)).flatten() else {
-                    self.answer(req, &Message::Missing { req });
-                    continue;
+                let taken = if !files.serves(&sha, store) {
+                    Take::Missing
+                } else if let Some(in_flight) = &self.in_flight {
+                    in_flight.take(&sha, fetch)
+                } else {
+                    fetch(&sha).map_or(Take::Missing, |bytes| {
+                        Take::File(Charged {
+                            bytes,
+                            charge: None,
+                        })
+                    })
+                };
+                let bytes = match taken {
+                    Take::File(bytes) => bytes,
+                    Take::Busy => {
+                        self.answer(req, &Message::Busy { req });
+                        continue;
+                    }
+                    Take::Missing => {
+                        self.answer(req, &Message::Missing { req });
+                        continue;
+                    }
                 };
                 // It counts toward the file's two sends once its first `data` is written (an
                 // empty file has none).
@@ -614,7 +798,8 @@ impl FileChan {
                 if !bytes.is_empty() && hex::decode_to_slice(&sha, &mut raw).is_ok() {
                     self.unsent.insert(req, raw);
                 }
-                self.answering.insert(req, sha);
+                let roots = files.naming(&sha).cloned().collect();
+                self.answering.insert(req, (sha, roots));
                 self.sending = Some((req, bytes, 0));
             }
             let queued = self.queued();
@@ -681,6 +866,12 @@ impl FileChan {
 fn is_last_answer(msg: &[u8]) -> bool {
     let name = msg.first().and_then(|&t| fc::TYPES.get(usize::from(t)));
     matches!(name, Some(&("end" | "missing" | "busy" | "have")))
+}
+
+/// Whether `msg` is an `end`: a file answer's last message, after its every byte.
+fn is_end(msg: &[u8]) -> bool {
+    let name = msg.first().and_then(|&t| fc::TYPES.get(usize::from(t)));
+    name == Some(&"end")
 }
 
 #[cfg(test)]
@@ -2244,6 +2435,191 @@ mod tests {
         assert!(!silent.servable(&x.root), "not even a hash list it holds");
         assert!(silent.have(&x.root, &x.store).is_none());
         assert!(x.files.answers());
+    }
+
+    #[test]
+    fn a_queued_answer_ends_missing_once_the_store_loses_every_list_naming_it() {
+        // The store loses a hash list between two of the mesh's counts: nothing withdraws, but
+        // each message of an answer under way, queued already, goes only while the store holds a
+        // list that names its file (NFX-10 §6.10). Another list naming it keeps it going; with
+        // none, its next message is `missing`, in place of the rest.
+        let x = fixture();
+        let now = Instant::now();
+        let list: HashList = serde_json::from_value(serde_json::json!({
+            "v": 1,
+            "video": "nfx:mainnet:1:salt-flats-dusk",
+            "files": [{"name": "t.jpg", "role": "thumb", "sha256": x.big_sha, "size": x.big.len()}],
+            "renditions": [],
+        }))
+        .unwrap();
+        let other_root = x.store.put(&serde_json::to_vec(&list).unwrap()).unwrap();
+        let mut files = x.files.clone();
+        files.insert(other_root.clone(), Arc::new(list));
+        let get = Message::Get {
+            req: 1,
+            sha: sha(&x.big_sha),
+        };
+        let mut f = asked(&files, &x.store, now, &[get]);
+        f.refill(0, usize::MAX, &files, &x.store, &mut |s| {
+            x.store.get(s).ok().map(Bytes::from)
+        });
+        let whole = data_messages(1, &x.big).unwrap();
+        assert_eq!(f.out.len(), whole.len(), "all of it queued");
+        let next = |f: &mut FileChan| {
+            let m = f.next_out(&files, &x.store).map(|b| b.to_vec());
+            assert!(!f.pop_sent(), "no `end`");
+            m
+        };
+        assert_eq!(next(&mut f).as_ref(), Some(&whole[0]));
+        x.store.remove(&x.root).unwrap();
+        assert_eq!(
+            next(&mut f).as_ref(),
+            Some(&whole[1]),
+            "the other still names it"
+        );
+        x.store.remove(&other_root).unwrap();
+        assert!(files.servable(&x.big_sha) && x.store.has(&x.big_sha));
+        assert_eq!(
+            next(&mut f),
+            Some(Message::Missing { req: 1 }.encode().unwrap())
+        );
+        assert!(f.out.is_empty(), "the rest dropped");
+        assert_eq!(f.book.requests().open_count(), 0);
+        assert!(f.answering.is_empty());
+    }
+
+    #[test]
+    fn an_end_written_is_a_file_served() {
+        // What the transport took of a file channel: a file answer's `end` says the file was
+        // served whole (what makes a link worth offering to again); its `data`, our `hello`,
+        // and the last answer of a request that got no file (`missing`, `have`) do not.
+        let x = fixture();
+        let now = Instant::now();
+        let mut f = FileChan::new(id(), now, 65_536, true);
+        assert!(!f.pop_sent(), "our `hello`");
+        let hello = Message::Hello {
+            version: fc::VERSION,
+            flags: 0,
+        };
+        for m in [
+            hello,
+            Message::Get {
+                req: 1,
+                sha: sha(&x.init_a),
+            },
+            Message::Get {
+                req: 2,
+                sha: sha(&x.seg_b1),
+            },
+            Message::List {
+                req: 3,
+                root: sha(&x.root),
+            },
+        ] {
+            let v = f.read(
+                &m.encode().unwrap(),
+                &x.files,
+                &x.store,
+                now,
+                &mut || true,
+                &mut || true,
+            );
+            assert_eq!(v, Verdict::Fine);
+        }
+        f.refill(0, usize::MAX, &x.files, &x.store, &mut |s| {
+            x.store.get(s).ok().map(Bytes::from)
+        });
+        let mut ends = Vec::new();
+        while let Some(m) = f.next_out(&x.files, &x.store).map(|b| b.to_vec()) {
+            ends.push((m[0], f.pop_sent()));
+        }
+        let ty = |name: &str| fc::TYPES.iter().position(|t| *t == name).unwrap() as u8;
+        assert_eq!(
+            ends,
+            [
+                (ty("missing"), false),
+                (ty("have"), false),
+                (ty("data"), false),
+                (ty("end"), true),
+            ]
+        );
+    }
+
+    #[test]
+    fn files_in_flight_stay_within_the_endpoints_budget() {
+        // The full files that answers under way hold, on every channel of an endpoint, stay
+        // within its budget: a file held for one answer is shared by another at no cost, one that
+        // would pass the budget is `busy` (over a limit now: ask elsewhere, NFX-10 §6.10), and a
+        // file is let go once its last answer has queued its last `data`, or ends, or its channel
+        // goes. When the budget is spent already, nothing is read.
+        let x = fixture();
+        let now = Instant::now();
+        let in_flight = InFlight::new(x.big.len() + 3);
+        let reads = std::cell::Cell::new(0);
+        let mut fetch = |s: &str| {
+            reads.set(reads.get() + 1);
+            x.store.get(s).ok().map(Bytes::from)
+        };
+        let get = |req, file: &str| Message::Get {
+            req,
+            sha: sha(file),
+        };
+        let budgeted = |asks: &[Message<'_>]| {
+            let mut f = asked(&x.files, &x.store, now, asks);
+            f.in_flight = Some(in_flight.clone());
+            f
+        };
+        let queued =
+            |f: &FileChan| -> Vec<Vec<u8>> { f.out.iter().map(|(_, b)| b.to_vec()).collect() };
+        // A transport that takes one message more: the big file's answer stays under way.
+        let stalled = fc::MAX_QUEUED - FRAME;
+        let mut one = budgeted(&[get(1, &x.big_sha)]);
+        one.refill(stalled, usize::MAX, &x.files, &x.store, &mut fetch);
+        assert!(one.sending.is_some());
+        assert_eq!(in_flight.held(), x.big.len());
+        let mut two = budgeted(&[get(1, &x.big_sha)]);
+        two.refill(stalled, usize::MAX, &x.files, &x.store, &mut fetch);
+        assert!(two.sending.is_some(), "shared");
+        assert_eq!((in_flight.held(), reads.get()), (x.big.len(), 1));
+        // Six bytes more would pass it: `busy`, read and dropped.
+        let mut three = budgeted(&[get(1, &x.init_a)]);
+        three.refill(0, usize::MAX, &x.files, &x.store, &mut fetch);
+        assert_eq!(queued(&three), [Message::Busy { req: 1 }.encode().unwrap()]);
+        assert_eq!((in_flight.held(), reads.get()), (x.big.len(), 2));
+        drop(one);
+        assert_eq!(in_flight.held(), x.big.len(), "the other answer holds it");
+        // The rest of it queued: let go.
+        two.refill(0, usize::MAX, &x.files, &x.store, &mut fetch);
+        assert!(two.sending.is_none());
+        assert_eq!(in_flight.held(), 0);
+        let mut four = budgeted(&[get(1, &x.init_a)]);
+        four.refill(0, usize::MAX, &x.files, &x.store, &mut fetch);
+        assert_eq!(queued(&four), data_messages(1, b"init a").unwrap());
+        assert_eq!(in_flight.held(), 0, "queued whole");
+
+        // Spent: a `get` is `busy` with nothing read.
+        let full = InFlight::new(x.big.len());
+        let mut f = asked(&x.files, &x.store, now, &[get(1, &x.big_sha)]);
+        f.in_flight = Some(full.clone());
+        f.refill(stalled, usize::MAX, &x.files, &x.store, &mut fetch);
+        assert_eq!(full.held(), x.big.len());
+        let before = reads.get();
+        let mut g = asked(&x.files, &x.store, now, &[get(1, &x.init_a)]);
+        g.in_flight = Some(full.clone());
+        g.refill(0, usize::MAX, &x.files, &x.store, &mut fetch);
+        assert_eq!(queued(&g), [Message::Busy { req: 1 }.encode().unwrap()]);
+        assert_eq!(reads.get(), before, "nothing read");
+        // Cancelled mid-answer: let go.
+        let cancel = Message::Cancel { req: 1 };
+        let v = f.read(
+            &cancel.encode().unwrap(),
+            &x.files,
+            &x.store,
+            now,
+            &mut || true,
+            &mut || true,
+        );
+        assert_eq!((v, full.held()), (Verdict::Fine, 0));
     }
 
     #[test]
