@@ -295,6 +295,20 @@ pub(crate) fn media_files(text: &str) -> (Option<String>, Vec<String>) {
     (init, segments)
 }
 
+/// The answer to `list` request `req` for hash list `root` now: its `have` while `files` serves
+/// the list and `store` holds it, `missing` otherwise ([`VideoFiles::have`]).
+fn list_answer(
+    req: u32,
+    root: &str,
+    files: &VideoFiles,
+    store: &dyn ContentStore,
+) -> Message<'static> {
+    match files.have(root, store) {
+        Some(have) => Message::Have { req, have },
+        None => Message::Missing { req },
+    }
+}
+
 /// What the connection must do after a message on its file channel.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Verdict {
@@ -322,7 +336,8 @@ pub(crate) struct FileChan {
     answering: BTreeMap<u32, String>,
     /// The `list` answers queued and not yet written, by request, each with its hash list's root,
     /// until written or cancelled: [`FileChan::withdraw`] answers them again from what the channel
-    /// serves now, a `missing` for a list not served when asked, or withdrawn since, included.
+    /// serves now, a `missing` for a list not served when asked, or withdrawn since, included; and
+    /// [`FileChan::next_out`] answers the one about to be written again.
     listing: BTreeMap<u32, String>,
     /// Messages ready to write, each with the request it answers (`None`: our `hello`). Taken
     /// off with [`FileChan::pop_sent`] once written.
@@ -463,11 +478,7 @@ impl FileChan {
             }
             Asked::List(root) => {
                 let root = hex::encode(root);
-                let answer = match files.have(&root, store) {
-                    Some(have) => Message::Have { req, have },
-                    None => Message::Missing { req },
-                };
-                self.answer(req, &answer);
+                self.answer(req, &list_answer(req, &root, files, store));
                 // Either answer, until written: a list served by then is answered `have`.
                 self.listing.insert(req, root);
             }
@@ -524,16 +535,32 @@ impl FileChan {
             .map(|(req, root)| (*req, root.clone()))
             .collect();
         for (req, root) in listed {
-            let again = match files.have(&root, store) {
-                Some(have) => Message::Have { req, have },
-                None => Message::Missing { req },
-            };
-            if let Ok(b) = again.encode()
+            if let Ok(b) = list_answer(req, &root, files, store).encode()
                 && let Some(queued) = self.out.iter_mut().find(|(r, _)| *r == Some(req))
             {
                 queued.1 = Bytes::from(b);
             }
         }
+    }
+
+    /// The next message to write to the transport: the front of `out`. A `list` answer there is
+    /// answered again first from `files`, what the channel serves now, and `store`, as a `list`
+    /// asked now would be, the `have` counted last included: what goes out is what holds when it
+    /// is written. A hash list the store lost, or holds again, between two of the mesh's counts
+    /// changes no count, so nothing else answers it again ([`FileChan::withdraw`]). One look in
+    /// the store, for a `list` answer only.
+    pub(crate) fn next_out(
+        &mut self,
+        files: &VideoFiles,
+        store: &dyn ContentStore,
+    ) -> Option<&Bytes> {
+        if let Some((Some(req), queued)) = self.out.front_mut()
+            && let Some(root) = self.listing.get(&*req)
+            && let Ok(b) = list_answer(*req, root, files, store).encode()
+        {
+            *queued = Bytes::from(b);
+        }
+        self.out.front().map(|(_, b)| b)
     }
 
     /// The front of `out` was written to the transport: take it off. A file counts toward its two
@@ -2024,6 +2051,51 @@ mod tests {
         f.pop_sent();
         assert_eq!(f.book.requests().open_count(), 0);
         assert!(f.listing.is_empty());
+    }
+
+    #[test]
+    fn a_list_answer_is_what_holds_when_it_is_written() {
+        // The store lost the hash list, so a `list` is answered `missing`; it holds the list
+        // again before that is written, with nothing withdrawn in between (lost and back between
+        // two of the mesh's counts: no count changed). The `have` a `list` asked now gets goes
+        // out in its place. The other way round, a `have` whose list the store lost by then goes
+        // out `missing`. One answer per request either way.
+        let x = fixture();
+        let now = Instant::now();
+        let list = |req| Message::List {
+            req,
+            root: sha(&x.root),
+        };
+        let front = |f: &mut FileChan| f.next_out(&x.files, &x.store).map(|b| b.to_vec());
+        let bytes = x.store.get(&x.root).unwrap();
+        x.store.remove(&x.root).unwrap();
+        let mut f = asked(&x.files, &x.store, now, &[list(1)]);
+        let missing = |req| Message::Missing { req }.encode().unwrap();
+        assert_eq!(f.out.front().map(|(_, b)| b.to_vec()), Some(missing(1)));
+        x.store.put(&bytes).unwrap();
+        let have = x.files.have(&x.root, &x.store).unwrap();
+        let have = |req| {
+            Message::Have {
+                req,
+                have: have.clone(),
+            }
+            .encode()
+            .unwrap()
+        };
+        assert_eq!(front(&mut f), Some(have(1)), "held again: `have`");
+        assert_eq!(f.out.len(), 1);
+        f.pop_sent();
+        assert!(f.out.is_empty() && f.listing.is_empty());
+        assert_eq!(f.book.requests().open_count(), 0);
+
+        let mut f = asked(&x.files, &x.store, now, &[list(2)]);
+        assert_eq!(f.out.front().map(|(_, b)| b.to_vec()), Some(have(2)));
+        x.store.remove(&x.root).unwrap();
+        assert_eq!(front(&mut f), Some(missing(2)), "lost: `missing`");
+        assert_eq!(f.out.len(), 1);
+        f.pop_sent();
+        assert!(f.out.is_empty() && f.listing.is_empty());
+        assert_eq!(f.book.requests().open_count(), 0);
     }
 
     #[test]

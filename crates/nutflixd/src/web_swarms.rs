@@ -31,9 +31,12 @@ impl WebSwarms {
     }
 
     /// Admit the swarm of every rendition of `manifest`'s verified hash list `list` on `tracker`,
-    /// and with a `bridge`, join those of the renditions held (`only`; every one when `None`):
-    /// unless a deletion already withdrew `manifest`, as when a watch resolved it before the
-    /// deletion and admits it after.
+    /// as far as it has room, and with a `bridge`, join those of the renditions held (`only`;
+    /// every one when `None`): unless a deletion already withdrew `manifest`, as when a watch
+    /// resolved it before the deletion and admits it after. The revision is registered with the
+    /// swarms the tracker holds for it then, those admitted here or already, and none a full
+    /// tracker refused; and registered even with none, for the bridge's swarms and their
+    /// withdrawal.
     pub(crate) async fn admit(
         &self,
         tracker: &Tracker,
@@ -47,12 +50,19 @@ impl WebSwarms {
         if !self.registry().admits(manifest) {
             return;
         }
+        // A full tracker admits the renditions before it filled, and refuses the rest.
         let _ = tracker.admit(list);
+        let tracked = list
+            .renditions
+            .iter()
+            .map(|r| manifest.addr.web_tracker_infohash(&r.id))
+            .filter(|h| tracker.admits(h))
+            .collect();
         let bridged = match bridge {
             Some(bridge) => bridge.serve(list, store, only).await.ok(),
             None => None,
         };
-        self.registry().register(manifest, list, bridged);
+        self.registry().register(manifest, tracked, bridged);
     }
 
     /// A deletion withdrew the revisions of manifest address `a` up to `cutoff` (NFX-02 §6): the
@@ -102,9 +112,15 @@ impl WebSwarms {
         }
     }
 
-    /// Whether a revision of manifest address `a` has a swarm on the tracker.
+    /// Whether a revision of manifest address `a` is served here: the tracker holds a swarm that
+    /// its admission admitted, or the bridge is in a swarm for it. What keeps a watch's deletion
+    /// check going. A revision registered with neither (a full tracker, and no bridge or one that
+    /// joined nothing) stays registered, but serves nothing.
     pub(crate) fn serves(&self, a: &str) -> bool {
-        self.registry().revisions.iter().any(|r| r.a == a)
+        self.registry()
+            .revisions
+            .iter()
+            .any(|r| r.a == a && r.serves())
     }
 
     /// The renditions whose swarms the bridge joined for `manifest`, this revision (the `webrtc`
@@ -142,7 +158,9 @@ struct Registry {
 struct Registered {
     a: String,
     manifest: Manifest,
-    /// The tracker infohash of every rendition of its hash list: the tracker admits them all.
+    /// The tracker infohashes of its renditions' swarms that the tracker held once it was
+    /// admitted: those its admission admitted, and those admitted already. A full tracker
+    /// refuses the rest, or all of them.
     tracked: Vec<String>,
     /// The swarms the bridge joined for it.
     bridged: Option<Vec<Joined>>,
@@ -171,6 +189,11 @@ impl Registered {
 
     fn bridges(&self, h: &str) -> Option<&Joined> {
         self.bridged.iter().flatten().find(|j| j.h == h)
+    }
+
+    /// Whether the tracker holds a swarm for it, or the bridge is in one ([`WebSwarms::serves`]).
+    fn serves(&self) -> bool {
+        !self.tracked.is_empty() || self.bridged.as_ref().is_some_and(|b| !b.is_empty())
     }
 }
 
@@ -201,12 +224,13 @@ impl Registry {
             .is_none_or(|&cutoff| m.created_at > cutoff)
     }
 
-    /// `m` was admitted from its hash list `list`, and the bridge joined the swarms of the
-    /// renditions `bridged` now, with its segments: `m` owns them. Admitted again, it moves to the
-    /// end, and keeps the swarms the bridge joined for it before: the bridge is still in them. Of
-    /// those it did not join now, it owns only the ones it owned already: another revision's
-    /// segments may be what the bridge serves there.
-    fn register(&mut self, m: &Manifest, list: &HashList, bridged: Option<Vec<String>>) {
+    /// `m` was admitted: the tracker holds the swarms `tracked` (infohashes) for it, and the bridge
+    /// joined the swarms of the renditions `bridged` now, with its segments: `m` owns them.
+    /// Admitted again, it moves to the end, with the swarms the tracker holds for it now, and keeps
+    /// the swarms the bridge joined for it before: the bridge is still in them. Of those it did
+    /// not join now, it owns only the ones it owned already: another revision's segments may be
+    /// what the bridge serves there.
+    fn register(&mut self, m: &Manifest, tracked: Vec<String>, bridged: Option<Vec<String>>) {
         let ih = |id: &str| m.addr.web_tracker_infohash(id);
         self.joins += 1;
         let at = self.joins;
@@ -226,7 +250,7 @@ impl Registry {
         self.revisions.push(Registered {
             a: m.a_tag(),
             manifest: m.clone(),
-            tracked: list.renditions.iter().map(|r| ih(&r.id)).collect(),
+            tracked,
             bridged,
         });
     }
@@ -392,10 +416,16 @@ pub(crate) mod tests {
         (manifest, list)
     }
 
-    /// Admitted with the bridge in every rendition's swarm.
+    /// Every rendition's swarm on the tracker.
+    fn all_tracked(m: &Manifest, list: &HashList) -> Vec<String> {
+        let ih = |id: &str| m.addr.web_tracker_infohash(id);
+        list.renditions.iter().map(|r| ih(&r.id)).collect()
+    }
+
+    /// Admitted with every rendition's swarm on the tracker and the bridge in each.
     fn register(r: &mut Registry, m: &Manifest, list: &HashList) {
         let ids = list.renditions.iter().map(|r| r.id.clone()).collect();
-        r.register(m, list, Some(ids));
+        r.register(m, all_tracked(m, list), Some(ids));
     }
 
     /// A@100 holds 720p and 360p, and B@200 720p and 1080p: 720p's swarm is theirs to share,
@@ -547,7 +577,7 @@ pub(crate) mod tests {
             let mut r = Registry::default();
             register(&mut r, &a, &la);
             register(&mut r, &c, &lc);
-            r.register(&a, &la, joined.clone());
+            r.register(&a, all_tracked(&a, &la), joined.clone());
             assert!(r.revisions.last().unwrap().is(&a), "A admitted last");
             assert_eq!(
                 r.withdraw(&c.a_tag(), 100),
@@ -675,6 +705,85 @@ pub(crate) mod tests {
         assert!(tracker.admits(&h), "A's hash list names it");
         assert_eq!(web.bridged(&a), None, "the bridge is in no swarm for A");
         assert!(web.serves(&a.a_tag()) && !web.serves(&c.a_tag()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A revision is served while the tracker holds a swarm its admission admitted, or the bridge
+    /// is in one for it. Registered with neither, it stays registered (the bridge's ownership and
+    /// withdrawal need it) and serves nothing.
+    #[test]
+    fn a_revision_is_served_while_the_tracker_or_the_bridge_holds_a_swarm_for_it() {
+        let (dir, store) = store("serves");
+        let (a, la) = revision(&store, &creator('a'), 100, &["720p"], "a");
+        let addr = a.a_tag();
+        let web = WebSwarms::default();
+        web.registry().register(&a, vec![], None);
+        assert!(!web.serves(&addr), "no swarm on the tracker, no bridge");
+        assert_eq!(web.registry().revisions.len(), 1, "still registered");
+        web.registry().register(&a, vec![], Some(vec![]));
+        assert!(!web.serves(&addr), "a bridge that joined nothing");
+        web.registry()
+            .register(&a, vec![], Some(vec!["720p".into()]));
+        assert!(web.serves(&addr), "the bridge is in 720p's swarm");
+        let w = web.registry().withdraw(&addr, 100);
+        assert_eq!((w.refuse, w.leave), (vec![], vec![ih("720p")]));
+        assert!(!web.serves(&addr));
+        web.registry().register(
+            &Manifest {
+                created_at: 200,
+                ..a.clone()
+            },
+            all_tracked(&a, &la),
+            None,
+        );
+        assert!(web.serves(&addr), "720p's swarm on the tracker");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A tracker with no room left admits none of A's swarms: with no bridge, A is not served, and
+    /// a watch's deletion check has nothing to keep checking. With room for one, B's first swarm
+    /// is admitted and its second refused: B is served, by that swarm alone, and its withdrawal
+    /// takes it off the tracker again.
+    #[tokio::test]
+    async fn a_revision_a_full_tracker_admitted_nothing_of_is_not_served() {
+        let (dir, store) = store("full");
+        let (a, la) = revision(&store, &creator('a'), 100, &["720p", "360p"], "a");
+        let (b, lb) = revision(&store, &creator('b'), 200, &["720p", "1080p"], "b");
+        let tracker = Tracker::new();
+        let filler = HashList {
+            v: 1,
+            video: "nfx:testnet:1:filler-video".into(),
+            files: vec![],
+            renditions: (0..nfx_node::tracker::MAX_ADMITTED)
+                .map(|i| Rendition {
+                    id: format!("r{i}"),
+                    playlist: format!("r{i}.m3u8"),
+                    bandwidth: 1,
+                    codecs: None,
+                    resolution: None,
+                })
+                .collect(),
+        };
+        tracker.admit(&filler).unwrap();
+        let web = WebSwarms::default();
+
+        web.admit(&tracker, None, &*store, &a, &la, None).await;
+        assert!(!tracker.admits(&ih("720p")) && !tracker.admits(&ih("360p")));
+        assert!(!web.serves(&a.a_tag()), "nothing of A admitted, no bridge");
+        assert!(web.registry().revisions.iter().any(|r| r.is(&a)));
+
+        let first = VideoAddr::parse("nfx:testnet:1:filler-video")
+            .unwrap()
+            .web_tracker_infohash("r0");
+        tracker.withdraw(&[first]);
+        web.admit(&tracker, None, &*store, &b, &lb, None).await;
+        assert!(tracker.admits(&ih("720p")) && !tracker.admits(&ih("1080p")));
+        assert!(web.serves(&b.a_tag()), "720p's swarm, admitted for B");
+        assert!(!web.serves(&a.a_tag()), "not by A's admission");
+
+        web.withdraw(&tracker, None, &*store, &b.a_tag(), 200).await;
+        assert!(!tracker.admits(&ih("720p")), "withdrawn with B");
+        assert!(!web.serves(&b.a_tag()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

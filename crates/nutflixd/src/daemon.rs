@@ -315,7 +315,9 @@ pub struct Daemon {
     shared: Arc<Shared>,
     /// This node's own beacons are never learned as sources.
     own: Option<String>,
-    tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// The tasks [`Daemon::shutdown`] stops: `None` once it has started, and then nothing more is
+    /// spawned ([`Daemon::spawn`]).
+    tasks: Mutex<Option<Vec<JoinHandle<()>>>>,
     /// Addresses whose beacon watch and swarm learner run.
     watching: Mutex<std::collections::BTreeSet<String>>,
     /// Addresses being fetched, seeded or served.
@@ -447,6 +449,13 @@ async fn gossip_send(
     }
 }
 
+/// Whether a deletion dated `deleted_at` withdraws more than a deletion check already did, the
+/// latest it applied dated `cutoff`: any, the first (`None`), one dated 0 included; then only a
+/// later one (NFX-02 §6: a deletion withdraws the revisions up to its own `created_at`).
+fn later(deleted_at: u64, cutoff: Option<u64>) -> bool {
+    cutoff.is_none_or(|c| deleted_at > c)
+}
+
 impl Shared {
     /// Open `manifest`'s browser-mesh swarms on the embedded tracker, from its hash list in
     /// the store (verified against the manifest again here). The tracker admits every
@@ -506,8 +515,10 @@ impl Shared {
         }
     }
 
-    /// Whether a revision of `a` (a manifest address) is served in the mesh, or has a swarm on
-    /// the embedded tracker.
+    /// Whether a revision of `a` (a manifest address) is served in the mesh, or on the embedded
+    /// tracker or the bridge: the tracker holds a swarm its admission admitted, or the bridge is in
+    /// a swarm for it ([`WebSwarms::serves`]). One the tracker was too full to admit, with no
+    /// bridge, is not served there, and keeps no watch's deletion check going.
     async fn serves(&self, a: &str) -> bool {
         if self.web.serves(a) {
             return true;
@@ -518,20 +529,25 @@ impl Shared {
         }
     }
 
-    /// A deletion dated `cutoff` withdrew `manifest` and every revision of its address up to then
-    /// (NFX-02 §6), and this video is announced no more. A revision published after it, which a
-    /// watch serves in the mesh or on the tracker, stays served until a later deletion covers it,
-    /// and nothing else checks for one: the address's task checks it ([`Checker::Task`]), so a
-    /// watch starts no check of its own. So the check goes on, asking the relays only while a
-    /// revision of the address is served ([`Shared::serves`]), and each later deletion withdraws
-    /// what it covers ([`Shared::withdraw_deleted`]). The task's check never ends while the daemon
-    /// runs: a watch may serve a later revision at any time.
+    /// A deletion dated `cutoff` (`Some`) withdrew `manifest` and every revision of its address up
+    /// to then (NFX-02 §6), and this video is announced no more. A revision published after it,
+    /// which a watch serves in the mesh or on the tracker, stays served until a later deletion
+    /// covers it, and nothing else checks for one: the address's task checks it
+    /// ([`Checker::Task`]), so a watch starts no check of its own. So the check goes on, asking the
+    /// relays only while a revision of the address is served ([`Shared::serves`]), and each later
+    /// deletion withdraws what it covers ([`Shared::withdraw_deleted`]). The task's check never
+    /// ends while the daemon runs: a watch may serve a later revision at any time.
     ///
-    /// A watch's check ([`Checker::Watch`], [`Daemon::watch`], from `cutoff` 0) is the same, but
-    /// it ends once no revision of the address is served, and the next watch that admits one
-    /// starts another; and it ends once the address's task starts checking. With neither a mesh
-    /// nor a tracker it does nothing.
-    async fn keep_withdrawing(&self, manifest: &Verified<Manifest>, mut cutoff: u64, by: Checker) {
+    /// A watch's check ([`Checker::Watch`], [`Daemon::watch`], from no `cutoff`: the first
+    /// deletion counts, whatever its date) is the same, but it ends once no revision of the
+    /// address is served, and the next watch that admits one starts another; and it ends once the
+    /// address's task starts checking. With neither a mesh nor a tracker it does nothing.
+    async fn keep_withdrawing(
+        &self,
+        manifest: &Verified<Manifest>,
+        mut cutoff: Option<u64>,
+        by: Checker,
+    ) {
         if !self.withdraws() {
             return;
         }
@@ -547,27 +563,28 @@ impl Shared {
                 continue;
             }
             if let Some(deleted_at) = self.withdraw_deleted(manifest, cutoff).await {
-                cutoff = deleted_at;
+                cutoff = Some(deleted_at);
             }
         }
     }
 
     /// The latest deletion of `manifest`'s address on the relays (NFX-02 §6), when it is dated
-    /// after `cutoff`, the date up to which this node already withdrew the address's revisions:
-    /// what it withdraws here goes ([`Shared::forget_swarms`]), and its date is returned. It is
-    /// asked of the address, whichever revision `manifest` is, and its own date is the cutoff: a
-    /// check started with one revision may find a revision served here that is older (a watch
+    /// after `cutoff`, the date up to which this node already withdrew the address's revisions
+    /// (whatever its date when `None`: none did yet, and one dated 0 counts too): what it
+    /// withdraws here goes ([`Shared::forget_swarms`]), and its date is returned. It is asked of
+    /// the address, whichever revision `manifest` is, and its own date is the cutoff: a check
+    /// started with one revision may find a revision served here that is older (a watch
     /// resolved it before the deletion and admitted it after), and a deletion dated between the
     /// two withdraws the older alone. Only an actual deletion counts: a relay that forgot the
     /// manifest (a restart) is not one.
-    async fn withdraw_deleted(&self, manifest: &Manifest, cutoff: u64) -> Option<u64> {
+    async fn withdraw_deleted(&self, manifest: &Manifest, cutoff: Option<u64>) -> Option<u64> {
         let deleted_at = self
             .relays
             .latest_deletion(manifest, CONNECT_TIMEOUT)
             .await
             .ok()
             .flatten()
-            .filter(|&at| at > cutoff)?;
+            .filter(|&at| later(at, cutoff))?;
         self.forget_swarms(&manifest.a_tag(), deleted_at).await;
         Some(deleted_at)
     }
@@ -786,6 +803,18 @@ impl Shared {
             .insert(a.to_owned(), s);
     }
 
+    /// A watch found `a`'s manifest: a video still [`VideoState::Resolving`] is
+    /// [`VideoState::Fetching`] now, waiting for a seeder or fetching. One further on (seeded,
+    /// served, withdrawn) stays as it is.
+    fn resolved(&self, a: &str) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(s) = state.get_mut(a)
+            && *s == VideoState::Resolving
+        {
+            *s = VideoState::Fetching;
+        }
+    }
+
     /// The current manifest at `a`, retried until a relay has it.
     async fn resolve(&self, a: &str) -> Result<Verified<Manifest>> {
         let (creator, video) = parse_a_tag(a)?;
@@ -910,8 +939,8 @@ impl Shared {
         let mut gossip = tokio::time::interval(GOSSIP_EVERY);
         let mut check = tokio::time::interval(self.deletion_check_every);
         self.start_check(a, Checker::Task);
-        // Up to when a deletion already withdrew the address's revisions here.
-        let mut cutoff = 0;
+        // Up to when a deletion already withdrew the address's revisions here: none yet.
+        let mut cutoff = None;
         let deleted_at = loop {
             tokio::select! {
                 _ = announce.tick() => {
@@ -954,9 +983,9 @@ impl Shared {
                     // serves here, and this one is still seeded.
                     if let Ok(Some(deleted_at)) =
                         self.relays.latest_deletion(manifest, CONNECT_TIMEOUT).await
-                        && deleted_at > cutoff
+                        && later(deleted_at, cutoff)
                     {
-                        cutoff = deleted_at;
+                        cutoff = Some(deleted_at);
                         if deleted_at < manifest.created_at {
                             self.forget_swarms(a, deleted_at).await;
                             continue;
@@ -990,7 +1019,7 @@ impl Shared {
         // (the check needs only the manifest). A later revision a watch serves here is still
         // withdrawn by the deletion that covers it.
         drop((announcer, learning, answering, seeded));
-        self.keep_withdrawing(manifest, deleted_at, Checker::Task)
+        self.keep_withdrawing(manifest, Some(deleted_at), Checker::Task)
             .await;
         Ok(())
     }
@@ -1085,18 +1114,18 @@ impl Shared {
         // revision withdraws only older ones a watch serves here.
         let mut check = tokio::time::interval(self.deletion_check_every);
         self.start_check(&a, Checker::Task);
-        let mut cutoff = 0;
+        let mut cutoff = None;
         let deleted_at = loop {
             check.tick().await;
             if let Some(deleted_at) = self.withdraw_deleted(&manifest, cutoff).await {
-                cutoff = deleted_at;
+                cutoff = Some(deleted_at);
                 if deleted_at >= manifest.created_at {
                     break deleted_at;
                 }
             }
         };
         self.set(&a, VideoState::Deleted);
-        self.keep_withdrawing(&manifest, deleted_at, Checker::Task)
+        self.keep_withdrawing(&manifest, Some(deleted_at), Checker::Task)
             .await;
         Ok(())
     }
@@ -1608,7 +1637,7 @@ impl Daemon {
             state,
             shared,
             own,
-            tasks: Mutex::new(tasks),
+            tasks: Mutex::new(Some(tasks)),
             watching: Mutex::new(cfg.fetch.iter().chain(&cfg.pull).cloned().collect()),
             seed_watched: cfg.seed_watched,
             handled: Mutex::new(
@@ -1634,11 +1663,18 @@ impl Daemon {
         self.shared.origin.clone()
     }
 
-    fn spawn(&self, task: impl std::future::Future<Output = ()> + Send + 'static) {
+    /// Run `task` until it ends or [`Daemon::shutdown`] stops it. Once shutdown has started, it is
+    /// dropped, never run: under the lock shutdown takes the tasks with, so it either stops a task
+    /// or none starts. Whether it runs.
+    fn spawn(&self, task: impl std::future::Future<Output = ()> + Send + 'static) -> bool {
         let mut tasks = self.tasks.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(tasks) = tasks.as_mut() else {
+            return false;
+        };
         // Every watch spawns one (its admission): those done are dropped, not kept for shutdown.
         tasks.retain(|t| !t.is_finished());
         tasks.push(tokio::spawn(task));
+        true
     }
 
     /// Watch a video, as a viewer: learn seeders from its beacons, resolve its manifest,
@@ -1646,7 +1682,8 @@ impl Daemon {
     /// With `seed_watched` (and a key) it is then fetched whole in the background and
     /// seeded; otherwise it is only served here and never announced. Returns the manifest
     /// once the origin holds it and its swarms are admitted, or an error after `timeout`; an
-    /// admission under way then goes on, its deletions checked. Watching twice is harmless.
+    /// admission under way then goes on, its deletions checked, until [`Daemon::shutdown`]. Once
+    /// shutdown has started, nothing more is admitted. Watching twice is harmless.
     pub async fn watch(&self, a: &str, timeout: Duration) -> Result<Verified<Manifest>> {
         let origin = self
             .shared
@@ -1694,6 +1731,7 @@ impl Daemon {
         let late = || Error::Config(format!("no seeder served {a} in time"));
         let hold = async {
             let manifest = shared.resolve(a).await?;
+            shared.resolved(a);
             let held = shared.held(a, &manifest, true).await?;
             while origin
                 .hold_renditions(&manifest, held.as_deref())
@@ -1712,17 +1750,23 @@ impl Daemon {
         // such task, by a check of the admission's own (one per address). Admitting and starting
         // that check are one task, which this caller's deadline does not cut short: what is
         // admitted while the caller waits is checked though the caller gave up before it was done
-        // (a mesh queue that was full), and no registration is left half made.
+        // (a mesh queue that was full), and no registration is left half made. Shutdown stops that
+        // task, or, once it has started, none is spawned: nothing is admitted unchecked after it.
         let (admitted, done) = tokio::sync::oneshot::channel();
-        {
+        let spawned = {
             let (shared, manifest, a) = (shared.clone(), manifest.clone(), a.to_owned());
             self.spawn(async move {
                 shared.admit_swarms(&manifest, held.as_deref()).await;
                 let _ = admitted.send(());
                 if shared.withdraws() && shared.start_check(&a, Checker::Watch) {
-                    shared.keep_withdrawing(&manifest, 0, Checker::Watch).await;
+                    shared
+                        .keep_withdrawing(&manifest, None, Checker::Watch)
+                        .await;
                 }
-            });
+            })
+        };
+        if !spawned {
+            return Err(Error::Config(format!("{a}: nutflixd is shutting down")));
         }
         if !matches!(tokio::time::timeout_at(deadline, done).await, Ok(Ok(()))) {
             return Err(late());
@@ -1779,7 +1823,13 @@ impl Daemon {
     /// blobs store is released even while a pending call still holds this daemon, so a
     /// new daemon can open the same store at once.
     pub async fn shutdown(&self) {
-        let tasks = std::mem::take(&mut *self.tasks.lock().unwrap_or_else(PoisonError::into_inner));
+        // Taken under the lock `spawn` holds: from here on, nothing more is spawned.
+        let tasks = self
+            .tasks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .unwrap_or_default();
         for task in &tasks {
             task.abort();
         }
@@ -2100,5 +2150,116 @@ mod tests {
         relays.shutdown().await;
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A daemon with an embedded relay and tracker, no key and no task, and a client of its relay;
+    /// on the relay, a revision of two renditions (720p and 360p) by `creator` dated `at`, its
+    /// files in the daemon's store.
+    struct Served {
+        dir: PathBuf,
+        store: FsStore,
+        creator: Keys,
+        daemon: Daemon,
+        relays: Relays,
+        m: Verified<Manifest>,
+    }
+
+    impl Served {
+        async fn start(name: &str, at: u64) -> Self {
+            let dir = std::env::temp_dir().join(format!("nutflixd-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let creator = Keys::generate();
+            let store = FsStore::open(dir.join("store")).unwrap();
+            let author = creator.public_key().to_hex();
+            let (m, _) = revision(&store, &author, at, &["720p", "360p"], "a");
+            let daemon = Daemon::start(Config {
+                store: dir.join("store"),
+                namespaces: vec![m.addr.namespace().clone()],
+                internal_origin: true,
+                embed_relay: Some("127.0.0.1:0".parse().unwrap()),
+                embed_tracker: Some("127.0.0.1:0".parse().unwrap()),
+                deletion_check_every: Some(Duration::from_millis(500)),
+                ..Config::default()
+            })
+            .await
+            .unwrap();
+            let relays = Relays::connect(
+                std::slice::from_ref(daemon.relay_url.as_ref().unwrap()),
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+            let (ev, m) = sign_manifest(&creator, &m, at).await.unwrap();
+            relays.publish(&ev).await.unwrap();
+            Self {
+                dir,
+                store,
+                creator,
+                daemon,
+                relays,
+                m,
+            }
+        }
+
+        /// Whether the tracker admits rendition `id`'s swarm.
+        fn open(&self, id: &str) -> bool {
+            let tracker = self.daemon.tracker().unwrap();
+            tracker.admits(&self.m.addr.web_tracker_infohash(id))
+        }
+
+        async fn delete(&self, at: u64) {
+            let a = self.m.a_tag();
+            let del = sign_deletion(&self.creator, std::slice::from_ref(&a), at)
+                .await
+                .unwrap();
+            self.relays.publish(&del).await.unwrap();
+        }
+    }
+
+    /// A deletion withdraws the revisions up to its own `created_at` (NFX-02 §6), so one dated 0
+    /// withdraws a revision dated 0: a check that has applied no deletion yet takes the first,
+    /// whatever its date.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_deletion_dated_zero_withdraws_a_revision_dated_zero() {
+        let s = Served::start("dated-zero", 0).await;
+        let watched = s.daemon.watch(&s.m.a_tag(), Duration::from_secs(30)).await;
+        assert_eq!(watched.unwrap().created_at, 0);
+        assert!(s.open("720p") && s.open("360p"), "admitted");
+        s.delete(0).await;
+        until("its check withdrew it", || {
+            !s.open("720p") && !s.open("360p")
+        })
+        .await;
+        s.relays.shutdown().await;
+        s.daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&s.dir);
+    }
+
+    /// A watch that holds its revision once shutdown has started admits nothing, and leaves no
+    /// task behind to admit it: shutdown took the tasks it stops under the lock a task is spawned
+    /// under, and none is spawned after that. The watch is not polled while shutdown runs.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_watch_that_holds_its_revision_after_shutdown_started_admits_nothing() {
+        let s = Served::start("after-shutdown", unix_now() - 40).await;
+        let a = s.m.a_tag();
+        // Its hash list is not in the store yet: the watch finds the manifest, then waits.
+        let root = s.m.root_hex();
+        let list = s.store.get(&root).unwrap();
+        s.store.remove(&root).unwrap();
+        let watch = s.daemon.watch(&a, Duration::from_secs(30));
+        tokio::pin!(watch);
+        let fetching = || s.daemon.state().get(&a) == Some(&VideoState::Fetching);
+        tokio::select! {
+            r = &mut watch => panic!("held with no hash list: {r:?}"),
+            () = until("the watch waits for the hash list", fetching) => {}
+        }
+        s.daemon.shutdown().await;
+        s.store.put(&list).unwrap();
+        let after = watch.await;
+        assert!(after.is_err(), "{after:?}");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!s.open("720p") && !s.open("360p"), "nothing admitted");
+        s.relays.shutdown().await;
+        let _ = std::fs::remove_dir_all(&s.dir);
     }
 }

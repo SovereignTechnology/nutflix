@@ -2938,14 +2938,15 @@ async fn a_check_started_with_a_later_revision_withdraws_an_earlier_one_served_a
     let b_only = |s: &nfx_node::mesh::MeshStatus| s.rooms == 2 && s.video_rooms == 1;
     let now = unix_now();
 
-    // Revision A: the first watch resolves it, then waits for its hash list.
+    // Revision A: the first watch resolves it, then waits for its hash list. Only then is A
+    // deleted and B published, so it is A that the first watch admits, never B.
     let (ev, _) = sign_manifest(&creator, &manifest, now - 40).await.unwrap();
     relays.publish(&ev).await.unwrap();
     let first = node.watch(&a, WAIT);
     tokio::pin!(first);
     tokio::select! {
         r = &mut first => panic!("A held with no hash list: {r:?}"),
-        () = tokio::time::sleep(Duration::from_secs(3)) => {}
+        () = until_state(&node, &a, &VideoState::Fetching) => {}
     }
 
     // A deleted, B published: the second watch serves B, and its check starts with B.

@@ -511,14 +511,12 @@ impl Uploader {
         let (cache, store) = (&mut self.cache, &*self.store);
         let empty = VideoFiles::default();
         let room = MAX_QUEUED.saturating_sub(*queued);
-        f.refill(
-            ch.buffered_amount(),
-            room,
-            files.unwrap_or(&empty),
-            store,
-            &mut |sha| cache.get(sha, store),
-        );
-        let Some((_, msg)) = f.out.front() else {
+        let files = files.unwrap_or(&empty);
+        f.refill(ch.buffered_amount(), room, files, store, &mut |sha| {
+            cache.get(sha, store)
+        });
+        // A `list` answer is what holds now, when it is written.
+        let Some(msg) = f.next_out(files, store) else {
             return false;
         };
         match ch.write(true, msg) {
