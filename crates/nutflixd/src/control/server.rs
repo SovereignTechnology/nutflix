@@ -21,13 +21,15 @@
 //! Everything else is the [`Handler`]'s.
 
 use std::collections::VecDeque;
-use std::fs::{File, OpenOptions, Permissions, TryLockError};
+use std::ffi::OsString;
+use std::fs::{File, TryLockError};
 use std::future::Future;
-use std::os::unix::fs::{FileTypeExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use rustix::fs::{AtFlags, FileType, Gid, Mode, OFlags};
 use serde::Serialize;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{UnixListener, UnixStream};
@@ -67,7 +69,12 @@ pub fn answer<T: Serialize>(result: &T) -> Answer {
 /// what to do.
 ///
 /// Each call runs as a task of its own, to its end, even when the client that asked has
-/// gone: a call is never cut off part way.
+/// gone: a call is never cut off part way. The server sets it no deadline, so a call that
+/// never ends holds one of the two connections for good and [`Listener::serve`] never
+/// returns: every wait on the network is the handler's to bound.
+///
+/// A refusal goes out as its code and that code's fixed text, never the handler's
+/// `message`, and with its `field` only when that is a name (§3).
 pub trait Handler: Send + Sync + 'static {
     /// What `hello` reports: the node's key, capabilities, pinned settings and namespaces.
     /// The server sets the protocol version, the node's version and the `shutdown`
@@ -121,6 +128,11 @@ impl Default for Limits {
 pub struct Listener {
     listener: UnixListener,
     path: PathBuf,
+    /// The directory checked at bind, held open: the lock, the socket's mode and group, and
+    /// its removal all work in it, never by the path, which may lead elsewhere since.
+    dir: OwnedFd,
+    /// The socket's name in `dir`.
+    name: OsString,
     /// Held for the listener's life: one node for a control directory.
     _lock: File,
     own_uid: u32,
@@ -144,9 +156,10 @@ impl Listener {
         if !path.is_absolute() {
             return Err(refuse("give an absolute path"));
         }
-        let (Some(dir), Some(_)) = (path.parent(), path.file_name()) else {
+        let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
             return Err(refuse("name a socket file inside a directory"));
         };
+        let name = name.to_owned();
         if path.as_os_str().len() > SUN_PATH_MAX {
             return Err(refuse("the path is too long for a Unix socket (107 bytes)"));
         }
@@ -160,14 +173,22 @@ impl Listener {
                  through its group: name a group they are in with --control-group",
             ));
         }
-        crate::private::dir(dir, "control directory", group)?;
+        // From here on everything works in the directory checked, held open, and follows no
+        // symlink: a directory put at the same path since (by whoever can write to its
+        // parent) is never used. Only `bind` takes a path, as Linux has no `bindat`; the
+        // socket it made is then looked for in the directory checked.
+        let dir = crate::private::dir(dir, "control directory", group)?;
 
-        let lock = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(dir.join(LOCK_NAME))?;
+        // NONBLOCK: a FIFO here fails to open instead of waiting for a reader. It has no
+        // effect on a regular file or its lock.
+        let lock = rustix::fs::openat(
+            &dir,
+            LOCK_NAME,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(io)?;
+        let lock = File::from(lock);
         match lock.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
@@ -177,17 +198,21 @@ impl Listener {
         }
         // The lock is ours, so nothing is listening on a socket file left here: it is a
         // dead node's. Anything that is not a socket is not ours to remove.
-        match std::fs::symlink_metadata(&path) {
-            Ok(meta) if meta.file_type().is_socket() => std::fs::remove_file(&path)?,
+        match rustix::fs::statat(&dir, &name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) if FileType::from_raw_mode(st.st_mode).is_socket() => {
+                rustix::fs::unlinkat(&dir, &name, AtFlags::empty()).map_err(io)?;
+            }
             Ok(_) => return Err(refuse("exists and is not a socket")),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
+            Err(rustix::io::Errno::NOENT) => {}
+            Err(e) => return Err(io(e)),
         }
         let (quit, _) = watch::channel(false);
         // Built at once, so a failure below removes the socket (see `Drop`).
         let listener = Self {
             listener: UnixListener::bind(&path)?,
             path,
+            dir,
+            name,
             _lock: lock,
             own_uid,
             allow_uids,
@@ -195,12 +220,26 @@ impl Listener {
             quit,
             limits: Limits::default(),
         };
+        let (dir, name) = (&listener.dir, &listener.name);
+        // The socket must be in the directory checked. If the path led elsewhere when it
+        // was bound, it is not served.
+        match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) if FileType::from_raw_mode(st.st_mode).is_socket() => {}
+            _ => {
+                return Err(Error::Config(format!(
+                    "--control {}: its directory was replaced while the socket was bound",
+                    listener.path.display()
+                )));
+            }
+        }
         // The directory already keeps out everyone it should; this is the second lock.
         // Closed to all but this user first, then given to the group.
-        std::fs::set_permissions(&listener.path, Permissions::from_mode(0o600))?;
+        rustix::fs::chmodat(dir, name, Mode::from_raw_mode(0o600), AtFlags::empty()).map_err(io)?;
         if let Some(gid) = group {
-            std::os::unix::fs::lchown(&listener.path, None, Some(gid))?;
-            std::fs::set_permissions(&listener.path, Permissions::from_mode(0o660))?;
+            let gid = Some(Gid::from_raw(gid));
+            rustix::fs::chownat(dir, name, None, gid, AtFlags::SYMLINK_NOFOLLOW).map_err(io)?;
+            rustix::fs::chmodat(dir, name, Mode::from_raw_mode(0o660), AtFlags::empty())
+                .map_err(io)?;
         }
         Ok(listener)
     }
@@ -263,7 +302,12 @@ impl Listener {
         loop {
             tokio::select! {
                 _ = &mut drained => break,
-                accepted = self.listener.accept() => drop(accepted),
+                accepted = self.listener.accept() => {
+                    if accepted.is_err() {
+                        // As above: do not spin while requests finish.
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                }
             }
         }
     }
@@ -283,9 +327,15 @@ impl Listener {
 
 impl Drop for Listener {
     fn drop(&mut self) {
-        // The lock is still held here, so the file at the path is this listener's.
-        let _ = std::fs::remove_file(&self.path);
+        // The lock is still held here, so the socket of this name in the directory checked
+        // is this listener's. Never by the path: a directory put there since may hold
+        // another node's socket.
+        let _ = rustix::fs::unlinkat(&self.dir, &self.name, AtFlags::empty());
     }
+}
+
+fn io(e: rustix::io::Errno) -> Error {
+    Error::Io(e.into())
 }
 
 /// Whether a peer with `uid` may use the socket of a node running as `own`.
@@ -359,9 +409,12 @@ async fn connection<H: Handler>(
     let mut rate = Rate::new(limits.per_sec);
     loop {
         // Waiting: the only time the idle limit runs, and the only time a stop cuts in.
+        // Biased, so a stop always wins over a request already waiting to be read: one
+        // that came after it is never begun.
         let incoming = tokio::select! {
-            incoming = next_frame(&mut stream, limits) => incoming,
+            biased;
             () = stopped(stop) => Incoming::Closed,
+            incoming = next_frame(&mut stream, limits) => incoming,
         };
         let body = match incoming {
             Incoming::Frame(body) => body,
@@ -380,11 +433,14 @@ async fn connection<H: Handler>(
             let id = proto::decode::<Request>(&body).map_or(0, |r| r.id);
             (Reply::err(id, ErrorCode::RateLimited), false)
         };
-        if !send(&mut stream, &reply, limits.frame).await {
-            return;
-        }
+        let sent = send(&mut stream, &reply, limits.frame).await;
+        // A `shutdown` begun is finished like any other request: the node is told even
+        // when the client left before its answer could be written.
         if quit {
             shared.quit.send_replace(true);
+            return;
+        }
+        if !sent {
             return;
         }
     }
@@ -503,21 +559,42 @@ async fn respond<H: Handler>(
                 },
                 // A result is an object (§3); anything else is the node's failure.
                 Ok(_) => Reply::err(id, ErrorCode::Internal),
-                Err(e) => Reply::err_with(id, e),
+                Err(e) => Reply::err_with(id, refusal(e)),
             };
             (reply, false)
         }
     }
 }
 
+/// A handler's refusal as it is sent (§3): its code with that code's fixed text, and the
+/// field it names only when that is a name. Whatever else a handler put in it (a value the
+/// client sent, a path, a key) never leaves the node.
+fn refusal(e: ErrorBody) -> ErrorBody {
+    let code = match e.code {
+        // Only the server answers a version, and `unknown` is not a code a node sends.
+        ErrorCode::UnsupportedVersion | ErrorCode::Unknown => ErrorCode::Internal,
+        code => code,
+    };
+    ErrorBody {
+        field: e.field.filter(|f| is_name(f)),
+        ..ErrorBody::new(code)
+    }
+}
+
+/// A parameter's or a setting's name as the protocol spells them: lowercase letters and
+/// `_`, at most 32. No key, address, URL, path or npub is one.
+fn is_name(s: &str) -> bool {
+    (1..=32).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+}
+
 /// What a change is about, for its log line: a video's address or the names of the
 /// settings. Nothing else a client sent is logged.
 fn subject(call: &Call) -> String {
     match call {
-        Call::Add(v) | Call::Pause(v) | Call::Resume(v) => format!(" {}", printable(&v.a, 200)),
+        Call::Add(v) | Call::Pause(v) | Call::Resume(v) => address(&v.a),
         Call::Remove(r) => {
             let files = if r.delete_files { " and its files" } else { "" };
-            format!(" {}{files}", printable(&r.a, 200))
+            format!("{}{files}", address(&r.a))
         }
         Call::SettingsSet(set) => {
             let s = &set.settings;
@@ -541,10 +618,20 @@ fn subject(call: &Call) -> String {
 fn made(result: &Answer) -> String {
     match result {
         Ok(serde_json::Value::Object(o)) => match o.get("a") {
-            Some(serde_json::Value::String(a)) => format!(" {}", printable(a, 200)),
+            Some(serde_json::Value::String(a)) => address(a),
             _ => String::new(),
         },
         _ => String::new(),
+    }
+}
+
+/// ` <a>` for a log line when `a` is a video's address, and nothing when it is not. A
+/// client's `a` is only a string up to here: what a user pasted by mistake (a secret key in
+/// hex, as a key file holds it, or an nsec) is never written to the log.
+fn address(a: &str) -> String {
+    match nfx_proto::beacon::parse_a_tag(a) {
+        Ok(_) => format!(" {a}"),
+        Err(_) => String::new(),
     }
 }
 
@@ -572,14 +659,19 @@ async fn send(stream: &mut UnixStream, reply: &Reply, within: Duration) -> bool 
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::MetadataExt as _;
+    use std::fs::Permissions;
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
     use std::sync::Mutex;
 
-    use super::proto::{List, ListOk, Remove, SettingsPatch, SettingsSet, StatusOk, VideoRef};
+    use super::proto::{
+        List, ListOk, Lookup, PublishStatus, Remove, SettingsPatch, SettingsSet, StatusOk, VideoRef,
+    };
     use super::*;
 
-    const A: &str =
-        "38504:abababababababababababababababababababababababababababababababab:nfx:testnet:1:v";
+    const A: &str = concat!(
+        "38504:abababababababababababababababababababababababababababababababab",
+        ":nfx:testnet:1:big-buck-bunny",
+    );
 
     #[derive(Default)]
     struct Fake {
@@ -639,6 +731,20 @@ mod tests {
                 // A result that is not an object.
                 Call::Routes(_) => Ok(serde_json::Value::from(5)),
                 Call::Resume(_) => panic!("a handler that fails"),
+                // Refusals a careless handler writes: the client's value in the text and in
+                // `field`, a version, and a code no node sends.
+                Call::Sources(v) => Err(ErrorBody {
+                    code: ErrorCode::NotFound,
+                    message: format!("no such video: {}", v.a),
+                    field: Some(v.a),
+                    proto: Some(proto::PROTO),
+                }),
+                Call::Lookup(_) => Err(ErrorBody::about(ErrorCode::Invalid, "npub")),
+                Call::SettingsGet => Err(ErrorBody::new(ErrorCode::Unknown)),
+                Call::PublishStatus(_) => Err(ErrorBody {
+                    proto: Some(proto::PROTO),
+                    ..ErrorBody::new(ErrorCode::UnsupportedVersion)
+                }),
                 _ => answer(&Done {}),
             };
             self.finished.lock().unwrap().push(method);
@@ -872,6 +978,14 @@ mod tests {
         std::fs::write(&file, b"mine").unwrap();
         assert!(refusal(&file).contains("is not a socket"));
         assert_eq!(std::fs::read(&file).unwrap(), b"mine");
+
+        // A lock file that is a symlink is not followed: nothing is made where it points.
+        let locked = d.join("locked");
+        crate::private::dir(&locked, "test directory", None).unwrap();
+        let target = d.join("elsewhere");
+        std::os::unix::fs::symlink(&target, locked.join(LOCK_NAME)).unwrap();
+        assert!(Listener::bind(options(&locked.join("control.sock"))).is_err());
+        assert!(std::fs::symlink_metadata(&target).is_err());
     }
 
     #[tokio::test]
@@ -1059,6 +1173,114 @@ mod tests {
         assert!(c.call(4, &Call::Status).await.unwrap().error.is_none());
         node.stop.send_replace(true);
         node.task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_refusal_carries_its_code_s_own_words_and_a_field_only_by_name() {
+        let path = scratch("refusal").join("ctl").join("control.sock");
+        let node = start(Listener::bind(options(&path)).unwrap());
+        let mut c = Client::greeted(&path).await;
+        // The handler wrote the client's value into the text and into `field`, and added a
+        // version: only the code goes out, in its own words.
+        let pasted = Call::Sources(VideoRef {
+            a: format!("{A}?{}", "7f".repeat(32)),
+        });
+        let reply = c.call(2, &pasted).await.unwrap();
+        assert_eq!(reply.error, Some(ErrorBody::new(ErrorCode::NotFound)));
+        // A field that is a name goes out as it is.
+        let lookup = Call::Lookup(Lookup {
+            npub: format!("npub1{}", "q".repeat(58)),
+            namespace: "nfx:testnet:1".to_owned(),
+            cursor: None,
+        });
+        let reply = c.call(3, &lookup).await.unwrap();
+        assert_eq!(
+            reply.error,
+            Some(ErrorBody::about(ErrorCode::Invalid, "npub"))
+        );
+        // A code no node sends, and a version only the server answers: the node failed.
+        assert_eq!(c.code(4, &Call::SettingsGet).await, ErrorCode::Internal);
+        let status = Call::PublishStatus(PublishStatus {
+            attempt: "0".repeat(32),
+        });
+        let reply = c.call(5, &status).await.unwrap();
+        assert_eq!(reply.error, Some(ErrorBody::new(ErrorCode::Internal)));
+        node.stop.send_replace(true);
+    }
+
+    #[test]
+    fn a_field_is_sent_only_when_it_is_a_name() {
+        for name in ["a", "npub", "iroh_relays", "cap_bytes", "settings"] {
+            assert!(is_name(name), "{name}");
+        }
+        let long = "x".repeat(33);
+        for value in [
+            "",
+            "npub1qqqq",
+            "wss://relay.example.org",
+            "/home/me/bunny.pkg",
+            A,
+            "Bunny",
+            &long,
+        ] {
+            assert!(!is_name(value), "{value}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_node_removes_only_its_own_socket_when_its_directory_was_replaced() {
+        let d = scratch("replaced");
+        let path = d.join("ctl").join("control.sock");
+        let first = Listener::bind(options(&path)).unwrap();
+        // The directory is moved away, and a second node takes the path: a new directory,
+        // with a lock of its own.
+        std::fs::rename(d.join("ctl"), d.join("moved")).unwrap();
+        let node = start(Listener::bind(options(&path)).unwrap());
+        // The first goes, and removes its socket where it bound it, never the second's.
+        drop(first);
+        assert!(!d.join("moved").join("control.sock").exists());
+        Client::greeted(&path).await;
+        node.stop.send_replace(true);
+        node.task.await.unwrap();
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn a_stop_wins_over_a_request_that_came_after_it() {
+        let path = scratch("stop-first").join("ctl").join("control.sock");
+        let listener = Listener::bind(options(&path)).unwrap();
+        let node = start_with(listener, slow(Duration::from_millis(300)));
+        let mut c = Client::greeted(&path).await;
+        // A slow request, and another written right behind it.
+        let mut both = proto::encode(&Request::new(2, &Call::Pause(video()))).unwrap();
+        both.extend(proto::encode(&Request::new(3, &Call::Status)).unwrap());
+        c.write(&both).await;
+        eventually("the pause began", || {
+            *node.handler.calls.lock().unwrap() == ["pause"]
+        })
+        .await;
+        node.stop.send_replace(true);
+        // The one begun is answered; the one waiting behind it is never begun.
+        assert_eq!(c.reply().await.unwrap().id, 2);
+        assert!(c.reply().await.is_none());
+        node.task.await.unwrap();
+        assert_eq!(*node.handler.calls.lock().unwrap(), ["pause"]);
+    }
+
+    #[tokio::test]
+    async fn a_shutdown_is_carried_out_when_its_client_leaves_before_the_answer() {
+        let path = scratch("quit-gone").join("ctl").join("control.sock");
+        let mut allowed = options(&path);
+        allowed.allow_shutdown = true;
+        let mut node = start(Listener::bind(allowed).unwrap());
+        let mut c = Client::greeted(&path).await;
+        c.send(2, &Call::Shutdown).await;
+        drop(c);
+        timeout(Duration::from_secs(5), node.quit.wait_for(|quit| *quit))
+            .await
+            .expect("the node was never told to quit")
+            .unwrap();
+        node.stop.send_replace(true);
     }
 
     #[tokio::test]
@@ -1351,11 +1573,23 @@ mod tests {
         assert_eq!(subject(&Call::Pause(video())), format!(" {A}"));
         assert_eq!(
             subject(&Call::Remove(Remove {
-                a: format!("{A}\ncontrol: shutdown: ok"),
+                a: A.to_owned(),
                 delete_files: true,
             })),
-            format!(" {A}control: shutdown: ok and its files")
+            format!(" {A} and its files")
         );
+        // What is not an address is not logged at all: a line of its own, or a secret key
+        // pasted into the address field, in hex as a key file holds it or as an nsec.
+        let hex = "7f".repeat(32);
+        let nsec = format!("nsec1{}", "q".repeat(58));
+        for a in [format!("{A}\ncontrol: shutdown: ok"), hex, nsec] {
+            assert_eq!(subject(&Call::Add(VideoRef { a: a.clone() })), "");
+            let r = Remove {
+                a,
+                delete_files: true,
+            };
+            assert_eq!(subject(&Call::Remove(r)), " and its files");
+        }
         let set = Call::SettingsSet(SettingsSet {
             settings: SettingsPatch {
                 relays: Some(vec!["wss://relay.example.org".to_owned()]),
@@ -1367,10 +1601,12 @@ mod tests {
         assert_eq!(subject(&set), " relays,seeding");
         assert_eq!(subject(&Call::KeyCreate), "");
 
-        // A publish names the address it made, cleaned the same way; nothing else a
+        // A publish names the address it made, checked the same way; nothing else a
         // result carries is logged, a key least of all.
-        let published = Ok(serde_json::json!({"a": format!("{A}\nx"), "relays": 3}));
-        assert_eq!(made(&published), format!(" {A}x"));
+        let published = Ok(serde_json::json!({"a": A, "relays": 3}));
+        assert_eq!(made(&published), format!(" {A}"));
+        let odd = Ok(serde_json::json!({"a": format!("{A}\nx"), "relays": 3}));
+        assert_eq!(made(&odd), "");
         let key = Ok(serde_json::json!({"npub": "npub1qqqq"}));
         assert_eq!(made(&key), "");
         assert_eq!(made(&Ok(serde_json::json!({"a": 5}))), "");

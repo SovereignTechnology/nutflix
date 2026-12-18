@@ -23,7 +23,7 @@ use crate::{Error, Result};
 /// Refused, with or without `group`: a symlink (it is not followed), anything that is not a
 /// directory, and another user's directory. Without `group`: a directory open to group or
 /// others. With it: one open to others, writable by its group, or open to a group other
-/// than `group`.
+/// than `group`; and a `group` of -1, which `chown` reads as "no change".
 ///
 /// The directory is returned open, as it was checked: work relative to it, and a directory
 /// put at the same path afterwards is never used.
@@ -60,6 +60,13 @@ pub fn dir(dir: &Path, what: &str, group: Option<u32>) -> Result<OwnedFd> {
         }
         return Ok(file.into());
     };
+    // To chown, -1 means "leave the group as it is": the directory would be opened to the
+    // group it has, not to the one named.
+    if gid == u32::MAX {
+        return Err(refuse(
+            "cannot be put in group 4294967295 (-1): name a real group",
+        ));
+    }
     if mode & 0o007 != 0 {
         return Err(refuse("is open to others; chmod 710 it"));
     }
@@ -239,6 +246,18 @@ mod tests {
             );
             assert_eq!(mode_and_gid(&path), (mode, g));
         }
+    }
+
+    #[test]
+    fn a_group_of_minus_one_is_refused_and_nothing_is_opened() {
+        let d = scratch("minus-one");
+        let path = d.join("private");
+        dir(&path, "test directory", None).unwrap();
+        let e = dir(&path, "test directory", Some(u32::MAX))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("name a real group"), "{e}");
+        assert_eq!(mode_and_gid(&path), (0o700, egid()));
     }
 
     #[test]
