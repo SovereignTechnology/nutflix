@@ -26,9 +26,9 @@ and `mpv`/ffmpeg natively, and hash-addressed chunks dedupe across renditions.
 
 The manifest (NFX-02) anchors one document: the **hash list**, whose sha256 is the
 manifest's `root` tag. The hash list is fetched by `root` (so it is itself
-hash-verified on arrival) from any origin/seeder and MUST NOT be trusted from any
-other source. Canonical address: `GET <base>/<root-hex>`, `<base>` being an origin's
-base URL (§6).
+hash-verified on arrival) from any origin, seeder or peer (NFX-10 §6.10), and a reader
+MUST NOT trust it for any reason but that it hashes to `root`. Canonical address:
+`GET <base>/<root-hex>`, `<base>` being an origin's base URL (§6).
 
 Format: UTF-8 JSON (schema: `schemas/hashlist.schema.json`). No canonicalization
 rules are needed — `root` commits to the exact bytes.
@@ -61,6 +61,11 @@ Rules:
 - Segment entries SHOULD carry `dur_ms`; playlist entries are generated content
   (§3), not fetched names — their *bytes* still ride the same hash-addressed plane.
 - `segs` in the manifest MUST equal `len(files)`.
+- `renditions` has 1 to 32 entries, so a peer can name each in a file channel's `have`
+  (NFX-10 §6.10).
+- A hash list is at most 16 MiB (16,777,216 bytes). A packager MUST NOT write a longer one,
+  and a reader reads at most that much of one from any source, origin or peer (NFX-10 §6.10,
+  NFX-12 §4), so every valid hash list reaches every reader.
 - `renditions[].id` values are unique, and `meta` is reserved (NFX-03 §4).
   `renditions[].playlist` MUST equal the `name` of a `files` entry whose role is
   `playlist`. No two renditions name the same playlist, and their playlists' sha256
@@ -112,8 +117,10 @@ An **origin** is an HTTPS base URL serving hash-addressed bytes under it: scheme
 port and path, any trailing `/` dropped, with no query, fragment or credentials, as a
 beacon's `https` endpoint names one (NFX-03 §4) and as NFX-07 §4 pays one. So one host
 may hold several origins, each under a path of its own, and one at a host's root has an
-empty path. Every network needs ≥1 (manifest mirroring, browser genesis,
-censored-shutdown backstop). With `<base>` the origin's base URL:
+empty path. A network SHOULD have at least one, for manifest mirroring and as a
+backstop when its peers are censored or shut down. A browser needs none to start: it can
+take the hash list, playlists and init segments from peers (NFX-10 §§6.9–6.10). With
+`<base>` the origin's base URL:
 
 - `GET <base>/<sha256-hex>[.<ext>]` → file bytes. The extension is optional and ignored
   for lookup (as in BUD-01), so the content names of §3 (`<hex>.m4s`, `<hex>.mp4`,
@@ -224,3 +231,18 @@ server generalizes to an origin when its admin pins NFX-05 content.
   document is frozen again, a change to it is an edit in place with a line in this changelog,
   and a regenerated vector where it touches one; the freeze gate of NFX-01 §4 does not apply
   to it until then.
+- 2026-12-01 (ADR 0112): a browser needs no origin to start. §6 no longer says
+  every network needs an origin for "browser genesis": a browser can take its start-up
+  files from peers over NFX-10's file channel (§6.10), so a network SHOULD have an origin,
+  for manifest mirroring and as a backstop, and is conformant without one (was: "Every
+  network needs ≥1 (manifest mirroring, browser genesis, censored-shutdown backstop)"). §2
+  names a peer beside an origin or a seeder as where a hash list may come from, trusted
+  only because it hashes to `root` (was: "from any origin/seeder and MUST NOT be trusted
+  from any other source"). §2 caps `renditions` at 32, so a file channel's `have` can name
+  each by its index (was: no limit; no hash list made so far has more), and
+  `hashlist-invalid.json` gains a 33-rendition case with the reference implementation; the
+  schema says `maxItems` 32. §2 bounds a hash list at 16 MiB, the cap every reader already
+  applied (the web player over HTTPS, nfx-node, NFX-12 §4), so a valid hash list reaches every
+  reader, a peer included (was: no bound in this section). No other artifact, wire format or
+  check changes: a hash list is still fetched by `root` and verified against it, wherever it
+  comes from.

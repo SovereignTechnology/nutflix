@@ -8,7 +8,8 @@
 //! same behind a DNAT: the endpoint bound on loopback and told a public address, which the
 //! peer alone reaches, through a DNAT in the test. Then two endpoints in one room, which find
 //! and connect to each other the same way; and an endpoint with two STUN servers, one of which
-//! lies about its mapping, which a browser still reaches.
+//! lies about its mapping, which a browser still reaches. And an endpoint that joins a second
+//! room, whose presence in each room stays 10 s apart.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -482,6 +483,104 @@ async fn two_endpoints_in_one_room_find_and_connect_to_each_other() {
     b.shutdown().await;
     let _ = std::fs::remove_dir_all(&da);
     let _ = std::fs::remove_dir_all(&db);
+}
+
+/// Each `connect` from `key` the listener receives until `end`: the room it names (`P`) and
+/// when it arrived, appended to `got`.
+async fn connects_until(
+    notes: &mut Pin<Box<dyn Stream<Item = ns::ClientNotification> + Send>>,
+    key: &str,
+    end: Instant,
+    got: &mut Vec<(String, Instant)>,
+) {
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        let Ok(Some(n)) = tokio::time::timeout(left, notes.next()).await else {
+            return;
+        };
+        let ns::ClientNotification::Event { event, .. } = n else {
+            continue;
+        };
+        let ev: Event = serde_json::from_str(&event.as_json()).unwrap();
+        let first = |name: &str| ev.tag_values(name).next().and_then(|v| v.first()).cloned();
+        if ev.pubkey == key && first("t").as_deref() == Some("connect") {
+            got.push((first("P").unwrap(), Instant::now()));
+        }
+    }
+}
+
+/// Joining a second room replaces the subscriptions on a relay that stays connected: that is
+/// no relay just connected, so the first room's presence does not go again within 10 s, and
+/// the new room's goes at once (NFX-10 §6.6).
+#[tokio::test(flavor = "multi_thread")]
+async fn joining_another_room_keeps_each_rooms_presence_10_s_apart() {
+    let (_relay, url) = relay().await;
+    let d = dir("second-room");
+    let (store, v) = common::vector_store(&d);
+    let store = Arc::new(store);
+    let mesh = Mesh::start(store.clone(), config(&url)).await.unwrap();
+    let mut other = v.list.clone();
+    other.video = other.video.replace("salt-flats-dusk", "salt-flats-dawn");
+    assert_ne!(other.video, v.list.video);
+    let room_of = |list: &HashList| {
+        let video = VideoAddr::parse(&list.video).unwrap();
+        Room::derive(&video.web_stream_swarm_id("720p"))
+            .pubkey()
+            .to_owned()
+    };
+    let (first, second) = (room_of(&v.list), room_of(&other));
+    // A listener in both rooms. It sends nothing: a presence would be a newcomer to answer.
+    let client = ns::Client::default();
+    client.add_relay(&url).await.unwrap();
+    client.connect().and_wait(Duration::from_secs(5)).await;
+    let mut notes = client.notifications();
+    let filter = ns::Filter::new()
+        .kind(ns::Kind::from(signal::KIND_SIGNAL))
+        .custom_tags(
+            ns::SingleLetterTag::UPPERCASE_P,
+            [first.clone(), second.clone()],
+        )
+        .since(ns::Timestamp::from(unix_now() - 60));
+    client.subscribe(filter).await.unwrap();
+    let key = mesh.session_key().to_owned();
+    let mut got = Vec::new();
+
+    mesh.serve(&v.list, &*store, None).await.unwrap();
+    let deadline = Instant::now() + WAIT;
+    while got.is_empty() {
+        assert!(Instant::now() < deadline, "no presence in the first room");
+        let end = Instant::now() + Duration::from_millis(500);
+        connects_until(&mut notes, &key, end, &mut got).await;
+    }
+    mesh.serve(&other, &*store, None).await.unwrap();
+    until(&mesh, "the second room is joined", |s| s.rooms == 2).await;
+    let end = Instant::now() + Duration::from_secs(12);
+    connects_until(&mut notes, &key, end, &mut got).await;
+
+    assert!(
+        got.iter().any(|(r, _)| *r == second),
+        "the new room's presence"
+    );
+    for room in [&first, &second] {
+        let at: Vec<Instant> = got
+            .iter()
+            .filter(|(r, _)| r == room)
+            .map(|&(_, t)| t)
+            .collect();
+        for w in at.windows(2) {
+            assert!(
+                w[1] - w[0] >= Duration::from_secs(9),
+                "two connects in one room {:?} apart (NFX-04 §2)",
+                w[1] - w[0]
+            );
+        }
+    }
+    mesh.shutdown().await;
+    client.shutdown().await;
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[tokio::test(flavor = "multi_thread")]

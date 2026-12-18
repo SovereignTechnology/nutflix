@@ -150,8 +150,8 @@ closes the channel.
 **Receiver duties.**
 
 - Spool each file to disk, not to memory, and cap it at its `files[].size` from the hash list; the
-  hash list itself at 16 MiB. A source that sends more bytes than the cap, or `end` before the
-  size, has served a mismatch.
+  hash list itself at 16 MiB (NFX-05 §2's bound). A source that sends more bytes than the cap, or
+  `end` before the size, has served a mismatch.
 - Verify `sha256(bytes) == sha` before use or storage (NFX-05 §4). A mismatch discards the source
   for the session (NFX-05 §4). Nothing here verifies bytes as they arrive, so a lying seeder
   wastes at most one file's `size` per request before it is caught: the bound NFX-06 §2 also
