@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use nfx_proto::file_channel::{self as fc, Admit, Asked, Message, Read};
-use nfx_proto::hashlist::{HashList, Role};
+use nfx_proto::hashlist::{self, HashList, Role};
 
 use crate::store::ContentStore;
 
@@ -32,7 +32,8 @@ pub(crate) const RECHECK_EVERY: u32 = 30;
 /// The most bytes of files the file channels of one endpoint hold for answers under way, at
 /// once ([`InFlight`]): a file is held whole from when its answer begins until its last `data`
 /// is queued, or the answer ends. One file several answers hold counts once. A file that would
-/// pass it is answered `busy` (NFX-10 §6.10: over a limit now, ask elsewhere).
+/// pass it, at the size its hash lists give it, is answered `busy` before it is read (NFX-10
+/// §6.10: over a limit now, ask elsewhere).
 pub(crate) const FILES_IN_FLIGHT: usize = 64 << 20;
 
 /// The files the file channels of one endpoint hold for their answers under way, by sha256,
@@ -101,8 +102,17 @@ impl InFlight {
     }
 
     /// The bytes of `sha` for one more answer: those held already for another answer, or read
-    /// by `fetch` and held, unless that would pass the budget.
-    fn take(self: &Arc<Self>, sha: &str, fetch: &mut dyn FnMut(&str) -> Option<Bytes>) -> Take {
+    /// by `fetch` and held. `size` is the most it can hold, as the hash lists that name it say
+    /// ([`VideoFiles::size_bound`]): that is charged before anything is read, so a file that
+    /// would pass the budget is `busy` unread, and one larger than the whole budget always is.
+    /// The read is then charged at its own length, and one longer than `size` is `missing` (no
+    /// list names those bytes); either way, or when nothing is read, the reservation goes.
+    fn take(
+        self: &Arc<Self>,
+        sha: &str,
+        size: usize,
+        fetch: &mut dyn FnMut(&str) -> Option<Bytes>,
+    ) -> Take {
         let held = |bytes: Bytes| Charged {
             bytes,
             charge: Some((self.clone(), sha.to_owned())),
@@ -113,21 +123,20 @@ impl InFlight {
                 *holders += 1;
                 return Take::File(held(bytes.clone()));
             }
-            // Full already: nothing is read.
-            if ledger.bytes >= self.budget {
+            if ledger.bytes.saturating_add(size) > self.budget {
                 return Take::Busy;
             }
+            ledger.bytes += size;
         }
-        let Some(bytes) = fetch(sha) else {
+        let fetched = fetch(sha);
+        let mut ledger = self.ledger();
+        ledger.bytes -= size;
+        let Some(bytes) = fetched.filter(|b| b.len() <= size) else {
             return Take::Missing;
         };
-        let mut ledger = self.ledger();
         if let Some((bytes, holders)) = ledger.files.get_mut(sha) {
             *holders += 1;
             return Take::File(held(bytes.clone()));
-        }
-        if ledger.bytes + bytes.len() > self.budget {
-            return Take::Busy;
         }
         ledger.bytes += bytes.len();
         ledger.files.insert(sha.to_owned(), (bytes.clone(), 1));
@@ -229,6 +238,25 @@ impl VideoFiles {
                         .any(|f| f.role != Role::Segment && f.sha256 == sha)
             })
             .map(|(root, _)| root)
+    }
+
+    /// The most bytes `sha` holds, as its hash lists say before it is read: the largest `size`
+    /// one gives it as a file with a role other than `segment`, or, for one of the lists itself
+    /// (no list gives its own size), [`hashlist::MAX_BYTES`], as no valid list is longer. `None`
+    /// when no list names it.
+    pub(crate) fn size_bound(&self, sha: &str) -> Option<usize> {
+        self.lists
+            .iter()
+            .flat_map(|(root, l)| {
+                let own = (root == sha).then_some(hashlist::MAX_BYTES);
+                let named = l
+                    .files
+                    .iter()
+                    .filter(|f| f.role != Role::Segment && f.sha256 == sha)
+                    .map(|f| usize::try_from(f.size).unwrap_or(usize::MAX));
+                own.into_iter().chain(named)
+            })
+            .max()
     }
 
     /// Whether `sha` may be served on a channel of this video: one of its hash lists, or a
@@ -450,8 +478,11 @@ pub(crate) struct FileChan {
     /// Files accepted and not yet sent, by sha256, in the order asked (read when their turn
     /// comes, so waiting requests hold no bytes).
     todo: VecDeque<(u32, String)>,
-    /// The file being sent: its request, its bytes (held in `in_flight`), how far.
-    sending: Option<(u32, Charged, usize)>,
+    /// The file answer under way: its request and, while `data` of it is left to queue, the
+    /// file's bytes (held in `in_flight`) and how far. Once its last `data` is queued the file is
+    /// let go, and only its `end` waits for room in `out`; the request stays open on both sides
+    /// until that is written, or cancelled.
+    sending: Option<(u32, Option<(Charged, usize)>)>,
     /// What holds the bytes of the files being sent, within the endpoint's budget; `None`: no
     /// budget.
     in_flight: Option<Arc<InFlight>>,
@@ -630,7 +661,7 @@ impl FileChan {
 
     /// Drop the file answer to `req`: the bytes still to read and the messages not yet written.
     fn drop_answer(&mut self, req: u32) {
-        if self.sending.as_ref().is_some_and(|(r, _, _)| *r == req) {
+        if self.sending.as_ref().is_some_and(|(r, _)| *r == req) {
             self.sending = None;
         }
         self.out.retain(|(r, _)| *r != Some(req));
@@ -754,8 +785,9 @@ impl FileChan {
     /// video was forgotten), so no byte of it goes out under a policy that no longer holds. A file
     /// whose answer had begun when that changed is ended by [`FileChan::withdraw`], or by
     /// [`FileChan::next_out`] before its next message is written. With a budget
-    /// ([`FileChan::within`]), a file is held there while its answer is under way, and one that
-    /// would pass the budget is `busy`.
+    /// ([`FileChan::within`]), a file is held there from when its answer begins until its last
+    /// `data` is queued, though its `end` may wait for room after that, and one that would pass
+    /// the budget at the size its hash lists give it is `busy`, unread.
     pub(crate) fn refill(
         &mut self,
         buffered: usize,
@@ -772,7 +804,9 @@ impl FileChan {
                 let taken = if !files.serves(&sha, store) {
                     Take::Missing
                 } else if let Some(in_flight) = &self.in_flight {
-                    in_flight.take(&sha, fetch)
+                    files
+                        .size_bound(&sha)
+                        .map_or(Take::Missing, |size| in_flight.take(&sha, size, fetch))
                 } else {
                     fetch(&sha).map_or(Take::Missing, |bytes| {
                         Take::File(Charged {
@@ -800,27 +834,35 @@ impl FileChan {
                 }
                 let roots = files.naming(&sha).cloned().collect();
                 self.answering.insert(req, (sha, roots));
-                self.sending = Some((req, bytes, 0));
+                self.sending = Some((req, Some((bytes, 0))));
             }
             let queued = self.queued();
-            let Some((req, bytes, at)) = &mut self.sending else {
+            let max_data = self.max_data;
+            let Some((req, file)) = &mut self.sending else {
                 return;
             };
             let req = *req;
-            if *at >= bytes.len() {
+            let next = match file {
+                Some((bytes, at)) if *at < bytes.len() => {
+                    let end = (*at + max_data).min(bytes.len());
+                    // The next `data` message, its 5-byte header with this much of the file.
+                    let size = 5 + (end - *at);
+                    if buffered + queued + size > fc::MAX_QUEUED || queued + size > room {
+                        return;
+                    }
+                    let chunk = bytes.slice(*at..end);
+                    *at = end;
+                    Some((chunk, end == bytes.len()))
+                }
+                // An empty file, or its last `data` queued already: its `end`.
+                _ => None,
+            };
+            let Some((chunk, last)) = next else {
                 self.sending = None;
                 self.served += 1;
                 self.answer(req, &Message::End { req });
                 continue;
-            }
-            let end = (*at + self.max_data).min(bytes.len());
-            // The next `data` message, its 5-byte header with this much of the file.
-            let size = 5 + (end - *at);
-            if buffered + queued + size > fc::MAX_QUEUED || queued + size > room {
-                return;
-            }
-            let chunk = bytes.slice(*at..end);
-            *at = end;
+            };
             let m = Message::Data { req, bytes: &chunk };
             match m.encode() {
                 Ok(b) => self.out.push_back((Some(req), Bytes::from(b))),
@@ -828,6 +870,11 @@ impl FileChan {
                     self.sending = None;
                     return;
                 }
+            }
+            if last {
+                // Its every byte is in `out` now: the file is let go (its charge too, when it was
+                // the last answer holding it), though its `end` may wait for room.
+                *file = None;
             }
         }
     }
@@ -955,7 +1002,9 @@ mod tests {
         // A thumbnail too big for one message: it spans three `data` messages.
         let big: Vec<u8> = (0..fc::MAX_DATA * 2 + 7).map(|i| (i % 251) as u8).collect();
         let big_sha = put(&big);
-        let file = |name: &str, role: &str, sha: &str| serde_json::json!({"name": name, "role": role, "sha256": sha, "size": 1});
+        // Each file's size, as a packager writes it (1 for the segment not held).
+        let size = |sha: &str| store.get(sha).map_or(1, |b| b.len());
+        let file = |name: &str, role: &str, sha: &str| serde_json::json!({"name": name, "role": role, "sha256": sha, "size": size(sha)});
         let list: HashList = serde_json::from_value(serde_json::json!({
             "v": 1,
             "video": "nfx:mainnet:1:salt-flats-dusk",
@@ -2549,9 +2598,9 @@ mod tests {
     fn files_in_flight_stay_within_the_endpoints_budget() {
         // The full files that answers under way hold, on every channel of an endpoint, stay
         // within its budget: a file held for one answer is shared by another at no cost, one that
-        // would pass the budget is `busy` (over a limit now: ask elsewhere, NFX-10 §6.10), and a
-        // file is let go once its last answer has queued its last `data`, or ends, or its channel
-        // goes. When the budget is spent already, nothing is read.
+        // would pass the budget at the size its hash list gives it is `busy` (over a limit now:
+        // ask elsewhere, NFX-10 §6.10) and never read, and a file is let go once its last answer
+        // has queued its last `data`, or ends, or its channel goes.
         let x = fixture();
         let now = Instant::now();
         let in_flight = InFlight::new(x.big.len() + 3);
@@ -2581,11 +2630,11 @@ mod tests {
         two.refill(stalled, usize::MAX, &x.files, &x.store, &mut fetch);
         assert!(two.sending.is_some(), "shared");
         assert_eq!((in_flight.held(), reads.get()), (x.big.len(), 1));
-        // Six bytes more would pass it: `busy`, read and dropped.
+        // Six bytes more, as its hash list says, would pass it: `busy`, and nothing read.
         let mut three = budgeted(&[get(1, &x.init_a)]);
         three.refill(0, usize::MAX, &x.files, &x.store, &mut fetch);
         assert_eq!(queued(&three), [Message::Busy { req: 1 }.encode().unwrap()]);
-        assert_eq!((in_flight.held(), reads.get()), (x.big.len(), 2));
+        assert_eq!((in_flight.held(), reads.get()), (x.big.len(), 1));
         drop(one);
         assert_eq!(in_flight.held(), x.big.len(), "the other answer holds it");
         // The rest of it queued: let go.
@@ -2620,6 +2669,93 @@ mod tests {
             &mut || true,
         );
         assert_eq!((v, full.held()), (Verdict::Fine, 0));
+
+        // A file larger than the whole budget: `busy` with nothing held, and nothing read.
+        let small = InFlight::new(x.big.len() - 1);
+        let before = reads.get();
+        let mut f = asked(&x.files, &x.store, now, &[get(1, &x.big_sha)]);
+        f.in_flight = Some(small.clone());
+        f.refill(0, usize::MAX, &x.files, &x.store, &mut fetch);
+        assert_eq!(queued(&f), [Message::Busy { req: 1 }.encode().unwrap()]);
+        assert_eq!((small.held(), reads.get()), (0, before));
+
+        // A hash list itself, whose size no list gives: `busy` unread below the most a list
+        // holds; otherwise read and held at its own length.
+        let list_len = x.store.get(&x.root).unwrap().len();
+        for (budget, held) in [
+            (hashlist::MAX_BYTES - 1, 0),
+            (hashlist::MAX_BYTES, list_len),
+        ] {
+            let lists = InFlight::new(budget);
+            let before = reads.get();
+            let mut f = asked(&x.files, &x.store, now, &[get(1, &x.root)]);
+            f.in_flight = Some(lists.clone());
+            // A transport with no room for its `data`: the answer stays under way.
+            f.refill(
+                fc::MAX_QUEUED - 1,
+                usize::MAX,
+                &x.files,
+                &x.store,
+                &mut fetch,
+            );
+            assert_eq!(lists.held(), held, "budget {budget}");
+            assert_eq!(reads.get() - before, usize::from(held > 0));
+        }
+
+        // Bytes longer than every list that names the file gives it: `missing` (no list names
+        // those), and so is a read that fails. Neither holds anything after.
+        let wrong: HashList = serde_json::from_value(serde_json::json!({
+            "v": 1,
+            "video": "nfx:mainnet:1:salt-flats-dusk",
+            "files": [{"name": "ia.mp4", "role": "init", "sha256": x.init_a, "size": 1}],
+            "renditions": [],
+        }))
+        .unwrap();
+        let wrong_root = x.store.put(&serde_json::to_vec(&wrong).unwrap()).unwrap();
+        let mut short = VideoFiles::default();
+        short.insert(wrong_root, Arc::new(wrong));
+        let roomy = InFlight::new(1 << 20);
+        let mut f = asked(&short, &x.store, now, &[get(1, &x.init_a)]);
+        f.in_flight = Some(roomy.clone());
+        f.refill(0, usize::MAX, &short, &x.store, &mut fetch);
+        assert_eq!(queued(&f), [Message::Missing { req: 1 }.encode().unwrap()]);
+        assert_eq!(roomy.held(), 0, "longer than its list says");
+        let mut f = asked(&x.files, &x.store, now, &[get(1, &x.init_a)]);
+        f.in_flight = Some(roomy.clone());
+        f.refill(0, usize::MAX, &x.files, &x.store, &mut |_| None);
+        assert_eq!(queued(&f), [Message::Missing { req: 1 }.encode().unwrap()]);
+        assert_eq!(roomy.held(), 0, "not read");
+    }
+
+    #[test]
+    fn a_file_is_let_go_once_its_last_data_is_queued() {
+        // The big file's last `data` fills the queue: the file is let go at once, its charge with
+        // it, though its `end` waits for room; the request stays open until that is written.
+        let x = fixture();
+        let now = Instant::now();
+        let in_flight = InFlight::new(x.big.len());
+        let get = Message::Get {
+            req: 1,
+            sha: sha(&x.big_sha),
+        };
+        let mut f = asked(&x.files, &x.store, now, &[get]);
+        f.in_flight = Some(in_flight.clone());
+        let mut fetch = |s: &str| x.store.get(s).ok().map(Bytes::from);
+        // Room for its three `data` exactly: two full ones, and one of the 7 bytes left.
+        let last = 5 + (x.big.len() - 2 * fc::MAX_DATA);
+        let buffered = fc::MAX_QUEUED - 2 * FRAME - last;
+        f.refill(buffered, usize::MAX, &x.files, &x.store, &mut fetch);
+        assert_eq!(f.out.len(), 3, "three `data`, no `end` yet");
+        assert_eq!(in_flight.held(), 0, "let go with its last `data` queued");
+        assert!(f.busy(), "its `end` waits");
+        assert_eq!(f.book.requests().open_count(), 1);
+        // Room again: the `end`, and the request closes once it is written.
+        f.refill(0, usize::MAX, &x.files, &x.store, &mut fetch);
+        assert_eq!(f.out.len(), 4);
+        assert!(!f.busy() && f.served == 1);
+        let ends: Vec<bool> = (0..4).map(|_| f.pop_sent()).collect();
+        assert_eq!(ends, [false, false, false, true]);
+        assert_eq!(f.book.requests().open_count(), 0);
     }
 
     #[test]

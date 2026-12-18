@@ -378,10 +378,19 @@ impl State {
                     let joined = self.announce(&s.info_hash);
                     // A swarm it is in already serves these segments from now on (another
                     // revision's, NFX-02 §6): an upload of a segment they no longer name at its id
-                    // ends. Its connections stay.
+                    // ends, and one still named there goes on. Its connections stay, and each
+                    // peer with an open channel hears what the swarm holds now: an announcement
+                    // replaces the last one it heard, which named the segments served before.
                     if self.swarms.contains_key(&s.info_hash) {
+                        let announcement = Command::Announcement {
+                            loaded: announceable(&loaded),
+                            loading: vec![],
+                        };
                         for p in self.peers.iter_mut().filter(|p| p.swarm == s.info_hash) {
                             p.remapped(&s.segments);
+                            if p.channel.is_some() {
+                                queue(p, None, &announcement);
+                            }
                         }
                     }
                     self.swarms.insert(
@@ -835,6 +844,80 @@ mod tests {
             crate::p2pml::encode(&Command::Absent { id: 0, request: 7 }).unwrap()
         );
         assert!(!p.dead, "the connection stays");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A swarm served in place with another revision's segments (NFX-02 §6) holds what the store
+    /// has of those now: here more than before, as the withdrawn revision's segment was never
+    /// stored and the one served now is. A peer kept there with an open channel is told so at
+    /// once (a refresh skips a swarm held whole, so it would never hear it otherwise); one whose
+    /// channel has not opened hears it on opening, as any peer does; a peer of another swarm hears
+    /// nothing.
+    #[tokio::test]
+    async fn a_swarm_served_in_place_announces_what_it_holds_now_to_the_peers_kept() {
+        let tracker = Arc::new(Tracker::new());
+        let (local, _inbox) = tracker.local();
+        let dir = std::env::temp_dir().join(format!("nfx-bridge-told-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Arc::new(crate::store::FsStore::open(&dir).unwrap());
+        let a_seg = hex::encode(nfx_proto::sha256(b"A's segment, never stored"));
+        let b_seg = store.put(b"B's segment").unwrap();
+        let now = Instant::now();
+        let mut state = State {
+            public: sa("203.0.113.7:7844"),
+            max_peers: 4,
+            max_per_swarm: 4,
+            tracker: local,
+            me: peer_id(),
+            swarms: HashMap::new(),
+            peers: Vec::new(),
+            uploader: Uploader::new(
+                Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()),
+                store,
+                now,
+            ),
+            refreshed: now,
+        };
+        let h = "swarm-720p";
+        let serve = |segments: Vec<String>| {
+            Control::Serve(vec![SwarmSpec {
+                info_hash: h.into(),
+                segments,
+            }])
+        };
+        state.control(serve(vec![a_seg]));
+        assert!(state.swarms[h].swarm.loaded.is_empty(), "A's is not held");
+        let conn = |swarm: &str, remote: &str, opened: bool| {
+            let mut p = Conn::new(Rtc::builder().build(now), swarm.into(), remote.into(), now);
+            if opened {
+                p.channel = Some(p.rtc.sdp_api().add_channel("nfx".into()));
+            }
+            p
+        };
+        state.peers.push(conn(h, "r1", true));
+        state.peers.push(conn(h, "r2", false));
+        state.peers.push(conn("swarm-1080p", "r3", true));
+
+        state.control(serve(vec![b_seg]));
+        assert_eq!(state.swarms[h].swarm.loaded, vec![0]);
+        let queued = |p: &Conn| -> Vec<Vec<u8>> {
+            p.queued_messages()
+                .into_iter()
+                .map(|(_, m)| m.to_vec())
+                .collect()
+        };
+        let told = crate::p2pml::encode(&Command::Announcement {
+            loaded: vec![0],
+            loading: vec![],
+        })
+        .unwrap();
+        assert_eq!(queued(&state.peers[0]), told, "B's segment is held");
+        assert!(queued(&state.peers[1]).is_empty(), "told when it opens");
+        assert!(queued(&state.peers[2]).is_empty(), "another swarm");
+        assert!(
+            state.peers.iter().all(|p| !p.dead),
+            "every connection stays"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

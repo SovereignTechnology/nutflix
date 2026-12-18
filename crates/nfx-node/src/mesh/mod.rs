@@ -351,8 +351,14 @@ pub enum Admitted {
     /// A deletion had withdrawn it (NFX-02 §6, [`Mesh::forget`]): nothing of it is served.
     Withdrawn,
     /// A stream room of it is joined, or waits for candidates to be gathered, and its start-up
-    /// files are served beside it.
+    /// files are served beside it. One that waits is refused at [`MAX_ROOMS`] if no slot is left
+    /// once candidates are gathered: with no stream room of it left then, its files are served
+    /// no more.
     Rooms,
+    /// A stream room of it is joined, or waits for candidates to be gathered, but its start-up
+    /// files are not served: a deletion withdrew them alone ([`Mesh::forget_files`]), and its
+    /// stream rooms are admitted as before.
+    RoomsWithoutFiles,
     /// No stream room of it: none of its renditions had a VOD playlist in the store, or every
     /// room it needs was refused at [`MAX_ROOMS`]. Its start-up files are not served.
     NoRoom,
@@ -1480,17 +1486,18 @@ impl State {
                 }
                 // A stream room it needs, refused at MAX_ROOMS, is not kept waiting: with none
                 // admitted, its files are not served (NFX-10 §6.9: a video room only beside one).
-                let admitted = asked && self.has_stream_room(&revision);
-                if admitted {
-                    self.serve_files(revision, list).await;
-                }
-                let _ = reply.send(if admitted {
+                let admitted = if !asked || !self.has_stream_room(&revision) {
+                    Admitted::NoRoom
+                } else if self.serve_files(revision, list).await {
                     Admitted::Rooms
                 } else {
-                    Admitted::NoRoom
-                });
+                    Admitted::RoomsWithoutFiles
+                };
+                let _ = reply.send(admitted);
             }
-            Control::ServeFiles { revision, list } => self.serve_files(revision, list).await,
+            Control::ServeFiles { revision, list } => {
+                self.serve_files(revision, list).await;
+            }
             Control::ForgetFiles {
                 manifest_a,
                 created_at,
@@ -1535,10 +1542,11 @@ impl State {
     }
 
     /// Serve `revision`'s hash list's start-up files in the manifest's video room and on the file
-    /// channels of its video, unless a deletion withdrew them ([`Control::ServeFiles`]).
-    async fn serve_files(&mut self, revision: Revision, list: Arc<HashList>) {
+    /// channels of its video, unless a deletion withdrew them ([`Control::ServeFiles`]). Whether
+    /// they are served.
+    async fn serve_files(&mut self, revision: Revision, list: Arc<HashList>) -> bool {
         if was_withdrawn(&self.files_withdrawn, &revision) {
-            return;
+            return false;
         }
         let video = list.video.clone();
         // What the store holds of its renditions, counted here and at each refresh, so
@@ -1592,6 +1600,7 @@ impl State {
         if self.gathered {
             self.join_waiting().await;
         }
+        true
     }
 
     /// The start-up files of `manifest_a`'s revisions up to `created_at` are served no more
@@ -1603,6 +1612,13 @@ impl State {
     fn withdraw_files(&mut self, manifest_a: &str, created_at: u64) -> bool {
         self.file_revisions
             .retain(|r| !r.withdrawn(manifest_a, created_at));
+        self.unserve_lists(manifest_a)
+    }
+
+    /// `file_revisions` lost revisions of `manifest_a`: a hash list of it that no revision left
+    /// there serves is served no more, and its video room, or the spec of one still waiting for a
+    /// slot, goes once no revision of it is. Whether a room was left.
+    fn unserve_lists(&mut self, manifest_a: &str) -> bool {
         let revisions = &self.file_revisions;
         if let Some(f) = self.files.get_mut(manifest_a) {
             let gone: Vec<String> = f
@@ -1856,10 +1872,13 @@ impl State {
     /// Join the rooms waiting for candidates: subscribe, then announce presence in each. A
     /// stream room past [`MAX_ROOMS`] joins none; a video room that has no slot, or no stream
     /// room of its video beside it yet, keeps waiting, and is tried again when a room is left
-    /// or another joins (§6.9). Whether one was joined (then it has resubscribed).
+    /// or another joins (§6.9). A revision whose start-up files were served beside a stream room
+    /// that waited for candidates, and that has no stream room left once its own are refused
+    /// here, has its files served no more. Whether one was joined (then it has resubscribed).
     async fn join_waiting(&mut self) -> bool {
         let mut joined = Vec::new();
         let mut later = Vec::new();
+        let mut refused = Vec::new();
         let mut specs = std::mem::take(&mut self.waiting);
         // Stream rooms first: a video room is joined only beside one of its video's (§6.9).
         specs.sort_by_key(|s| s.kind != RoomKind::Stream);
@@ -1868,6 +1887,7 @@ impl State {
             let stream = spec.kind == RoomKind::Stream;
             let full = self.rooms.len() >= MAX_ROOMS && !self.rooms.contains_key(&key);
             if full && stream {
+                refused.push(spec.owner);
                 continue;
             }
             if full
@@ -1913,7 +1933,25 @@ impl State {
             joined.push(key);
         }
         self.waiting.extend(later);
+        // An admission before candidates were gathered served the files beside a stream room
+        // that waited ([`Control::Admit`]). With every stream room of that revision refused now,
+        // its files go, as had it been refused then (§6.9: a video room only beside a stream
+        // room): that revision's alone, as a cutoff would take its address's earlier ones too.
+        let (mut unserved, mut left) = (false, false);
+        for o in refused {
+            if self.file_revisions.contains(&o) && !self.has_stream_room(&o) {
+                self.file_revisions.retain(|r| *r != o);
+                left |= self.unserve_lists(&o.manifest_a);
+                unserved = true;
+            }
+        }
         if joined.is_empty() {
+            if unserved {
+                self.refresh_files();
+            }
+            if left {
+                self.resubscribe().await;
+            }
             return false;
         }
         // A stream room joined already serves the segments of the revision admitted last: an

@@ -3003,6 +3003,26 @@ async fn an_admission_serves_files_only_beside_a_stream_room_it_took() {
     assert!(video_waits(&s));
     assert_eq!(s.file_revisions, std::slice::from_ref(&r));
 
+    // Its files alone withdrawn first (`Mesh::forget_files`): its room taken, and told so, but
+    // none of its files, and no video room.
+    let mut s = state(16).await;
+    s.control(Control::ForgetFiles {
+        manifest_a: owner(),
+        created_at: 5,
+    })
+    .await;
+    let got = admit(&mut s, vec![stream_spec("720p", &r)], &r, list.clone()).await;
+    assert_eq!(got, Admitted::RoomsWithoutFiles);
+    assert!(
+        s.rooms[&stream_key("720p")]
+            .owners
+            .iter()
+            .any(|(o, _)| *o == r),
+        "its room"
+    );
+    assert!(s.file_revisions.is_empty() && !s.files.contains_key(&owner()));
+    assert!(!s.rooms.contains_key(&video) && !video_waits(&s));
+
     // Withdrawn by a deletion first: refused, nothing kept, nothing waits.
     let mut s = state(16).await;
     s.control(Control::Forget {
@@ -3014,4 +3034,52 @@ async fn an_admission_serves_files_only_beside_a_stream_room_it_took() {
     assert_eq!(got, Admitted::Withdrawn);
     assert!(s.waiting.is_empty() && s.file_revisions.is_empty());
     assert!(!s.rooms.contains_key(&stream_key("1080p")));
+}
+
+/// Candidates not gathered yet, two revisions of one address are admitted: each one's stream room
+/// waits, and so each one's start-up files are served. Once they are gathered, the earlier one's
+/// room (720p) joins and the later one's (1080p) is refused at [`MAX_ROOMS`]: the later one, with
+/// no stream room left, has its files served no more, as had it been refused at its admission
+/// (NFX-10 §6.9). The earlier one keeps its own, and its video room still waits for a slot: what
+/// goes is withdrawn by revision, where a cutoff at the later one's date would take the earlier
+/// one's too.
+#[tokio::test]
+async fn a_revision_whose_waiting_room_is_refused_once_gathered_serves_no_files() {
+    let mut s = state(16).await;
+    s.gathered = false;
+    let store = s.uploader.store.clone();
+    for i in 1..MAX_ROOMS {
+        let v = format!("nfx:mainnet:1:filler-{i}");
+        let room = Room::derive(&format!("nfx/1/web/{v}/720p"));
+        s.rooms.insert(
+            room.pubkey().to_owned(),
+            room_state(room, &v, RoomKind::Stream),
+        );
+    }
+    let (root_1, list_1, _) = stored_list(&*store, "1", &[]);
+    let (root_2, list_2, _) = stored_list(&*store, "2", &[]);
+    let (r1, r2) = (rev(&owner(), 1, &root_1), rev(&owner(), 2, &root_2));
+    let got = admit(&mut s, vec![stream_spec("720p", &r1)], &r1, list_1).await;
+    assert_eq!(got, Admitted::Rooms);
+    let got = admit(&mut s, vec![stream_spec("1080p", &r2)], &r2, list_2).await;
+    assert_eq!(got, Admitted::Rooms);
+    assert_eq!(s.file_revisions, [r1.clone(), r2.clone()]);
+
+    s.gathered = true;
+    s.join_waiting().await;
+    let joined = &s.rooms[&stream_key("720p")];
+    assert!(joined.owners.iter().any(|(o, _)| *o == r1), "720p joined");
+    assert!(!s.rooms.contains_key(&stream_key("1080p")), "1080p refused");
+    assert_eq!(s.file_revisions, [r1], "the later one's files go, alone");
+    let files = &s.files[&owner()];
+    assert!(files.has_list(&root_1) && !files.has_list(&root_2));
+    assert!(s.holdings.contains_key(&root_1) && !s.holdings.contains_key(&root_2));
+    let kind = RoomKind::Video {
+        manifest_a: owner(),
+    };
+    assert!(
+        s.waiting.iter().any(|w| w.kind == kind),
+        "the earlier one's video room waits for a slot"
+    );
+    assert!(s.serves_address(&owner()));
 }

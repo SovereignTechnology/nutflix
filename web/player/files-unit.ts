@@ -2,7 +2,8 @@
  * The file channel's requester side (NFX-10 §6.10): `FilePeer` over a stand-in channel pair,
  * and `FileChannelProvider`'s choosing of peers, against scripted servers that read with
  * ./src/file-channel.ts's `Channel` (so the page's side of the protocol is checked too).
- * The provider's 2 s / 4 s / 10 s waits run on a clock 100 times faster than the real one.
+ * The provider's 2 s / 4 s / 10 s waits run on a clock 100 times faster than the real one, or on
+ * one the test steps.
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
@@ -11,7 +12,7 @@ import { createHash } from 'node:crypto';
 import * as fc from './src/file-channel';
 import { type DataChannelLike, FilePeer } from './src/file-peer';
 import { Meter, fetchFile } from './src/fetcher';
-import { FileChannelProvider, type WantLike } from './src/file-provider';
+import { FileChannelProvider, JOIN_AFTER_MS, STALL_MS, type WantLike } from './src/file-provider';
 import { untilStartable } from './src/peer-start';
 import { SessionSources } from './src/session-sources';
 import { SourceSet } from './src/sources';
@@ -91,7 +92,7 @@ class Server {
   cancels = 0;
   /** Of `cancels`, those of a `list`. */
   listCancels = 0;
-  /** When the first `get` arrived (`performance.now()`), or null. */
+  /** When the first `get` arrived (the clock `o.now`, or else `performance.now()`), or null. */
   firstGetAt: number | null = null;
   error: string | null = null;
   readonly #reqs = new Set<number>();
@@ -99,7 +100,7 @@ class Server {
   constructor(
     readonly ch: End,
     readonly files: Map<string, Uint8Array>,
-    readonly o: { mode?: Mode; have?: fc.Have; delayMs?: number; flags?: number; helloAfterMs?: number } = {},
+    readonly o: { mode?: Mode; have?: fc.Have; delayMs?: number; flags?: number; helloAfterMs?: number; now?: () => number } = {},
   ) {
     ch.binaryType = 'arraybuffer';
     ch.addEventListener('message', (e) => this.#read(new Uint8Array(e.data as ArrayBuffer)));
@@ -131,7 +132,7 @@ class Server {
       this.#lists.add(r.req);
     } else {
       this.gets += 1;
-      this.firstGetAt ??= performance.now();
+      this.firstGetAt ??= this.o.now?.() ?? performance.now();
     }
     const { req, asked, admit } = r;
     this.open += 1;
@@ -374,6 +375,51 @@ const clockAt = (times: number) => ({
     }),
 });
 const fast = clockAt(FAST);
+/**
+ * A clock the test steps (`to`): `now` is the time it was stepped to, and a `sleep` ends when the
+ * clock is stepped to its end, or at once when it aborts. Waits due by then end in the order they
+ * fall due, each at its own time, with real time between them for what it starts (the channels'
+ * messages): no host's scheduling moves the times the provider sees.
+ */
+const stepped = () => {
+  let t = 0;
+  const waits: { at: number; end: () => void }[] = [];
+  return {
+    now: () => t,
+    sleep: (ms: number, signal: AbortSignal) =>
+      new Promise<void>((resolve) => {
+        if (signal.aborted) return resolve();
+        const w = { at: t + ms, end };
+        function end(): void {
+          const i = waits.indexOf(w);
+          if (i >= 0) waits.splice(i, 1);
+          signal.removeEventListener('abort', end);
+          resolve();
+        }
+        waits.push(w);
+        signal.addEventListener('abort', end, { once: true });
+      }),
+    async to(when: number): Promise<void> {
+      for (;;) {
+        const due = waits.filter((w) => w.at <= when).sort((a, b) => a.at - b.at)[0];
+        if (due === undefined) break;
+        t = due.at;
+        due.end();
+        await sleep(5);
+      }
+      t = when;
+      await sleep(5);
+    },
+  };
+};
+/** Real time until `ok`, or an error after `ms`. */
+async function until(what: string, ok: () => boolean, ms = 10_000): Promise<void> {
+  const end = performance.now() + ms;
+  while (!ok()) {
+    if (performance.now() > end) throw new Error(`never: ${what}`);
+    await sleep(2);
+  }
+}
 const list = bytes(3000, 5);
 const root = sha(list);
 const init = bytes(400, 6);
@@ -429,21 +475,27 @@ const all = new Map([
   prov.destroy();
 }
 {
-  // A peer that sends nothing: another joins after 2 s, it is given up on after 4 s.
-  // The time checked is when the second peer is asked, not when its bytes arrive, and the clock
-  // runs at 5 times, so a busy host has 400 ms of slack before the 4 s mark.
-  const SLOWER = 5;
-  const prov = new FileChannelProvider({ root, ...clockAt(SLOWER), random: () => 0 });
+  // A peer that sends nothing: another joins after 2 s, before the 4 s it would be given up
+  // after. On a clock the test steps: the second peer is ready before the join is due, and the
+  // time checked is when it is asked, not when its bytes arrive.
+  const clock = stepped();
+  const prov = new FileChannelProvider({ root, now: clock.now, sleep: clock.sleep, random: () => 0 });
   const quiet = serverFor(prov, 'quiet', all, { mode: 'silent' });
-  await sleep(5);
-  const t0 = performance.now();
+  await until('the quiet peer is ready', () => prov.ready === 1);
   const p = prov.get(want(sha(init)), checks(sha(init)), new AbortController().signal);
-  await sleep(5);
-  const late = serverFor(prov, 'late', all);
-  const got = await p;
-  const fakeMs = ((late.firstGetAt ?? performance.now()) - t0) * SLOWER;
-  eq('provider: a second peer joins the stalled request', got === null ? null : sha(got), sha(init));
-  eq('provider: after about 2 s, not 4', fakeMs >= 1500 && fakeMs < 4000, true);
+  await until('the quiet peer is asked', () => quiet.gets === 1);
+  const late = serverFor(prov, 'late', all, { now: clock.now });
+  await until('the late peer is ready', () => prov.ready === 2);
+  await clock.to(JOIN_AFTER_MS - 1);
+  const before = late.gets;
+  // Short of the 4 s mark: a join only then would not have come yet. Then on, so it settles.
+  await clock.to(STALL_MS - 1);
+  const joinedAt = late.firstGetAt;
+  await clock.to(3 * STALL_MS);
+  const got = await Promise.race([p, sleep(10_000).then(() => 'never settled')]);
+  eq('provider: a second peer joins the stalled request', got instanceof Uint8Array ? sha(got) : got, sha(init));
+  eq('provider: after about 2 s, not 4', [before, joinedAt], [0, JOIN_AFTER_MS]);
+  await until('the cancel arrives', () => quiet.cancels - quiet.listCancels > 0, 2_000).catch(() => {});
   eq('provider: the stalled request is cancelled', quiet.cancels - quiet.listCancels, 1);
   prov.destroy();
 }
