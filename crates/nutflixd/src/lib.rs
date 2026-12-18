@@ -16,6 +16,7 @@ macro_rules! status {
 
 pub mod control;
 pub mod daemon;
+pub mod keep;
 pub mod key;
 pub mod package;
 pub mod publish;
