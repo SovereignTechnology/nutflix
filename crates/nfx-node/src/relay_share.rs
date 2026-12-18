@@ -47,9 +47,28 @@ pub fn key(url: &str) -> String {
     )
 }
 
+/// The two NIP-01 `OK` prefixes that ask the sender to slow down or stop.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Refusal {
+    RateLimited,
+    Blocked,
+}
+
+/// Which prefix a refusal carries. A relay may wrap it in text of its own
+/// (`relay said: blocked: …`), and its explanation may name the other prefix
+/// (`blocked: kind disabled; not rate-limited: …`), so the first one in the text decides.
+fn refusal_kind(why: &str) -> Option<Refusal> {
+    match (why.find("rate-limited:"), why.find("blocked:")) {
+        (Some(r), Some(b)) if b < r => Some(Refusal::Blocked),
+        (Some(_), _) => Some(Refusal::RateLimited),
+        (None, Some(_)) => Some(Refusal::Blocked),
+        (None, None) => None,
+    }
+}
+
 /// Whether a relay's refusal asks the sender to slow down or stop (NIP-01 `OK` prefixes).
 pub fn refusal_pauses(why: &str) -> bool {
-    why.contains("rate-limited:") || why.contains("blocked:")
+    refusal_kind(why).is_some()
 }
 
 #[derive(Default)]
@@ -232,15 +251,17 @@ impl RelayShare {
                 r.tells_pause = Duration::ZERO;
                 r.tells_paused_until = None;
             }
-            Err(why) if why.contains("rate-limited:") => {
-                r.pause = next_pause(r.pause);
-                r.paused_until = Some(now + r.pause);
-            }
-            Err(why) if why.contains("blocked:") => {
-                r.tells_pause = next_pause(r.tells_pause);
-                r.tells_paused_until = Some(now + r.tells_pause);
-            }
-            Err(_) => {}
+            Err(why) => match refusal_kind(why) {
+                Some(Refusal::RateLimited) => {
+                    r.pause = next_pause(r.pause);
+                    r.paused_until = Some(now + r.pause);
+                }
+                Some(Refusal::Blocked) => {
+                    r.tells_pause = next_pause(r.tells_pause);
+                    r.tells_paused_until = Some(now + r.tells_pause);
+                }
+                None => {}
+            },
         }
     }
 
@@ -480,6 +501,47 @@ mod tests {
         // Other refusals of a tell change nothing.
         s.answered_tell("wss://g.example", Err("invalid: bad tag"), t0 + PAUSE_MIN);
         assert!(s.tell("wss://g.example", t0 + PAUSE_MIN));
+    }
+
+    #[test]
+    fn the_first_prefix_in_a_refusal_decides_its_scope() {
+        let g = "wss://g.example";
+        let r = urls(&[g]);
+        let t0 = Instant::now();
+        // An explanation that names the other prefix does not change the scope.
+        let s = RelayShare::new(PERIOD, []);
+        s.answered_tell(
+            g,
+            Err("blocked: kind disabled; not rate-limited: stay calm"),
+            t0,
+        );
+        assert_eq!(s.beacon("v", 1, &r, t0).paused, 0);
+        assert!(!s.tell(g, t0));
+        let s = RelayShare::new(PERIOD, []);
+        s.answered_tell(
+            g,
+            Err("relay said: blocked: x; try rate-limited: later"),
+            t0,
+        );
+        assert_eq!(s.beacon("v", 1, &r, t0).paused, 0);
+        assert!(!s.tell(g, t0));
+        let s = RelayShare::new(PERIOD, []);
+        s.answered_tell(
+            g,
+            Err("rate-limited: slow down; not blocked: just slow"),
+            t0,
+        );
+        assert_eq!(s.beacon("v", 1, &r, t0).paused, 1);
+        assert!(!s.tell(g, t0));
+        assert_eq!(
+            refusal_kind("blocked: a; rate-limited: b"),
+            Some(Refusal::Blocked)
+        );
+        assert_eq!(
+            refusal_kind("rate-limited: a; blocked: b"),
+            Some(Refusal::RateLimited)
+        );
+        assert_eq!(refusal_kind("invalid: bad tag"), None);
     }
 
     #[test]
