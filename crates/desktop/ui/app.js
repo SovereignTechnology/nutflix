@@ -8,6 +8,8 @@ let hls = null;
 let test = null;
 /** The video playing: { a, root, title } once watch() resolved it. */
 let playing = null;
+/** Counts the watches asked for: a reply to one a later one replaced is dropped. */
+let watchSeq = 0;
 
 function say(text) {
   $('msg').textContent = text;
@@ -58,12 +60,22 @@ function stopPlayer() {
 }
 
 async function watch(a) {
-  // The last play ends here: the app deletes its files unless it was kept.
-  sendProgress();
+  const seq = ++watchSeq;
+  // The last play ends here, its last count told first: the app deletes its files unless it
+  // was kept.
+  await sendProgress();
   stopPlayer();
   say('Resolving the manifest and waiting for a seeder…');
   report('watching', { a });
-  const w = await invoke('watch', { a });
+  let w;
+  try {
+    w = await invoke('watch', { a });
+  } catch (e) {
+    if (seq !== watchSeq) return; // a later watch replaced this one: it speaks for itself
+    throw e;
+  }
+  // Another watch was asked for meanwhile: that one plays, not this one.
+  if (seq !== watchSeq) return;
   $('title').textContent = w.title;
   say(`Playing ${w.video}. Every file is checked against its sha256 before it plays.`);
   report('resolved', { root: w.root, title: w.title });
@@ -72,6 +84,8 @@ async function watch(a) {
   refreshHistory().catch(() => {});
   const video = $('v');
   if (!window.Hls || !Hls.isSupported()) throw new Error('MediaSource unavailable');
+  // One player at a time: whatever is still attached goes before the next one is made.
+  if (hls) hls.destroy();
   // Resume where the history says playback was.
   hls = new Hls(w.resume > 5 ? { startPosition: w.resume } : {});
   hls.on(Hls.Events.MANIFEST_PARSED, (_, d) => {
@@ -91,42 +105,74 @@ async function watch(a) {
 
 // ---- Keeping and history -------------------------------------------------------------
 // The app keeps a video once a minute of it has played (NFX-18 §2.1), so the page counts
-// the seconds played, not where playback is: a seek is not watching.
+// the seconds played, not where playback is: a seek is not watching. `last` marks where
+// playback was when it was last counted: set as it starts or resumes, so the time before
+// the first `timeupdate` counts, and cleared by a seek, so the jump never does.
 const track = { played: 0, last: null, sent: 0 };
 
+/** Count what played since the last mark. With `stop`, playback stops here: no mark. */
+function count(stop) {
+  const v = $('v');
+  if (track.last !== null && !v.seeking) {
+    const d = v.currentTime - track.last;
+    if (d > 0 && d < 2) track.played += d;
+  }
+  track.last = stop || v.paused || v.seeking ? null : v.currentTime;
+}
+
+/** Tell the app where playback is and how much has played: a promise, settled once it knows. */
 function sendProgress() {
-  if (!playing) return;
+  if (!playing) return Promise.resolve();
   const v = $('v');
   track.sent = Date.now();
   // A video watched to its end starts from the beginning next time.
   const position = v.ended ? 0 : v.currentTime;
-  invoke('progress', { a: playing.a, position, played: track.played }).catch(() => {});
+  const { a, root } = playing;
+  return invoke('progress', { a, root, position, played: track.played }).catch(() => {});
 }
 
+$('v').addEventListener('playing', () => {
+  track.last = $('v').currentTime;
+});
 $('v').addEventListener('timeupdate', () => {
-  const v = $('v');
   if (!playing) return;
-  if (track.last !== null && !v.paused && !v.seeking) {
-    const d = v.currentTime - track.last;
-    if (d > 0 && d < 2) track.played += d;
-  }
-  track.last = v.currentTime;
+  count(false);
   if (Date.now() - track.sent >= (test ? 1000 : 5000)) sendProgress();
 });
 $('v').addEventListener('seeking', () => {
   track.last = null;
 });
-$('v').addEventListener('pause', sendProgress);
-$('v').addEventListener('ended', sendProgress);
+$('v').addEventListener('seeked', () => {
+  const v = $('v');
+  if (!v.paused) track.last = v.currentTime;
+});
+// The last stretch counts before the count is sent.
+for (const stop of ['pause', 'ended']) {
+  $('v').addEventListener(stop, () => {
+    if (!playing) return;
+    count(true);
+    sendProgress();
+  });
+}
 
 function clock(secs) {
   return `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}`;
 }
 
+/** The history as last drawn: drawn again only when it changed. */
+let historyShown = '';
+
 async function refreshHistory() {
   const items = await invoke('history');
   $('history-empty').hidden = items.length > 0;
-  $('history').replaceChildren(
+  const shown = JSON.stringify(items);
+  if (shown === historyShown) return items; // unchanged: the rows, and the focus, stay
+  historyShown = shown;
+  const list = $('history');
+  // A focused Watch or Remove keeps the focus once its row is drawn again.
+  const focused = list.contains(document.activeElement) ? document.activeElement : null;
+  const refocus = focused && focused.dataset.action ? { a: focused.dataset.a, action: focused.dataset.action } : null;
+  list.replaceChildren(
     ...items.map((h) => {
       const li = document.createElement('li');
       li.className = 'hist';
@@ -136,18 +182,26 @@ async function refreshHistory() {
       info.append(cell('strong', h.title || h.a), cell('div', `${new Date(h.watched_at * 1000).toLocaleString()}${at} · ${h.state}`, 'meta'));
       const again = cell('button', 'Watch');
       again.type = 'button';
+      again.dataset.a = h.a;
+      again.dataset.action = 'watch';
       again.addEventListener('click', () => {
         $('a').value = h.a;
         watch(h.a).catch((e) => say(String(e)));
       });
       const remove = cell('button', 'Remove', 'secondary');
       remove.type = 'button';
+      remove.dataset.a = h.a;
+      remove.dataset.action = 'remove';
       remove.title = h.kept ? 'Remove it from the history and delete the copy kept on this computer' : 'Remove it from the history';
       remove.addEventListener('click', () => removeVideo(h.a));
       li.append(info, again, remove);
       return li;
     }),
   );
+  if (refocus) {
+    const same = [...list.querySelectorAll('button')].find((b) => b.dataset.a === refocus.a && b.dataset.action === refocus.action);
+    if (same) same.focus();
+  }
   return items;
 }
 

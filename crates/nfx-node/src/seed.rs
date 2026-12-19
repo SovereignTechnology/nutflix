@@ -1,6 +1,6 @@
 //! Seeding a verified video over iroh (NFX-05 §5, NFX-06 §2).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use iroh_blobs::api::TempTag;
 use iroh_blobs::api::blobs::{AddBytesOptions, AddPathOptions, ImportMode};
@@ -185,6 +185,33 @@ impl Node {
             .delete_prefix(tag_prefix(root))
             .await
             .map_err(NodeError::transport)
+    }
+
+    /// The roots of the videos [`Node::seed`] tagged and [`Node::unseed`] has not let go: what
+    /// a viewer whose cleanup was cut short (a failure, or the app closing) can let go at its
+    /// next start. Tags not named as [`tag_prefix`] makes them are left out.
+    pub async fn seeded_roots(&self) -> Result<BTreeSet<String>> {
+        use n0_future::StreamExt as _;
+        let mut tags = self
+            .blobs()
+            .tags()
+            .list_prefix("nfx/")
+            .await
+            .map_err(NodeError::transport)?;
+        let mut roots = BTreeSet::new();
+        while let Some(tag) = tags.next().await {
+            let tag = tag.map_err(NodeError::transport)?;
+            let root = std::str::from_utf8(tag.name.as_ref())
+                .ok()
+                .and_then(|name| name.strip_prefix("nfx/"))
+                .and_then(|rest| rest.split_once('/'))
+                .map(|(root, _)| root)
+                .filter(|root| is_sha256_name(root));
+            if let Some(root) = root {
+                roots.insert(root.to_owned());
+            }
+        }
+        Ok(roots)
     }
 
     /// Import a verified store file into iroh-blobs: by reference when the store has a

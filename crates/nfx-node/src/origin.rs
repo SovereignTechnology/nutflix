@@ -128,7 +128,7 @@ impl Origin {
     ) -> Result<()> {
         let root = manifest.root_hex();
         if !self.store.has(&root) {
-            self.pull_into_store(manifest, &root).await?;
+            self.pull_into_store(manifest, &root, false).await?;
         }
         let list = HashList::verify_for(&self.store.get(&root)?, manifest)?;
         let served = match only {
@@ -139,7 +139,8 @@ impl Origin {
                     if let Some(playlist) = list.files.iter().find(|f| f.name == r.playlist)
                         && !self.store.has(&playlist.sha256)
                     {
-                        self.pull_into_store(manifest, &playlist.sha256).await?;
+                        self.pull_into_store(manifest, &playlist.sha256, false)
+                            .await?;
                     }
                 }
                 Some(held_files(&list, &*self.store, Some(ids))?)
@@ -175,6 +176,48 @@ impl Origin {
         Ok(())
     }
 
+    /// Serve the video whose hash list is `root` no more: it is answered `404` from now on, and
+    /// nothing more is pulled for it. A pull for it already under way is waited for, so that
+    /// when this returns nothing of it is written to the store any more and its files are the
+    /// caller's to delete. A file another held video lists is still served as that one's.
+    /// Withdrawing a root not held here is harmless.
+    pub async fn release(&self, root: &str) {
+        {
+            let mut index = self.index.write().unwrap_or_else(PoisonError::into_inner);
+            let index = &mut *index;
+            index.videos.remove(root);
+            let videos = &index.videos;
+            index.files.retain(|sha, owner| {
+                if owner != root {
+                    return true;
+                }
+                match videos.iter().find(|(_, v)| v.types.contains_key(sha)) {
+                    Some((other, _)) => {
+                        other.clone_into(owner);
+                        true
+                    }
+                    None => false,
+                }
+            });
+        }
+        let flight = self.flights.lock().await.remove(root);
+        if let Some(flight) = flight {
+            // A pull in flight ends before this returns; one waiting behind it finds the root
+            // no longer held and pulls nothing.
+            drop(flight.lock().await);
+        }
+    }
+
+    /// Whether the video whose hash list is `root` is served here.
+    #[must_use]
+    pub fn holds(&self, root: &str) -> bool {
+        self.index
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .videos
+            .contains_key(root)
+    }
+
     /// Answer one request (§6). `target` is the request's path and query. A query string
     /// is refused: each variant would be a separate year-long CDN object, and the CDN
     /// would stop shielding the origin.
@@ -207,8 +250,10 @@ impl Origin {
             let _ = self.store.remove(&sha);
         }
         if !self.store.has(&sha) {
-            // The cause stays inside: a client learns only that the file is not here yet.
-            match tokio::time::timeout(PULL_DEADLINE, self.pull_into_store(&manifest, &sha)).await {
+            // The cause stays inside: a client learns only that the file is not here yet. A
+            // video withdrawn meanwhile (`release`) pulls nothing more.
+            let pull = self.pull_into_store(&manifest, &sha, true);
+            match tokio::time::timeout(PULL_DEADLINE, pull).await {
                 Ok(Ok(())) => {}
                 Ok(Err(_)) => return error(StatusCode::BAD_GATEWAY, "not available yet", head),
                 Err(_) => return error(StatusCode::GATEWAY_TIMEOUT, "not available yet", head),
@@ -245,15 +290,22 @@ impl Origin {
         Some((sha, content_type, v.manifest.clone()))
     }
 
-    async fn pull_into_store(&self, manifest: &Manifest, sha: &str) -> Result<()> {
+    /// Pull `sha` of `manifest`'s video into the store, one pull per video at a time. With
+    /// `held`, only while the video is held here: [`Origin::release`] stops what has not
+    /// started (a hold pulls before the video is held, so it passes `false`).
+    async fn pull_into_store(&self, manifest: &Manifest, sha: &str, held: bool) -> Result<()> {
         let Some(pull) = &self.pull else {
             return Err(NodeError::Collection("not in store".into()));
         };
+        let root = manifest.root_hex();
         let flight = {
             let mut flights = self.flights.lock().await;
-            flights.entry(manifest.root_hex()).or_default().clone()
+            flights.entry(root.clone()).or_default().clone()
         };
         let _guard = flight.lock().await;
+        if held && !self.holds(&root) {
+            return Err(NodeError::Collection("not held here".into()));
+        }
         if self.store.has(sha) {
             return Ok(());
         }
@@ -703,6 +755,15 @@ impl SwarmPull {
             }
         }
         out
+    }
+
+    /// Forget every seeder learned for a manifest (`a` tag): the node let the video go, and a
+    /// later watch learns them afresh from new beacons.
+    pub fn forget_video(&self, manifest_a: &str) {
+        self.sources
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(manifest_a);
     }
 
     /// The seeders currently usable for a manifest (`a` tag), in the order they are tried.

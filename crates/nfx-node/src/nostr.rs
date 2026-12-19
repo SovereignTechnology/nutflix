@@ -662,24 +662,28 @@ impl BeaconWatch {
     /// A relay that closes the subscription (a lagging reader, a restart) gets it again,
     /// at most once per [`RESUBSCRIBE_EVERY`]: nostr-sdk drops a subscription on most
     /// `CLOSED` reasons, and a silent watch would stop a fetcher from learning seeders.
+    ///
+    /// Every copy a relay sends this subscription is read, as a relay message: nostr-sdk
+    /// sends its `Event` notification only for the first copy of an event its client saw,
+    /// under whichever subscription that copy came on, so a second watch of the same
+    /// beacons on one client would miss each beacon an earlier subscription got first.
+    /// nostr-sdk has checked its signature and the subscription's filter either way.
     pub async fn next(&mut self) -> Option<Verified<Beacon>> {
         while let Some(notification) = self.notifications.next().await {
             let event = match notification {
-                ns::ClientNotification::Event {
-                    subscription_id,
-                    event,
-                    ..
-                } if subscription_id == self.sub => event,
-                ns::ClientNotification::Message { relay_url, message }
-                    if matches!(
-                        message.as_ref(),
-                        ns::RelayMessage::Closed { subscription_id, .. }
-                            if subscription_id.as_ref() == &self.sub
-                    ) =>
-                {
-                    self.resubscribe(relay_url).await;
-                    continue;
-                }
+                ns::ClientNotification::Message { relay_url, message } => match *message {
+                    ns::RelayMessage::Event {
+                        subscription_id,
+                        event,
+                    } if subscription_id.as_ref() == &self.sub => event.into_owned(),
+                    ns::RelayMessage::Closed {
+                        subscription_id, ..
+                    } if subscription_id.as_ref() == &self.sub => {
+                        self.resubscribe(relay_url).await;
+                        continue;
+                    }
+                    _ => continue,
+                },
                 ns::ClientNotification::Shutdown => return None,
                 _ => continue,
             };
@@ -737,6 +741,20 @@ impl BeaconWatch {
     pub fn live(&mut self, now: u64) -> Vec<&Verified<Beacon>> {
         self.live.retain(|_, b| now < b.expiration);
         self.live.values().collect()
+    }
+}
+
+impl Drop for BeaconWatch {
+    /// The relays are told to stop sending what nobody reads any more: an open
+    /// subscription takes a place in each relay's per-connection budget, and every copy it
+    /// is sent is work for this client. Best effort, outside a runtime nothing is sent.
+    fn drop(&mut self) {
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let (client, sub) = (self.client.clone(), self.sub.clone());
+            runtime.spawn(async move {
+                let _ = client.unsubscribe(&sub).await;
+            });
+        }
     }
 }
 

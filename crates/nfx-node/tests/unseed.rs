@@ -44,6 +44,11 @@ async fn a_seeded_video_is_tagged_by_its_root_and_unseed_lets_it_go() {
         .chain(seeded.renditions.keys().map(|id| format!("{prefix}r/{id}")))
         .collect();
     assert_eq!(tag_names(&node).await, want, "one tag per collection");
+    assert_eq!(
+        node.seeded_roots().await.unwrap(),
+        std::collections::BTreeSet::from([root.clone()]),
+        "what a restart can find and let go"
+    );
 
     // Seeding again (a restart) replaces the tags.
     node.seed(&store, &root, &v.manifest.addr, v.manifest.segs)
@@ -53,6 +58,7 @@ async fn a_seeded_video_is_tagged_by_its_root_and_unseed_lets_it_go() {
 
     assert_eq!(node.unseed(&root).await.unwrap(), want.len() as u64);
     assert!(tag_names(&node).await.is_empty());
+    assert!(node.seeded_roots().await.unwrap().is_empty());
     assert_eq!(node.unseed(&root).await.unwrap(), 0, "harmless twice");
     assert!(node.unseed("../not-a-root").await.is_err());
     // The store's files are the caller's: unseeding leaves them.

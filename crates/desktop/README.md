@@ -9,8 +9,10 @@ address (`38504:<creator>:<namespace>:<video-id>`). It then:
 3. keeps and seeds what its user watches (NFX-18, decision record 0110), unless "Seed
    videos I watch" (the `share` setting) is off. It is on by default, existing installs
    included, and the page says once what that makes public before anything is kept:
-   - a video played for a minute (seeks not counted) is fetched whole in the background
-     and seeded while the app runs, and again after a restart (`kept.json`). One left
+   - a video played for a minute (seeks not counted) is fetched whole in the background,
+     in the renditions that played, and seeded while the app runs, and again after a
+     restart (`kept.json`). It stays the revision that played: a new one by its creator is
+     neither fetched nor seeded in its place until it too plays for a minute. One left
      before the minute keeps nothing: its files are deleted when the next play starts, or
      at the next start;
    - seeding announces each kept video publicly, signed with this node's key, with this
@@ -20,11 +22,15 @@ address (`38504:<creator>:<namespace>:<video-id>`). It then:
      nothing, so a seeder it watches from never learns the id its beacons name (NFX-18 §4);
    - kept videos share a disk cap (`cap_gib`, 20 GiB by default): the least recently
      watched are deleted first to make room, never the one playing; at most 100 are kept,
-     and at most 20 videos or 16 GiB start to be kept in any hour (NFX-18 §2.4);
+     and at most 20 videos or 16 GiB start to be kept in any hour (NFX-18 §2.4). Past that,
+     a video played for a minute is kept as far as it played, neither fetched further nor
+     seeded, until a later minute of play finishes it;
    - turning sharing off stops all announcing at once. Kept files stay, and play;
 4. keeps a history of what was watched (when, where playback was, at most 500 videos) on
    this computer only, with each video's kept and seeding state. "Remove" takes a video
-   off it and deletes this computer's copy;
+   off the kept list (saved first), has the node let it go, deletes this computer's copy
+   (but files another kept video uses) and then takes it off the history. When a step
+   fails the page says so and the video stays in the history: removing it again finishes;
 5. orders the seeders it pulls from by seeder ratings (NFX-16) only if they are set up:
    the user's npub and at least one general relay. The node then reads the user's follow
    and mute lists and the ratings of those they follow, and tries well-rated seeders
@@ -67,7 +73,7 @@ The data directory is the app's data dir, or `NUTFLIX_VIEWER_DATA`:
 |---|---|
 | `node.key` | This node's Nostr key, mode 0600, created on first run. Never printed; only the public key is shown. |
 | `settings.json` | `version` (1; a file without it is from before keeping, and sharing turns on when it is read), `relays` (Nostr scoped relays), `iroh_relays` (the network's own iroh relays; none disables relaying, so direct connections only), `share` (keep and seed what is watched; `true` unless turned off), `keep_notice_seen` (the user answered the notice; nothing is kept before), `cap_gib` (disk space for kept videos), and for seeder ratings `rating_root` (the user's key, hex; unset = off), `rating_trusted` (more keys, hex) and `general_relays`. Written whole and atomically. |
-| `kept.json` | The kept videos: `a`, `root`, `title`, `size` (bytes, once whole), `kept_at`, `last_watched`. Seeded again at start while sharing is on: from the store when whole, fetched first otherwise. A file that cannot be read stops the start-up sweep of the store. |
+| `kept.json` | The kept videos: `a`, `root` (the revision kept), `title`, `size` (bytes, once whole), `kept_at`, `last_watched`, `renditions` (those that played; absent: every one) and `partial` (kept as far as it played; absent: false). Seeded again at start while sharing is on, bound to that revision and those renditions: from the store when whole, fetched first otherwise, a file that does not match its sha256 fetched again. A file that cannot be read is never taken for an empty one: nothing is kept, let go or deleted (no start-up sweep either) until it can be read, and it is never written over meanwhile. |
 | `history.json` | What was watched: `a`, `title`, `position` (seconds), `watched_at`. Never published. |
 | `store/` | Content by sha256: the kept videos and the one playing. Files no kept video uses are deleted at start. `store/.nutflixd/` holds iroh-blobs' index. A data directory made before the rename has `store/.nfxd/` instead: it is kept and used as long as there is no `store/.nutflixd/` (with both, `.nutflixd` is used). |
 

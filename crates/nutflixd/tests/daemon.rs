@@ -1049,8 +1049,14 @@ async fn a_viewer_that_keeps_on_request_seeds_only_once_told_and_lets_go_on_rele
         .unwrap(),
     );
     assert!(
-        viewer.keep(&a).is_err(),
+        viewer.keep(&a, &root, None).await.is_err(),
         "only a video watched here is kept"
+    );
+    // A watch that never played (no manifest yet: it times out) is no ground to keep.
+    assert!(viewer.watch(&a, Duration::from_millis(300)).await.is_err());
+    assert!(
+        viewer.keep(&a, &root, None).await.is_err(),
+        "only a watch that played"
     );
 
     let watching = {
@@ -1068,15 +1074,30 @@ async fn a_viewer_that_keeps_on_request_seeds_only_once_told_and_lets_go_on_rele
         "a watch alone keeps nothing"
     );
 
-    assert!(viewer.keep(&a).unwrap(), "kept");
-    assert!(!viewer.keep(&a).unwrap(), "kept once");
+    assert!(
+        viewer.keep(&a, &"0".repeat(64), None).await.is_err(),
+        "only the revision that played"
+    );
+    assert!(viewer.keep(&a, &root, None).await.unwrap(), "kept");
+    assert!(!viewer.keep(&a, &root, None).await.unwrap(), "kept once");
     until_state(&viewer, &a, &VideoState::Seeding).await;
     let store = FsStore::open(&viewer_dir).unwrap();
     assert!(nutflixd::keep::is_whole(&store, &root), "fetched whole");
+    assert!(!viewer.sources(&a).is_empty());
 
-    // Released: nothing of it runs or is tagged; its files are the caller's to delete.
+    // Released: nothing of it runs, is served or is tagged, and its seeders are forgotten;
+    // its files are the caller's to delete.
     viewer.release(&a, &root).await.unwrap();
     assert!(!viewer.state().contains_key(&a), "forgotten");
+    assert!(viewer.sources(&a).is_empty(), "its seeders forgotten");
+    assert!(
+        !viewer.origin().unwrap().holds(&root),
+        "the origin serves it no more"
+    );
+    assert!(
+        viewer.keep(&a, &root, None).await.is_err(),
+        "a release ends the watch a keep needs"
+    );
     let mut tags = viewer
         .node()
         .blobs()
@@ -1090,7 +1111,8 @@ async fn a_viewer_that_keeps_on_request_seeds_only_once_told_and_lets_go_on_rele
     // Watched and kept again, it starts afresh.
     viewer.watch(&a, WAIT).await.unwrap();
     until_state(&viewer, &a, &VideoState::Serving).await;
-    assert!(viewer.keep(&a).unwrap(), "kept afresh");
+    assert!(viewer.origin().unwrap().holds(&root));
+    assert!(viewer.keep(&a, &root, None).await.unwrap(), "kept afresh");
     until_state(&viewer, &a, &VideoState::Seeding).await;
 
     client.shutdown().await;
@@ -1101,11 +1123,282 @@ async fn a_viewer_that_keeps_on_request_seeds_only_once_told_and_lets_go_on_rele
         .await;
     seeder.shutdown().await;
     assert_eq!(
-        nutflixd::keep::delete_video(&store, &root, &[]),
+        nutflixd::keep::delete_video(&store, &root, &[]).unwrap(),
         list.files.len() + 1,
         "every file and the hash list"
     );
     assert!(!nutflixd::keep::is_whole(&store, &root));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_watch_that_a_release_overtakes_commits_nothing() {
+    let (_iroh, iroh_url) = iroh_relay().await;
+    let seed_dir = tmp("overtaken-seed");
+    let (event, manifest, _) = vector_package(&seed_dir);
+    let (a, root) = (manifest.a_tag(), manifest.root_hex());
+    let seeder = Daemon::start(Config {
+        keys: Some(Keys::generate()),
+        store: seed_dir.join("store"),
+        iroh_relays: vec![iroh_url.clone()],
+        seed: vec![a.clone()],
+        embed_relay: Some("127.0.0.1:0".parse().unwrap()),
+        ..Config::default()
+    })
+    .await
+    .unwrap();
+    let relay_url = seeder.relay_url.clone().unwrap();
+    let client = Relays::connect(std::slice::from_ref(&relay_url), Duration::from_secs(10))
+        .await
+        .unwrap();
+    let viewer = std::sync::Arc::new(
+        Daemon::start(Config {
+            keys: Some(Keys::generate()),
+            store: tmp("overtaken-viewer"),
+            relays: vec![relay_url.clone()],
+            iroh_relays: vec![iroh_url.clone()],
+            internal_origin: true,
+            seed_watched: true,
+            keep_on_request: true,
+            no_portmapper: true,
+            public_addrs_only: true,
+            ..Config::default()
+        })
+        .await
+        .unwrap(),
+    );
+    // A watch waits for the manifest; the video is released meanwhile.
+    let watching = {
+        let (viewer, a) = (viewer.clone(), a.clone());
+        tokio::spawn(async move { viewer.watch(&a, WAIT).await })
+    };
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    viewer.release(&a, &root).await.unwrap();
+    client.publish(&event).await.unwrap();
+    let err = watching.await.unwrap().expect_err("the release came first");
+    assert!(err.to_string().contains("released"), "{err}");
+    let origin = viewer.origin().unwrap();
+    assert!(!origin.holds(&root), "what it held is let go");
+    assert!(
+        viewer.keep(&a, &root, None).await.is_err(),
+        "nothing to keep"
+    );
+
+    // A watch after the release begins afresh: it hears the seeder's beacons on its own
+    // subscription, not on the one the release stopped reading.
+    viewer.watch(&a, WAIT).await.unwrap();
+    assert!(origin.holds(&root));
+    until_state(&viewer, &a, &VideoState::Serving).await;
+
+    client.shutdown().await;
+    viewer.shutdown().await;
+    assert!(
+        viewer.watch(&a, WAIT).await.is_err(),
+        "nothing begins after shutdown"
+    );
+    seeder.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_corrupt_kept_file_is_fetched_again_and_a_released_video_learns_no_more_seeders() {
+    let (_iroh, iroh_url) = iroh_relay().await;
+    let seed_dir = tmp("repair-seed");
+    let (event, manifest, list) = vector_package(&seed_dir);
+    let (a, root) = (manifest.a_tag(), manifest.root_hex());
+    let seeder = Daemon::start(Config {
+        keys: Some(Keys::generate()),
+        store: seed_dir.join("store"),
+        iroh_relays: vec![iroh_url.clone()],
+        seed: vec![a.clone()],
+        embed_relay: Some("127.0.0.1:0".parse().unwrap()),
+        ..Config::default()
+    })
+    .await
+    .unwrap();
+    let relay_url = seeder.relay_url.clone().unwrap();
+    let client = Relays::connect(std::slice::from_ref(&relay_url), Duration::from_secs(10))
+        .await
+        .unwrap();
+    client.publish(&event).await.unwrap();
+    until_state(&seeder, &a, &VideoState::Seeding).await;
+
+    // A viewer's kept copy, whole by name, one segment of it rotted on disk.
+    let viewer_dir = tmp("repair-viewer");
+    vector_package(&viewer_dir);
+    let store = FsStore::open(viewer_dir.join("store")).unwrap();
+    let seg = list.files.iter().find(|f| f.role == Role::Segment).unwrap();
+    let path = store.dir().join(&seg.sha256);
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[0] ^= 1;
+    std::fs::write(&path, &bytes).unwrap();
+    assert!(nutflixd::keep::is_whole(&store, &root), "whole by name");
+    assert!(store.get(&seg.sha256).is_err());
+
+    let viewer = Daemon::start(Config {
+        keys: Some(Keys::generate()),
+        store: viewer_dir.join("store"),
+        relays: vec![relay_url.clone()],
+        iroh_relays: vec![iroh_url.clone()],
+        internal_origin: true,
+        seed_watched: true,
+        keep_on_request: true,
+        no_portmapper: true,
+        public_addrs_only: true,
+        fetch: vec![a.clone()],
+        revisions: [(a.clone(), root.clone())].into(),
+        ..Config::default()
+    })
+    .await
+    .unwrap();
+    until_state(&viewer, &a, &VideoState::Seeding).await;
+    assert!(store.get(&seg.sha256).is_ok(), "fetched again, whole");
+
+    // Released, the beacons its start subscribed to teach it nothing more of that video.
+    viewer.release(&a, &root).await.unwrap();
+    assert!(viewer.sources(&a).is_empty());
+    let other_dir = tmp("repair-other-seed");
+    vector_package(&other_dir);
+    let other = Daemon::start(Config {
+        keys: Some(Keys::generate()),
+        store: other_dir.join("store"),
+        relays: vec![relay_url.clone()],
+        iroh_relays: vec![iroh_url.clone()],
+        seed: vec![a.clone()],
+        ..Config::default()
+    })
+    .await
+    .unwrap();
+    until_state(&other, &a, &VideoState::Seeding).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        viewer.sources(&a).is_empty(),
+        "a released video learned a seeder"
+    );
+
+    other.shutdown().await;
+    viewer.shutdown().await;
+    client.shutdown().await;
+    seeder.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_video_holds_the_renditions_played_of_the_revision_decided_on() {
+    let (_iroh, iroh_url) = iroh_relay().await;
+    let seed_dir = tmp("kept-renditions-seed");
+    let creator = Keys::generate();
+    let (event, manifest, list) = two_rendition_package(&seed_dir, &creator).await;
+    let (a, root) = (manifest.a_tag(), manifest.root_hex());
+    let seeder = Daemon::start(Config {
+        keys: Some(Keys::generate()),
+        store: seed_dir.join("store"),
+        iroh_relays: vec![iroh_url.clone()],
+        seed: vec![a.clone()],
+        embed_relay: Some("127.0.0.1:0".parse().unwrap()),
+        ..Config::default()
+    })
+    .await
+    .unwrap();
+    let relay_url = seeder.relay_url.clone().unwrap();
+    let client = Relays::connect(std::slice::from_ref(&relay_url), Duration::from_secs(10))
+        .await
+        .unwrap();
+    client.publish(&event).await.unwrap();
+    until_state(&seeder, &a, &VideoState::Seeding).await;
+
+    // The desktop viewer keeps what played: 360p.
+    let viewer_dir = tmp("kept-renditions-viewer");
+    let desktop = |store: PathBuf| Config {
+        keys: Some(Keys::generate()),
+        store,
+        relays: vec![relay_url.clone()],
+        iroh_relays: vec![iroh_url.clone()],
+        internal_origin: true,
+        seed_watched: true,
+        keep_on_request: true,
+        no_portmapper: true,
+        public_addrs_only: true,
+        ..Config::default()
+    };
+    let viewer = Daemon::start(desktop(viewer_dir.clone())).await.unwrap();
+    viewer.watch(&a, WAIT).await.unwrap();
+    let ids = ["360p".to_owned()];
+    assert!(
+        viewer
+            .keep(&a, &root, Some(&["1080p".to_owned()]))
+            .await
+            .is_err(),
+        "a rendition the video lacks"
+    );
+    assert!(viewer.keep(&a, &root, Some(&ids)).await.unwrap());
+    until_state(&viewer, &a, &VideoState::Seeding).await;
+    let store = FsStore::open(&viewer_dir).unwrap();
+    for f in rendition_files(&list, "360p") {
+        assert!(store.has(&f.sha256), "{} fetched", f.name);
+    }
+    for f in rendition_files(&list, "720p") {
+        assert!(!store.has(&f.sha256), "{} never fetched", f.name);
+    }
+    viewer.shutdown().await;
+
+    // At its next start it is bound to that revision and those renditions. A revision it
+    // did not decide on is neither fetched nor seeded.
+    let other = "0".repeat(64);
+    let elsewhere = tmp("kept-renditions-other");
+    let bound = Daemon::start(Config {
+        fetch: vec![a.clone()],
+        revisions: [(a.clone(), other.clone())].into(),
+        ..desktop(elsewhere.clone())
+    })
+    .await
+    .unwrap();
+    let failed = tokio::time::timeout(WAIT, async {
+        loop {
+            if let Some(VideoState::Failed(e)) = bound.state().get(&a) {
+                return e.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("a fetch bound to another revision fails");
+    assert!(failed.contains("not the one kept"), "{failed}");
+    assert!(
+        !FsStore::open(&elsewhere).unwrap().has(&root),
+        "nothing of the current revision is fetched"
+    );
+    bound.shutdown().await;
+
+    let again = Daemon::start(Config {
+        fetch: vec![a.clone()],
+        revisions: [(a.clone(), root.clone())].into(),
+        renditions: [(a.clone(), ids.to_vec())].into(),
+        ..desktop(viewer_dir.clone())
+    })
+    .await
+    .unwrap();
+    until_state(&again, &a, &VideoState::Seeding).await;
+    for f in rendition_files(&list, "720p") {
+        assert!(!store.has(&f.sha256), "{} still not fetched", f.name);
+    }
+    again.shutdown().await;
+
+    // A revision bound to a video not given, or that is no sha256, is refused at start.
+    for revisions in [
+        [("30063:x:nfx:testnet:1:nothing".to_owned(), root.clone())].into(),
+        [(a.clone(), "not-a-root".to_owned())].into(),
+    ] {
+        assert!(
+            Daemon::start(Config {
+                fetch: vec![a.clone()],
+                revisions,
+                ..desktop(tmp("kept-renditions-refused"))
+            })
+            .await
+            .is_err()
+        );
+    }
+
+    client.shutdown().await;
+    seeder.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1158,7 +1451,10 @@ async fn a_keeping_viewer_fetches_under_an_id_its_beacons_never_name() {
     );
 
     viewer.watch(&a, WAIT).await.unwrap();
-    assert!(viewer.keep(&a).unwrap(), "kept");
+    assert!(
+        viewer.keep(&a, &manifest.root_hex(), None).await.unwrap(),
+        "kept"
+    );
     until_state(&viewer, &a, &VideoState::Seeding).await;
 
     // The seeder was dialled for the watch and for the keep from the fetching id alone: it

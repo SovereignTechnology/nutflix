@@ -190,6 +190,75 @@ async fn routes_headers_and_refusals() {
     assert!(header(&r, "content-security-policy").contains("sandbox"));
 }
 
+/// A swarm that never has a file, counting how often it was asked.
+struct Counting(std::sync::atomic::AtomicUsize);
+
+impl nfx_node::origin::Pull for Counting {
+    fn pull<'a>(
+        &'a self,
+        _manifest: &'a Manifest,
+        _sha: &'a str,
+        _store: &'a dyn ContentStore,
+    ) -> nfx_node::origin::BoxFuture<'a, nfx_node::Result<()>> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { Err(nfx_node::NodeError::Collection("no seeder".into())) })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_released_video_is_not_served_and_pulls_nothing_more() {
+    use std::sync::atomic::Ordering;
+    let (store, v) = vector_store(&tmp("origin-release"));
+    let store = Arc::new(store);
+    let pull = Arc::new(Counting(0.into()));
+    let origin = Origin::new(store.clone(), Some(pull.clone()));
+    origin.hold(&v.manifest).await.unwrap();
+    let root = v.manifest.root_hex();
+    assert!(origin.holds(&root));
+    let seg = v
+        .list
+        .files
+        .iter()
+        .find(|f| f.role == Role::Segment)
+        .unwrap();
+    // Held: a missing file is pulled.
+    store.remove(&seg.sha256).unwrap();
+    let path = format!("/{root}/{}.m4s", seg.sha256);
+    assert_eq!(
+        call(&origin, Method::GET, &path).await.0,
+        StatusCode::BAD_GATEWAY
+    );
+    assert_eq!(pull.0.load(Ordering::SeqCst), 1);
+
+    origin.release(&root).await;
+    assert!(!origin.holds(&root));
+    for path in [
+        path.clone(),
+        format!("/{root}"),
+        format!("/{root}/master.m3u8"),
+        format!("/{}", seg.sha256),
+    ] {
+        assert_eq!(
+            call(&origin, Method::GET, &path).await.0,
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
+    assert_eq!(
+        pull.0.load(Ordering::SeqCst),
+        1,
+        "nothing pulled after release"
+    );
+    origin.release(&root).await; // harmless twice
+
+    // Held again, it is served again.
+    origin.hold(&v.manifest).await.unwrap();
+    assert_eq!(
+        call(&origin, Method::GET, &format!("/{root}")).await.0,
+        StatusCode::OK
+    );
+}
+
 /// One request over a fresh HTTP/1.1 connection.
 async fn http(
     addr: std::net::SocketAddr,
