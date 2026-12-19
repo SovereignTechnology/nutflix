@@ -762,8 +762,9 @@ impl Call {
 }
 
 /// Whether `s` holds what may be a secret key: an nsec, or 64 hex digits in a row, as a key
-/// file holds one. A name that does is refused, so a key pasted there never reaches a log.
-fn holds_key(s: &str) -> bool {
+/// file holds one. A `hello`'s client name that does is refused, and the node logs no part
+/// of an address that does, so a key pasted there never reaches a log.
+pub fn holds_key(s: &str) -> bool {
     let run = s.bytes().fold((0usize, 0usize), |(longest, now), b| {
         let now = if b.is_ascii_hexdigit() { now + 1 } else { 0 };
         (longest.max(now), now)
@@ -1693,6 +1694,23 @@ mod tests {
         ] {
             assert!(hello(client.clone()).check().is_ok(), "{client}");
         }
+        // A whole key in hex, as a request the far end parses: made here, so that
+        // `vectors.json` holds no key-shaped literal.
+        let request: Request = serde_json::from_value(serde_json::json!({
+            "id": 1,
+            "method": "hello",
+            "params": {"proto": PROTO, "client": "7f".repeat(32)},
+        }))
+        .unwrap();
+        let e = Call::parse(request).unwrap_err();
+        assert_eq!(
+            (e.code, e.field.as_deref(), e.message.as_str()),
+            (
+                ErrorCode::Invalid,
+                Some("client"),
+                ErrorCode::Invalid.text()
+            )
+        );
     }
 
     #[test]

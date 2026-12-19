@@ -22,9 +22,10 @@ use crate::{Error, Result};
 ///
 /// Refused, with or without `group`: a symlink (it is not followed, however the path
 /// spells it), anything that is not a directory, another user's directory, and a path that
-/// does not end in the directory's own name (`/`, `..`). Without `group`: a directory open
-/// to group or others. With it: one open to others, writable by its group, or open to a
-/// group other than `group`; and a `group` of -1, which `chown` reads as "no change".
+/// does not end in the directory's own name (`/`, `..`). `.` alone is the working directory,
+/// checked like any other. Without `group`: a directory open to group or others. With it:
+/// one open to others, writable by its group, or open to a group other than `group`; and a
+/// `group` of -1, which `chown` reads as "no change".
 ///
 /// The directory is returned open, as it was checked: work relative to it, and a directory
 /// put at the same path afterwards is never used.
@@ -37,44 +38,53 @@ pub fn dir(dir: &Path, what: &str, group: Option<u32>) -> Result<OwnedFd> {
 /// the group. A caller that serializes the users of a directory (the control socket's lock)
 /// takes its lock in between, so a start that is refused changes nothing.
 pub fn open(dir: &Path, what: &str, group: Option<u32>) -> Result<Private> {
+    open_at(rustix::fs::CWD, dir, what, group)
+}
+
+/// [`open`], with a relative `dir` read from `base` where [`open`] reads it from the working
+/// directory.
+fn open_at(base: impl AsFd, dir: &Path, what: &str, group: Option<u32>) -> Result<Private> {
     let refuse = |why: &str| Error::Config(format!("{}: {what} {why}", dir.display()));
-    // The directory is named by its last component in the directory above it, whatever the
-    // path's spelling: `link/.` and `link/` are `link` in its parent, so a symlink is
-    // refused for each. The parent's own path may lead through symlinks; it is not checked.
-    let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
-        return Err(refuse("must be named by a path that ends in its own name"));
-    };
-    let parent = if parent.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        parent
-    };
-    // PATH: the parent is only looked in, so it need not be readable.
-    let parent = rustix::fs::open(
-        parent,
-        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(io)?;
-    match rustix::fs::mkdirat(&parent, name, Mode::from_raw_mode(0o700)) {
-        Ok(()) | Err(rustix::io::Errno::EXIST) => {}
-        Err(e) => return Err(io(e)),
-    }
     // NOFOLLOW: a symlink at `dir` is refused, not followed. DIRECTORY: so is anything
     // else that is not a directory. The checks read the directory opened.
-    let fd = rustix::fs::openat(
-        &parent,
-        name,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(|e| {
-        if e == rustix::io::Errno::LOOP || e == rustix::io::Errno::NOTDIR {
-            refuse("is not a directory (a symlink is refused)")
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = if dir.as_os_str() == "." {
+        // The working directory itself: it is there, and no name is looked up, so there is
+        // nothing to make and no symlink to follow.
+        rustix::fs::openat(&base, ".", flags, Mode::empty()).map_err(io)?
+    } else {
+        // The directory is named by its last component in the directory above it, whatever
+        // the path's spelling: `link/.` and `link/` are `link` in its parent, so a symlink
+        // is refused for each. The parent's own path may lead through symlinks; it is not
+        // checked.
+        let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
+            return Err(refuse("must be named by a path that ends in its own name"));
+        };
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
         } else {
-            io(e)
+            parent
+        };
+        // PATH: the parent is only looked in, so it need not be readable.
+        let parent = rustix::fs::openat(
+            &base,
+            parent,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(io)?;
+        match rustix::fs::mkdirat(&parent, name, Mode::from_raw_mode(0o700)) {
+            Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+            Err(e) => return Err(io(e)),
         }
-    })?;
+        rustix::fs::openat(&parent, name, flags, Mode::empty()).map_err(|e| {
+            if e == rustix::io::Errno::LOOP || e == rustix::io::Errno::NOTDIR {
+                refuse("is not a directory (a symlink is refused)")
+            } else {
+                io(e)
+            }
+        })?
+    };
     let private = Private {
         file: File::from(fd),
         path: dir.to_path_buf(),
@@ -123,8 +133,14 @@ impl Private {
                 }
             })?;
         }
-        if meta.mode() & 0o7777 != 0o710 {
-            self.file.set_permissions(Permissions::from_mode(0o710))?;
+        if meta.mode() & 0o7777 != 0o710
+            && let Err(e) = self.file.set_permissions(Permissions::from_mode(0o710))
+        {
+            // Back to the group it had, so a refused start leaves the directory as it was.
+            if meta.gid() != gid {
+                let _ = std::os::unix::fs::fchown(&self.file, None, Some(meta.gid()));
+            }
+            return Err(e.into());
         }
         Ok(self.file.into())
     }
@@ -272,6 +288,41 @@ mod tests {
         std::fs::write(&file, b"").unwrap();
         assert!(dir(&file, "test directory", None).is_err());
         assert!(dir(&file, "test directory", Some(egid())).is_err());
+    }
+
+    #[test]
+    fn dot_is_the_working_directory_checked_like_any_other() {
+        // `.` is read from `base` here, as `open` reads it from the working directory: the
+        // process's own is not changed under the tests that run beside this one.
+        let d = scratch("dot");
+        chmod(&d, 0o700);
+        let base = File::open(&d).unwrap();
+        let dot = Path::new(".");
+        let held = open_at(&base, dot, "test directory", None).unwrap();
+        let held = File::from(held.grant().unwrap()).metadata().unwrap();
+        let real = std::fs::metadata(&d).unwrap();
+        assert_eq!((held.dev(), held.ino()), (real.dev(), real.ino()));
+        assert_eq!(mode_and_gid(&d).0, 0o700);
+        // Checked as it is: open to its group, it is refused, and left as it was.
+        chmod(&d, 0o750);
+        let e = open_at(&base, dot, "test directory", None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("test directory is open to group or others"),
+            "{e}"
+        );
+        assert_eq!(mode_and_gid(&d).0, 0o750);
+        // A name relative to it is still a name, made and checked in it.
+        chmod(&d, 0o700);
+        open_at(&base, Path::new("keys"), "test directory", None).unwrap();
+        assert_eq!(mode_and_gid(&d.join("keys")).0, 0o700);
+
+        // In the process's own working directory, `.` is checked too: whatever is found
+        // there, it is not refused for want of a name.
+        if let Err(e) = dir(dot, "test directory", None) {
+            assert!(!e.to_string().contains("ends in its own name"), "{e}");
+        }
     }
 
     #[test]

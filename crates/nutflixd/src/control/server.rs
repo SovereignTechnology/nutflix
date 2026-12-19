@@ -8,6 +8,7 @@
 //! - **One node.** A lock file in that directory is held for the listener's life. A second
 //!   node fails to take it and stops; it never removes the first one's socket, nor changes
 //!   the directory. A socket file left there is removed only when nothing is bound to it.
+//!   A start that fails once it holds the lock leaves the directory as it found it.
 //! - **Who.** The peer's uid, read from the kernel on each connection, must be the node's
 //!   own or one the operator allowed. Anyone else, a member of the group among them, is
 //!   closed without a reply.
@@ -25,12 +26,13 @@ use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, TryLockError};
 use std::future::Future;
-use std::os::fd::{AsRawFd as _, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd as _, OwnedFd};
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rustix::fs::{AtFlags, FileType, Gid, Mode, OFlags};
+use rustix::fs::{AtFlags, FileType, Gid, Mode, OFlags, Stat};
 use serde::Serialize;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{UnixListener, UnixStream};
@@ -70,7 +72,8 @@ pub fn answer<T: Serialize>(result: &T) -> Answer {
 /// what to do.
 ///
 /// Each call runs as a task of its own, to its end, even when the client that asked has
-/// gone: a call is never cut off part way. The server sets it no deadline, so a call that
+/// gone: a call is never cut off part way. So does `hello`. A call or a `hello` that panics
+/// is answered `internal`. The server sets it no deadline, so a call that
 /// never ends holds one of the two connections for good and [`Listener::serve`] never
 /// returns: every wait on the network is the handler's to bound.
 ///
@@ -159,8 +162,16 @@ impl Listener {
         if !path.is_absolute() {
             return Err(refuse("give an absolute path"));
         }
+        let name_it = "name a socket file inside a directory, by a path that ends in its name";
+        // As spelled, before `Path` splits it: `sock/` and `sock/.` split into `sock` in its
+        // directory, and the socket would be bound as `sock`, but a client that connects by
+        // the spelling given looks for a directory named `sock` and never reaches it.
+        let spelled = path.as_os_str().as_bytes();
+        if spelled.ends_with(b"/") || spelled.ends_with(b"/.") {
+            return Err(refuse(name_it));
+        }
         let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
-            return Err(refuse("name a socket file inside a directory"));
+            return Err(refuse(name_it));
         };
         let name = name.to_owned();
         if path.as_os_str().len() > SUN_PATH_MAX {
@@ -201,12 +212,18 @@ impl Listener {
             }
             Err(TryLockError::Error(e)) => return Err(e.into()),
         }
-        // Only with the lock held is the directory given to the group: a start refused
-        // above leaves it as the running node has it.
-        let dir = dir.grant()?;
+        // Made under a umask that takes the owner's write (0200), the lock is 0400: this
+        // start opened it as it made it, and the next could not open it at all. Set by the
+        // node that holds it, so a start refused above changes nothing.
+        let st = rustix::fs::fstat(&lock).map_err(io)?;
+        if st.st_mode & 0o7777 != 0o600 {
+            rustix::fs::fchmod(&lock, Mode::from_raw_mode(0o600)).map_err(io)?;
+        }
         // The lock is ours, so no node is listening on a socket file left here. Something
         // that takes no lock still may: the file is removed only when it is this user's
         // and nothing is bound to it. Anything that is not a socket is not ours to remove.
+        // Checked before the directory is given to the group, so a start refused here
+        // leaves it as it was.
         match rustix::fs::statat(&dir, &name, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(st) if FileType::from_raw_mode(st.st_mode).is_socket() => {
                 if st.st_uid != own_uid {
@@ -224,10 +241,21 @@ impl Listener {
             Err(rustix::io::Errno::NOENT) => {}
             Err(e) => return Err(io(e)),
         }
+        // Only with the lock held, and nothing in the way, is the directory given to the
+        // group. As it was is kept: a start that fails after this puts it back.
+        let was = rustix::fs::fstat(&dir).map_err(io)?;
+        let dir = dir.grant()?;
+        let socket = match UnixListener::bind(&at) {
+            Ok(socket) => socket,
+            Err(e) => {
+                put_back(&dir, &was);
+                return Err(e.into());
+            }
+        };
         let (quit, _) = watch::channel(false);
         // Built at once, so a failure below removes the socket (see `Drop`).
         let listener = Self {
-            listener: UnixListener::bind(&at)?,
+            listener: socket,
             path,
             dir,
             name,
@@ -238,14 +266,25 @@ impl Listener {
             quit,
             limits: Limits::default(),
         };
-        let (dir, name) = (&listener.dir, &listener.name);
+        if let Err(e) = listener.finish(group) {
+            // Put back while the lock is still held; the socket goes as the listener drops.
+            put_back(&listener.dir, &was);
+            return Err(e);
+        }
+        Ok(listener)
+    }
+
+    /// Make sure the socket at its name is the one just bound, then give it its mode and
+    /// group.
+    fn finish(&self, group: Option<u32>) -> Result<()> {
+        let (dir, name) = (&self.dir, &self.name);
         // What is changed below must be the socket just made.
         match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(st) if FileType::from_raw_mode(st.st_mode).is_socket() => {}
             _ => {
                 return Err(Error::Config(format!(
                     "--control {}: the socket was not made in its directory",
-                    listener.path.display()
+                    self.path.display()
                 )));
             }
         }
@@ -258,7 +297,7 @@ impl Listener {
             rustix::fs::chmodat(dir, name, Mode::from_raw_mode(0o660), AtFlags::empty())
                 .map_err(io)?;
         }
-        Ok(listener)
+        Ok(())
     }
 
     /// The socket's path.
@@ -353,6 +392,23 @@ impl Drop for Listener {
 
 fn io(e: rustix::io::Errno) -> Error {
     Error::Io(e.into())
+}
+
+/// Put the directory held back to the mode and group it had (`was`), for a start that gave it
+/// to the group and then failed. The mode first, so that no group is ever let in to more
+/// than it had; then the group. Nothing else can be done about a failure here: the start is
+/// refused either way.
+fn put_back(dir: impl AsFd, was: &Stat) {
+    let Ok(now) = rustix::fs::fstat(&dir) else {
+        return;
+    };
+    let mode = was.st_mode & 0o7777;
+    if now.st_mode & 0o7777 != mode {
+        let _ = rustix::fs::fchmod(&dir, Mode::from_raw_mode(mode));
+    }
+    if now.st_gid != was.st_gid {
+        let _ = rustix::fs::fchown(&dir, None, Some(Gid::from_raw(was.st_gid)));
+    }
 }
 
 /// `name` in `dir`, by a path that leads to the directory held whatever is at its own path
@@ -509,10 +565,7 @@ async fn next_frame(stream: &mut UnixStream, limits: Limits) -> Incoming {
         return Incoming::Closed;
     }
     let by = tokio::time::Instant::now() + limits.frame;
-    if !matches!(
-        timeout_at(by, stream.read_exact(&mut header[1..])).await,
-        Ok(Ok(_))
-    ) {
+    if !read_by(stream, &mut header[1..], by).await {
         return Incoming::Closed;
     }
     // Empty or over the limit: both outside it (§2).
@@ -520,13 +573,18 @@ async fn next_frame(stream: &mut UnixStream, limits: Limits) -> Incoming {
         return Incoming::OutOfLimits;
     };
     let mut body = vec![0u8; len];
-    if !matches!(
-        timeout_at(by, stream.read_exact(&mut body)).await,
-        Ok(Ok(_))
-    ) {
+    if !read_by(stream, &mut body, by).await {
         return Incoming::Closed;
     }
     Incoming::Frame(body)
+}
+
+/// Whether `buf` was read whole by `by`. A timeout lets a read that finds what it needs at
+/// its first look finish whatever the time, so the clock is read again after it: a read
+/// that ended past `by` is not taken.
+async fn read_by(stream: &mut UnixStream, buf: &mut [u8], by: tokio::time::Instant) -> bool {
+    matches!(timeout_at(by, stream.read_exact(buf)).await, Ok(Ok(_)))
+        && tokio::time::Instant::now() <= by
 }
 
 /// The reply to one frame, and whether the node is to shut down once it is sent.
@@ -556,7 +614,14 @@ async fn respond<H: Handler>(
                 e.proto = Some(proto::PROTO);
                 return (Reply::err_with(id, e), false);
             }
-            let mut ok = handler.hello().await;
+            // A task of its own, as a call is: a handler that panics here is answered
+            // `internal`, and the connection is not greeted.
+            let asked = Arc::clone(handler);
+            let Ok(mut ok) = tokio::spawn(async move { asked.hello().await }).await else {
+                // Its cause is on stderr already.
+                crate::status!("control: hello: {}", ErrorCode::Internal.text());
+                return (Reply::err(id, ErrorCode::Internal), false);
+            };
             ok.proto = proto::PROTO;
             ok.version = env!("CARGO_PKG_VERSION").to_owned();
             ok.caps.retain(|c| c != cap::SHUTDOWN);
@@ -693,10 +758,19 @@ fn made(reply: &Reply) -> String {
 /// ` <a>` for a log line when `a` is a video's address, and nothing when it is not. A
 /// client's `a` is only a string up to here: what a user pasted by mistake (a secret key in
 /// hex, as a key file holds it, or an nsec) is never written to the log.
+///
+/// Nor is an address that holds one: a video id may be a whole nsec, and a network may
+/// begin one. Both are checked as a `hello`'s client name is ([`proto::holds_key`]). The
+/// creator is 64 hex digits by the protocol, and public.
 fn address(a: &str) -> String {
     match nfx_proto::beacon::parse_a_tag(a) {
-        Ok(_) => format!(" {a}"),
-        Err(_) => String::new(),
+        Ok((_, video))
+            if !proto::holds_key(video.namespace().network())
+                && !proto::holds_key(video.video_id()) =>
+        {
+            format!(" {a}")
+        }
+        _ => String::new(),
     }
 }
 
@@ -763,10 +837,13 @@ mod tests {
         slow: Duration,
         /// Whether its `hello` is too large for a frame.
         huge_hello: bool,
+        /// Whether its `hello` panics.
+        failing_hello: bool,
     }
 
     impl Handler for Fake {
         async fn hello(&self) -> HelloOk {
+            assert!(!self.failing_hello, "a hello that fails");
             let mut namespaces = vec!["nfx:testnet:1".to_owned()];
             if self.huge_hello {
                 namespaces.resize(proto::MAX_FRAME / 8, "x".repeat(16));
@@ -1047,6 +1124,18 @@ mod tests {
         assert!(refusal(Path::new("/")).contains("inside a directory"));
         let long = d.join("x".repeat(120)).join("control.sock");
         assert!(refusal(&long).contains("too long"));
+        // A path that goes on after the socket's name: bound as `sock`, it could not be
+        // reached by the spelling given. Refused before anything is made.
+        let ctl = d.join("trailing");
+        for spelled in ["sock/", "sock/.", "sock/./", "sock/.."] {
+            let path = PathBuf::from(format!("{}/{spelled}", ctl.display()));
+            let e = refusal(&path);
+            assert!(
+                e.contains("by a path that ends in its name"),
+                "{spelled}: {e}"
+            );
+        }
+        assert!(!ctl.exists());
 
         // A directory open to others, and a symlink to a good one.
         let open = d.join("open");
@@ -1750,6 +1839,29 @@ mod tests {
         assert_eq!(made(key), "");
         assert_eq!(made(Ok(serde_json::json!({"a": 5}))), "");
         assert_eq!(made(Err(ErrorBody::new(ErrorCode::Invalid))), "");
+
+        // An address that is one, and holds a key: a video id that is a whole nsec, or a
+        // network that begins one. Not logged, whether the client sent it or a result named
+        // it; the line keeps the method and the outcome.
+        let creator = "ab".repeat(32);
+        let nsec = format!("nsec1{}", "q".repeat(58));
+        for a in [
+            format!("38504:{creator}:nfx:testnet:1:{nsec}"),
+            format!(
+                "38504:{creator}:nfx:nsec1{}:1:big-buck-bunny",
+                "q".repeat(27)
+            ),
+        ] {
+            assert!(nfx_proto::beacon::parse_a_tag(&a).is_ok(), "{a}");
+            let about = subject(&Call::Add(VideoRef { a: a.clone() }));
+            assert_eq!(about, "");
+            let refused = reply_to(1, Err(ErrorBody::new(ErrorCode::Invalid)));
+            assert_eq!(
+                change_line("add", about, &refused),
+                format!("control: add: {}", ErrorCode::Invalid.text())
+            );
+            assert_eq!(made(Ok(serde_json::json!({"a": a, "relays": 3}))), "");
+        }
     }
 
     #[test]
@@ -1834,6 +1946,125 @@ mod tests {
         // Once it has the lock, the second opens the directory to its group.
         drop(Listener::bind(grouped).unwrap());
         assert_eq!((mode(&dir), gid(&dir)), (0o710, g));
+    }
+
+    #[tokio::test]
+    async fn a_grouped_start_refused_at_the_socket_s_name_leaves_the_directory_as_it_was() {
+        let dir = scratch("refused-grant").join("ctl");
+        crate::private::dir(&dir, "test directory", None).unwrap();
+        let before = (mode(&dir), gid(&dir));
+        assert_eq!(before.0, 0o700);
+        // Something that is not a socket at the name: refused before the group is given
+        // anything.
+        let path = dir.join("control.sock");
+        std::fs::write(&path, b"mine").unwrap();
+        let mut grouped = options(&path);
+        grouped.group = Some(rustix::process::getegid().as_raw());
+        let e = Listener::bind(grouped).unwrap_err().to_string();
+        assert!(e.contains("is not a socket"), "{e}");
+        assert_eq!((mode(&dir), gid(&dir)), before);
+        // So a start without the group, by another name, takes the directory as it was.
+        drop(Listener::bind(options(&dir.join("other.sock"))).unwrap());
+        assert_eq!((mode(&dir), gid(&dir)), before);
+    }
+
+    #[test]
+    fn a_directory_given_to_the_group_is_put_back_as_it_was() {
+        // What `bind` does when it fails after the grant: its bind, or the socket's mode or
+        // group. None of those can be made to fail here, so the putting back is run alone.
+        let dir = scratch("put-back").join("ctl");
+        crate::private::dir(&dir, "test directory", None).unwrap();
+        let g = rustix::process::getegid().as_raw();
+        let checked = crate::private::open(&dir, "test directory", Some(g)).unwrap();
+        let was = rustix::fs::fstat(&checked).unwrap();
+        let before = (mode(&dir), gid(&dir));
+        let held = checked.grant().unwrap();
+        assert_eq!((mode(&dir), gid(&dir)), (0o710, g));
+        put_back(&held, &was);
+        assert_eq!((mode(&dir), gid(&dir)), before);
+        assert_eq!(before.0, 0o700);
+        // Put back as it is, it is changed no further.
+        put_back(&held, &was);
+        assert_eq!((mode(&dir), gid(&dir)), before);
+    }
+
+    /// The umask is the whole process's, and the tests beside this one make files and check
+    /// their modes: it is changed only in a child that runs this test alone.
+    #[test]
+    fn a_lock_made_under_umask_0200_opens_again() {
+        const NAME: &str = "control::server::tests::a_lock_made_under_umask_0200_opens_again";
+        const ALONE: &str = "NUTFLIXD_TEST_ALONE";
+        if std::env::var_os(ALONE).is_none_or(|t| t != NAME) {
+            let run = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--test-threads=1"])
+                .env(ALONE, NAME)
+                .output()
+                .unwrap();
+            let (out, err) = (
+                String::from_utf8_lossy(&run.stdout),
+                String::from_utf8_lossy(&run.stderr),
+            );
+            // Passed, and ran: a name that matched no test would pass too.
+            assert!(
+                run.status.success() && out.contains(" 1 passed"),
+                "{out}\n{err}"
+            );
+            return;
+        }
+        // An existing private directory, then the owner's own write taken away: the lock is
+        // made 0400.
+        let dir = scratch("umask").join("ctl");
+        crate::private::dir(&dir, "test directory", None).unwrap();
+        rustix::process::umask(Mode::from_raw_mode(0o200));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _in = runtime.enter();
+        let path = dir.join("control.sock");
+        drop(Listener::bind(options(&path)).unwrap());
+        assert_eq!(mode(&dir.join(LOCK_NAME)), 0o600);
+        // So the next start opens it again.
+        drop(Listener::bind(options(&path)).unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_read_that_ends_past_its_deadline_is_not_taken() {
+        let (mut client, mut node) = UnixStream::pair().unwrap();
+        let frame = proto::encode(&Request::new(2, &Call::Status)).unwrap();
+        client.write_all(&frame).await.unwrap();
+        // Read from once, the node's end is known to be readable: the next read takes what
+        // is there at its first look, before its timeout reads the clock.
+        let mut header = [0u8; 4];
+        node.read_exact(&mut header[..1]).await.unwrap();
+        let past = tokio::time::Instant::now() - Duration::from_millis(1);
+        assert!(!read_by(&mut node, &mut header[1..], past).await);
+        // The rest of the header was read all the same: the clock refused it, not the
+        // timeout.
+        assert_eq!(header, frame[..4]);
+        // Within its time, the same read is taken.
+        let mut body = vec![0u8; frame.len() - 4];
+        let by = tokio::time::Instant::now() + Duration::from_secs(5);
+        assert!(read_by(&mut node, &mut body, by).await);
+        assert_eq!(body, frame[4..]);
+    }
+
+    #[tokio::test]
+    async fn a_hello_that_fails_is_answered_internal_and_greets_nobody() {
+        let path = scratch("failing-hello").join("ctl").join("control.sock");
+        let fake = Fake {
+            failing_hello: true,
+            ..Fake::default()
+        };
+        let node = start_with(Listener::bind(options(&path)).unwrap(), fake);
+        let mut c = Client::connect(&path).await;
+        assert_eq!(c.code(1, &hello()).await, ErrorCode::Internal);
+        // Answered, not dropped; and not greeted: the next request is refused as one
+        // before `hello`, and never reaches the node.
+        assert_eq!(c.code(2, &Call::Status).await, ErrorCode::BadRequest);
+        assert!(node.handler.calls.lock().unwrap().is_empty());
+        node.stop.send_replace(true);
+        node.task.await.unwrap();
     }
 
     #[tokio::test]

@@ -2601,19 +2601,6 @@
       }
     },
     {
-      "name": "a client name that holds a key in hex",
-      "code": "invalid",
-      "field": "client",
-      "json": {
-        "id": 1,
-        "method": "hello",
-        "params": {
-          "proto": 1,
-          "client": "7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f"
-        }
-      }
-    },
-    {
       "name": "no relays",
       "code": "invalid",
       "field": "relays",

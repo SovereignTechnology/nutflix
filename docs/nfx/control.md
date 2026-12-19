@@ -22,11 +22,14 @@ Status: **design**. Nothing here is built yet; the types will live in
   then refuses a directory that grants anything to other, write to the group, or anything
   to another group. A non-root uid allowed without `--control-group` could not reach the
   socket at all, so the node refuses to start with that combination.
-- The node checks the directory, then takes an exclusive lock on `control.lock` in it.
-  Only with the lock held does it open the directory to the `--control-group` group. It
-  then removes an old socket file, and binds. A second node on the same directory fails to
-  take the lock and stops; it never removes the first one's socket or changes the
-  directory.
+- The node checks the directory, then takes an exclusive lock on `control.lock` in it. The
+  lock file is mode 0600 whatever the node's umask, so the next start can open it. With
+  the lock held, the node checks the socket's name and removes an old socket file there
+  (below). Only then does it open the directory to the `--control-group` group, and bind.
+  A start that fails after that puts the directory back to the mode and group it had, so
+  a start refused with a group leaves it fit for one without. A second node on the same
+  directory fails to take the lock and stops; it never removes the first one's socket or
+  changes the directory.
 - An old socket file is removed only when it belongs to the node's user and nothing is
   bound to it any more. One that a program still listens on (a program that takes no
   lock) is left in place, and the node refuses to start.
@@ -40,7 +43,14 @@ Status: **design**. Nothing here is built yet; the types will live in
 - A client makes the same checks from its side before it sends anything: the directory's
   owner and mode, and that the peer's uid is the socket file's owner. `nutflix-manager`
   is stricter: it connects only to a node of its own user, in a 0700 directory.
-- The path must fit `sun_path` (107 bytes on Linux).
+- `<path>` is absolute and ends in the socket file's name. A path that ends in `/` or `/.`
+  is refused: the node would bind the name before it, and a client could not connect by
+  the path as given.
+- Two paths must fit `sun_path` (107 bytes on Linux): `<path>` itself, and the path the
+  node binds by, `/proc/self/fd/<fd>/<name>`, where `<fd>` is the directory's descriptor
+  and `<name>` the socket file's name. When the directory's own path is shorter than
+  `/proc/self/fd/<fd>`, the second is the longer, and the file name may have to be
+  shorter than the first alone allows.
 - At most 2 connections at once. A third is closed without a reply.
 - Root is not let in unless the node runs as root or `--control-allow-uid 0` says so.
 
@@ -113,7 +123,10 @@ OpenSSH sets the socket's mode, not the directory's.
 Classes: **read** changes nothing; **change** alters what the node does; **destructive**
 can lose data or stop the node. Every change and destructive request writes one line to
 the node's stderr: the method, the outcome, and a video address or setting name where
-there is one. Never a key, never a peer's address, never a path.
+there is one. Never a key, never a peer's address, never a path. An address is written
+only when it is a video's address, and not when its network or its video id holds a key
+as §4.1 tells one (a video id can be a whole nsec): the line then has the method and the
+outcome only. The creator's key in an address is public.
 
 ### 4.1 `hello` (read)
 
@@ -126,7 +139,8 @@ the form `name` or `name/version`: a name of 1 to 32 characters of `a-z`, `0-9` 
 that starts with a letter, and a version of 1 to 24 characters of `a-z`, `0-9`, `.`, `+`
 and `-`. Any other name is not written. A `client` that holds an nsec (the text `nsec1`, in
 either case), or 64 hex digits in a row as a key file holds a secret key, is refused:
-`invalid`, field `client`.
+`invalid`, field `client`. The same test keeps an address that holds a key out of the log
+(§4).
 
 ```json
 {"proto": 1, "version": "0.2.0", "node": "<64 hex>", "caps": ["library", "lookup", "publish", "settings", "shutdown"],
@@ -143,6 +157,9 @@ either case), or 64 hex digits in a row as a key file holds a secret key, is ref
 - `pinned` names the settings the command line fixed.
 - `namespaces` are the namespaces of the videos the node holds, most used first; a client
   offers the first as the default for `lookup`.
+
+A `hello` the node fails to answer is `internal`, and greets nobody: what follows it is
+`bad_request` until a `hello` is answered.
 
 ### 4.2 `status` (read)
 
