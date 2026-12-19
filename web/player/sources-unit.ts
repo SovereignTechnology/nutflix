@@ -143,6 +143,27 @@ eq('host of junk', hostOf('not a url'), null);
   eq('any: nothing was marked as asked', drain(set, null, T + REST_MS), ['https://c.example']);
 }
 {
+  // When one could next be asked: now; once a rest is over; never for sources out for good.
+  const set = new SourceSet(counter());
+  eq('eligible at: no source, never', set.eligibleAt(null, T), null);
+  set.update([src('https://c.example', 1), src('https://o.example', 3)], T);
+  eq('eligible at: one can be now', set.eligibleAt(null, T), T);
+  set.outcome('https://o.example', { kind: 'bad-bytes' }, T);
+  set.outcome('https://c.example', { kind: 'error' }, T);
+  set.outcome('https://c.example', { kind: 'error' }, T);
+  eq('eligible at: one out, one resting: when its rest is over', set.eligibleAt(null, T + 1_000), T + REST_MS);
+  eq('eligible at: then', [set.any(null, T + REST_MS), set.eligibleAt(null, T + REST_MS)], [true, T + REST_MS]);
+  set.outcome('https://c.example', { kind: 'bad-bytes' }, T + REST_MS);
+  eq('eligible at: every one out: never', set.eligibleAt(null, T + 10 * REST_MS), null);
+}
+{
+  // An open host new to the session, past the first six: once the budget earns one (§4.2).
+  const set = new SourceSet(counter());
+  set.update([...Array(7).keys()].map((i) => src(`https://n${i}.example`, 3)), T);
+  for (let f = 0; f < 2; f++) for (const u of drain(set, null, T)) set.outcome(u, { kind: 'bad-bytes' }, T);
+  eq('eligible at: a seventh new host, after 30 s', [set.any(null, T), set.eligibleAt(null, T + 1_000), set.any(null, T + NEW_OPEN_HOST_EVERY_MS)], [false, T + NEW_OPEN_HOST_EVERY_MS, true]);
+}
+{
   // Bytes that do not verify: never again, even after a wake.
   const set = new SourceSet(counter());
   set.update([src('https://c.example', 1), src('https://o.example', 3)], T);

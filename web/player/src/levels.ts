@@ -201,3 +201,145 @@ export function cutMaster(text: string, base: string, keep: ReadonlySet<string>)
   if (left.some((v) => v.hash === null || !keep.has(v.hash))) throw new Error('nfx: the master playlist could not be cut to the allowed renditions');
   return { text: out, kept: left.length };
 }
+
+/** How long playback of a page that asks peers only stands still on one segment before it gives up on the rendition (after the restore: with no byte of it). */
+export const SET_ASIDE_AFTER_MS = 15_000;
+
+/**
+ * The renditions a session set aside (NFX-10 §6.10 "Which levels"). A peer's `have` is a claim:
+ * a page that takes segments from peers only, its playback standing still for `SET_ASIDE_AFTER_MS`
+ * on one segment, whatever bytes of it or of later segments come (a peer too slow to keep playback
+ * going is no better than none), gives up on the rendition it waits for and picks its levels again
+ * without it. Each is set aside once; when no other verifies, all are offered again and none is
+ * set aside after that: each further wait, with no byte of the segment from a peer (bytes of
+ * segments fetched ahead do not count), moves playback to the offered rendition waited for least
+ * recently (`next`). A move restarts the segment from its first byte, so a segment still coming
+ * after the restore is waited for: the restarts stay bounded.
+ */
+export class SetAside {
+  readonly #ids = new Set<string>();
+  #segment: string | null = null;
+  #bytes = -1;
+  #since: number | null = null;
+  #restored = false;
+  /** Since the restore: when playback last waited for each rendition. */
+  readonly #waited = new Map<string, number>();
+
+  /**
+   * Whether the play has waited long enough: `starved` now, for `segment` (what playback needs
+   * next), of which peers have sent `bytes` so far. Another segment, or playback going on, starts
+   * the wait again. Before the restore bytes of this one do not, so a peer that sends it too
+   * slowly cannot keep the rendition offered; after it they do, so a move never restarts a
+   * segment still coming.
+   */
+  stuck(starved: boolean, segment: string, bytes: number, now: number): boolean {
+    const more = this.#restored && bytes !== this.#bytes;
+    if (!starved || segment !== this.#segment || more || this.#since === null) {
+      this.#segment = segment;
+      this.#bytes = bytes;
+      this.#since = starved ? now : null;
+      return false;
+    }
+    return now - this.#since >= SET_ASIDE_AFTER_MS;
+  }
+
+  /** Set `id` aside; false if it was, or once all were taken back. The wait starts again. */
+  add(id: string): boolean {
+    this.#since = null;
+    if (this.#restored || this.#ids.has(id)) return false;
+    this.#ids.add(id);
+    return true;
+  }
+
+  /** Playback went on before the levels changed: `id` counts again. */
+  undo(id: string): void {
+    this.#ids.delete(id);
+  }
+
+  /** No other rendition verifies: offer them all again, and set none aside from now on. */
+  takeBack(): void {
+    this.#ids.clear();
+    this.#restored = true;
+  }
+
+  /** Whether all were taken back: a wait then moves playback (`next`) instead of setting one aside. */
+  get restored(): boolean {
+    return this.#restored;
+  }
+
+  /**
+   * After the restore: playback waited for `id` until `now`, and `offered` are the renditions
+   * offered now. The one to move playback to is the one waited for least recently: first one
+   * not waited for since the restore, in `offered`'s order. The wait starts again.
+   */
+  next(id: string, offered: readonly string[], now: number): string | undefined {
+    this.#since = null;
+    this.#waited.set(id, now);
+    let best: string | undefined;
+    let at = Infinity;
+    for (const o of offered) {
+      const t = this.#waited.get(o) ?? -Infinity;
+      if (t < at) {
+        best = o;
+        at = t;
+      }
+    }
+    return best;
+  }
+
+  /** `ids` without those set aside. */
+  left(ids: readonly string[]): string[] {
+    return ids.filter((id) => !this.#ids.has(id));
+  }
+}
+
+/** A play's wait as one sample saw it, for `sameWait`. */
+export interface WaitMark {
+  /** When playback began standing still, or null while it plays. */
+  readonly since: number | null;
+  /** How many times the session's source has changed (`setSegmentSource`) so far. */
+  readonly changes: number;
+  /** Whether the session's source is `peers-only` now. */
+  readonly peersOnly: boolean;
+  /** The segment playback needs next. */
+  readonly segment: string;
+  /** The bytes of `segment` peers have sent so far. */
+  readonly bytes: number;
+}
+
+/**
+ * Whether the wait that asked for a re-pick (`then`) is still the one now, so the re-pick may be
+ * acted on (NFX-10 §6.10 "Which levels"): the same stall, never interrupted by playing on or by
+ * a source other than `peers-only` (a change of source counts, even one changed back: every
+ * moment outside `peers-only` starts the wait again), on the same segment, and after the restore
+ * with no byte of it since (a move would restart it).
+ */
+export function sameWait(then: WaitMark, now: WaitMark, restored: boolean): boolean {
+  return (
+    now.since !== null &&
+    now.since === then.since &&
+    now.changes === then.changes &&
+    now.peersOnly &&
+    now.segment === then.segment &&
+    (!restored || now.bytes === then.bytes)
+  );
+}
+
+/**
+ * The renditions to offer of those whose playlist and init verified from peers (`verified`, in
+ * the session's order), by what connected peers' `have`s claim once the probes are done (NFX-10
+ * §6.10 "Which levels"): those named in `whole`, or those named in `part` when none is; after the
+ * restore (`every`), each named either way. A rendition no `have` names now is not offered,
+ * though it verified: the `have` that named it was withdrawn meanwhile (a `missing` for its
+ * playlist or init) or its peer has gone. `inPart` says the offer is of `part` ones alone.
+ */
+export function peerChoice(
+  verified: readonly string[],
+  claims: { readonly whole: readonly string[]; readonly part: readonly string[] },
+  every: boolean,
+): { chosen: string[]; inPart: boolean } {
+  const whole = verified.filter((id) => claims.whole.includes(id));
+  const part = verified.filter((id) => claims.part.includes(id));
+  if (every) return { chosen: verified.filter((id) => whole.includes(id) || part.includes(id)), inPart: false };
+  return whole.length > 0 ? { chosen: whole, inPart: false } : { chosen: part, inPart: part.length > 0 };
+}

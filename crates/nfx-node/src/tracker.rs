@@ -211,13 +211,19 @@ impl Tracker {
             .iter()
             .map(|r| video.web_tracker_infohash(&r.id))
             .collect();
+        self.withdraw(&hashes);
+        Ok(())
+    }
+
+    /// Withdraw these swarms, by infohash, as [`Tracker::forget`] does: for a caller that knows
+    /// which of a video's swarms no hash list it still serves names.
+    pub fn withdraw(&self, info_hashes: &[String]) {
         let mut admitted = self.admitted.lock().unwrap_or_else(PoisonError::into_inner);
         let mut swarms = self.swarms.lock().unwrap_or_else(PoisonError::into_inner);
-        for h in &hashes {
+        for h in info_hashes {
             admitted.remove(h);
             swarms.remove(h);
         }
-        Ok(())
     }
 
     /// Whether `info_hash` names an admitted swarm.
