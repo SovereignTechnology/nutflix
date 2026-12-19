@@ -10,8 +10,10 @@
 pub mod bridge;
 mod error;
 pub mod fetch;
+mod file_serve;
 pub mod gossip;
 pub mod limit;
+pub mod lookup;
 pub mod mesh;
 pub mod node;
 pub mod nostr;
@@ -20,10 +22,14 @@ pub mod origin_pay;
 pub mod p2pml;
 pub mod pay;
 pub mod relay;
+pub mod relay_class;
+pub mod relay_share;
+mod relay_store;
 mod rtc_serve;
 pub mod seed;
 pub mod store;
 pub mod tracker;
+pub mod transfers;
 pub mod video;
 
 pub use error::{NodeError, Result};

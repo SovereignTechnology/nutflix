@@ -1,5 +1,6 @@
-//! The NFX-04 scoped relay: NIP-11, admission, the §2 limits, and ephemeral beacons,
-//! exercised through a real WebSocket client.
+//! The NFX-04 scoped relay: NIP-11, admission, the §2 limits, ephemeral beacons, and its
+//! MAYs (mesh signaling, STUN service announcements, seeder lookup), exercised through a real
+//! WebSocket client.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -629,4 +630,303 @@ async fn a_relay_with_mesh_signaling_carries_nfx_mesh_only() {
     sender.shutdown().await;
     relay.shutdown();
     server.abort();
+}
+
+/// NFX-04 §1 as amended 2026-11-19: without STUN announcements kind 33478 stays out of scope;
+/// with them, a valid announcement for one of the relay's networks is admitted, stored (the
+/// newest per operator and server) and returned to a later REQ until it expires; one for
+/// another network, or that fails a reader's checks, is refused; and a key is held to 12 an
+/// hour.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relay_with_stun_announcements_admits_rate_limits_and_expires_them() {
+    use nfx_node::nostr::sign_stun_announcement;
+    use nfx_node::relay::{MayAdmit, STUN_ANNOUNCEMENTS_PER_HOUR};
+    use nfx_proto::stun::{KIND_STUN_ANNOUNCEMENT, StunAnnouncement};
+    use nostr_sdk::prelude as ns;
+
+    let net = Namespace::parse("nfx:testnet:1").unwrap();
+    let operator = Keys::generate();
+    let nets = std::slice::from_ref(&net);
+    let sign = |ttl: u64| sign_stun_announcement(&operator, "1.1.1.1:3478", nets, unix_now(), ttl);
+    let ad = sign(600).await.unwrap();
+
+    // Off (the default): out of scope, and not advertised.
+    let (off, url, addr, server) = start(ScopedRelay::new(nets)).await;
+    assert_eq!(
+        nip11(addr).await["nfx"]["kinds"],
+        serde_json::json!([38504, 20464, 5])
+    );
+    let c = client(&url).await;
+    assert!(refusal(&c, &ad).await.starts_with("blocked: out of scope"));
+    c.shutdown().await;
+    off.shutdown();
+    server.abort();
+
+    // On, beside mesh signaling.
+    let may = MayAdmit {
+        mesh_signaling: true,
+        stun_announcements: true,
+        ..MayAdmit::default()
+    };
+    let (relay, url, addr, server) = start(ScopedRelay::admitting(nets, None, may).unwrap()).await;
+    let doc = nip11(addr).await;
+    assert_eq!(
+        doc["nfx"]["kinds"],
+        serde_json::json!([38504, 20464, 5, 25050, 33478])
+    );
+    assert_eq!(
+        doc["nfx"]["roles"],
+        serde_json::json!(["catalog", "availability", "signaling", "stun"])
+    );
+    let c = client(&url).await;
+    // Short-lived, signed just before it is sent: it expires during the test.
+    let ad = sign(5).await.unwrap();
+    let signed = std::time::Instant::now();
+    assert!(accepted(&c, &ad).await, "a valid announcement");
+    let stored = |c: Client| async move {
+        let found = c
+            .fetch_events(ns::Filter::new().kind(ns::Kind::from(KIND_STUN_ANNOUNCEMENT)))
+            .timeout(WAIT)
+            .await
+            .unwrap();
+        found.iter().map(|e| e.id.to_hex()).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        stored(c.clone()).await,
+        vec![ad.id.clone()],
+        "stored, as addressable"
+    );
+
+    // Another network only: out of scope. A private server: refused by a reader's checks.
+    let mainnet = Namespace::parse("nfx:mainnet:1").unwrap();
+    let foreign = sign_stun_announcement(
+        &operator,
+        "1.0.0.1:3478",
+        std::slice::from_ref(&mainnet),
+        unix_now(),
+        600,
+    )
+    .await
+    .unwrap();
+    assert!(
+        refusal(&c, &foreign)
+            .await
+            .starts_with("blocked: out of scope")
+    );
+    let now = unix_now();
+    let private = EventBuilder::new(Kind::from(KIND_STUN_ANNOUNCEMENT), "")
+        .tags([
+            ns::Tag::parse(["d", "192.168.1.2:3478"]).unwrap(),
+            ns::Tag::parse(["n", "nfx:testnet:1"]).unwrap(),
+            ns::Tag::parse(["expiration", (now + 600).to_string().as_str()]).unwrap(),
+        ])
+        .finalize(&operator)
+        .unwrap();
+    let private: Event = serde_json::from_str(&private.as_json()).unwrap();
+    assert!(refusal(&c, &private).await.starts_with("invalid:"));
+    let read = StunAnnouncement::from_event(&ad, ad.created_at).unwrap();
+    assert_eq!(read.addr, "1.1.1.1:3478");
+
+    // 12 an hour per key: the first was one of them.
+    for i in 1..STUN_ANNOUNCEMENTS_PER_HOUR {
+        let more = sign_stun_announcement(
+            &operator,
+            &format!("1.1.1.{}:3478", 10 + i),
+            nets,
+            unix_now(),
+            600,
+        )
+        .await
+        .unwrap();
+        assert!(accepted(&c, &more).await, "{i}");
+    }
+    let over = sign_stun_announcement(&operator, "1.1.1.99:3478", nets, unix_now(), 600)
+        .await
+        .unwrap();
+    assert!(refusal(&c, &over).await.starts_with("rate-limited:"));
+
+    // Expired (NIP-40): never returned again.
+    tokio::time::sleep(Duration::from_secs(7).saturating_sub(signed.elapsed())).await;
+    let left = stored(c.clone()).await;
+    assert_eq!(left.len(), STUN_ANNOUNCEMENTS_PER_HOUR - 1);
+    assert!(!left.contains(&ad.id), "the expired one is gone");
+
+    c.shutdown().await;
+    relay.shutdown();
+    server.abort();
+}
+
+/// Whether the event `id` arrives on `notes` within [`WAIT`].
+async fn heard(
+    mut notes: impl n0_future::Stream<Item = nostr_sdk::prelude::ClientNotification> + Unpin,
+    id: &str,
+) -> bool {
+    use n0_future::StreamExt as _;
+    use nostr_sdk::prelude::ClientNotification;
+    tokio::time::timeout(WAIT, async {
+        loop {
+            match notes.next().await {
+                Some(ClientNotification::Event { event, .. }) if event.id.to_hex() == id => {
+                    return;
+                }
+                Some(_) => {}
+                None => panic!("the notification stream ended"),
+            }
+        }
+    })
+    .await
+    .is_ok()
+}
+
+/// NFX-17 §5: off, kind 20465 stays out of scope. On, an ask reaches a seeder that is listening,
+/// its tell reaches only the viewer who asked, and the relay keeps neither.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relay_with_seeder_lookup_carries_asks_and_tells_and_keeps_neither() {
+    use nfx_node::nostr::sign_beacon;
+    use nfx_node::relay::MayAdmit;
+    use nfx_proto::lookup::{self, KIND_LOOKUP};
+    use nostr_sdk::prelude as ns;
+
+    let (manifest, _, seeder) = vector();
+    let net = manifest.addr.namespace().clone();
+    let nets = std::slice::from_ref(&net);
+    let a = manifest.a_tag();
+    let viewer = [21u8; 32];
+    let ask = lookup::ask(&viewer, &a, unix_now()).unwrap();
+
+    // Off (the default): out of scope, and not advertised.
+    let (off, url, addr, server) = start(ScopedRelay::new(nets)).await;
+    assert_eq!(
+        nip11(addr).await["nfx"]["kinds"],
+        serde_json::json!([38504, 20464, 5])
+    );
+    let c = client(&url).await;
+    assert!(refusal(&c, &ask).await.starts_with("blocked: out of scope"));
+    c.shutdown().await;
+    off.shutdown();
+    server.abort();
+
+    // On.
+    let may = MayAdmit {
+        seeder_lookup: true,
+        ..MayAdmit::default()
+    };
+    let (relay, url, addr, server) = start(ScopedRelay::admitting(nets, None, may).unwrap()).await;
+    let doc = nip11(addr).await;
+    assert_eq!(
+        doc["nfx"]["kinds"],
+        serde_json::json!([38504, 20464, 5, 20465])
+    );
+    assert!(
+        doc["nfx"]["roles"]
+            .as_array()
+            .unwrap()
+            .contains(&"lookup".into())
+    );
+
+    // Each REQ is ordered before the fetch that follows it on the same connection: once that
+    // returns, the subscription is live.
+    let listen = |c: Client, filter: ns::Filter| async move {
+        let notes = c.notifications();
+        c.subscribe(filter).await.unwrap();
+        c.fetch_events(ns::Filter::new().kind(ns::Kind::from(38504u16)).limit(1))
+            .timeout(WAIT)
+            .await
+            .unwrap();
+        notes
+    };
+    let lookups = || ns::Filter::new().kind(ns::Kind::from(KIND_LOOKUP));
+    let seeder_side = client(&url).await;
+    let asks = listen(
+        seeder_side.clone(),
+        lookups().custom_tag(ns::SingleLetterTag::LOWERCASE_T, "ask"),
+    )
+    .await;
+    let viewer_side = client(&url).await;
+    let answers = listen(
+        viewer_side.clone(),
+        lookups().custom_tag(ns::SingleLetterTag::LOWERCASE_P, ask.pubkey.as_str()),
+    )
+    .await;
+    let bystander = client(&url).await;
+    let other_viewer = "ab".repeat(32);
+    let not_mine = listen(
+        bystander.clone(),
+        lookups().custom_tag(ns::SingleLetterTag::LOWERCASE_P, other_viewer.as_str()),
+    )
+    .await;
+
+    assert!(accepted(&viewer_side, &ask).await, "a valid ask");
+    assert!(heard(asks, &ask.id).await, "the seeder hears the ask");
+
+    let beacon = sign_beacon(&seeder, &a, &content(&manifest), unix_now(), 60)
+        .await
+        .unwrap();
+    let secret = seeder.secret_key().to_secret_bytes();
+    let tell = lookup::tell(&secret, &beacon, &ask.pubkey, unix_now()).unwrap();
+    assert!(accepted(&seeder_side, &tell).await, "a valid tell");
+    assert!(heard(answers, &tell.id).await, "the viewer hears the tell");
+    assert!(
+        !tokio::time::timeout(Duration::from_millis(300), heard(not_mine, &tell.id))
+            .await
+            .unwrap_or(false),
+        "another viewer's subscription does not match it"
+    );
+
+    // Ephemeral: a fresh REQ finds neither.
+    let stored = viewer_side
+        .fetch_events(lookups().since(ns::Timestamp::from(unix_now() - 600)))
+        .timeout(WAIT)
+        .await
+        .unwrap();
+    assert!(stored.is_empty(), "lookups are never persisted");
+
+    seeder_side.shutdown().await;
+    viewer_side.shutdown().await;
+    bystander.shutdown().await;
+    relay.shutdown();
+    server.abort();
+}
+
+/// NFX-04 §3 as amended 2026-11-24: `nfx.stun_port` is in the NIP-11 document only when the
+/// operator says the relay's host answers STUN, and only for a port of 1024 to 65535.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relay_names_its_stun_port_in_nip11_only_when_told() {
+    let net = Namespace::parse("nfx:testnet:1").unwrap();
+    let nets = std::slice::from_ref(&net);
+
+    // Not told: no `stun_port`.
+    let (off, _, addr, server) = start(ScopedRelay::with_options(nets, None, true).unwrap()).await;
+    let doc = nip11(addr).await;
+    assert!(doc["nfx"].get("stun_port").is_none(), "{doc}");
+    off.shutdown();
+    server.abort();
+
+    // Told: the port, beside everything else the document says.
+    let relay = ScopedRelay::with_options(nets, None, true)
+        .unwrap()
+        .with_stun_port(3478)
+        .unwrap();
+    let (on, _, addr, server) = start(relay).await;
+    let doc = nip11(addr).await;
+    assert_eq!(doc["nfx"]["stun_port"], 3478);
+    assert_eq!(
+        doc["nfx"]["kinds"],
+        serde_json::json!([38504, 20464, 5, 25050])
+    );
+    assert_eq!(doc["nfx"]["networks"], serde_json::json!(["nfx:testnet:1"]));
+    assert_eq!(doc["supported_nips"], serde_json::json!([1, 11, 40, 50]));
+    on.shutdown();
+    server.abort();
+
+    // A well-known port is refused: a client would never ask it.
+    for bad in [0, 53, 443, 1023] {
+        assert!(ScopedRelay::new(nets).with_stun_port(bad).is_err(), "{bad}");
+    }
+    for good in [1024, 3478, 65535] {
+        assert!(
+            ScopedRelay::new(nets).with_stun_port(good).is_ok(),
+            "{good}"
+        );
+    }
 }

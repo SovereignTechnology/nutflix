@@ -51,6 +51,31 @@ ignore = [
     # code calls glib. Fixed only in glib 0.20 (gtk-rs 0.20), which the locked Tauri does not use.
     # Revisit at every tauri bump.
     { id = "RUSTSEC-2024-0429", reason = "glib 0.18.5 VariantStrIter unsound, via tauri > wry/tao > gtk 0.18 (Linux only); nfx never calls glib; fixed only in gtk-rs 0.20, which the locked tauri 2.11.6 does not use; revisit at every tauri bump" },
+    # Unsound, not vulnerabilities (2026-11-19): nine heapless advisories published together
+    # (RUSTSEC-2026-0574 to -0582), every one fixed only in heapless >= 0.9.4. heapless enters only
+    # through two crates, and no nfx crate names a heapless type:
+    #   - heapless 0.7.17 via iroh's postcard 1.1.3, which uses only heapless::Vec and ::String;
+    #   - heapless 0.8.0 via nostr 0.45 > faster-hex 0.10.1, which uses only Vec and String.
+    # (Read from the .crate files whose sha256 equals the lock's checksums: postcard 6764c3b5…,
+    # faster-hex 04839bdf….) The affected functions are IndexMap (-0576, -0582), Deque (-0579,
+    # -0581), SortedLinkedList (-0574, -0578), spsc (-0575), the pools (-0580), and in -0577
+    # Vec's IntoIter::drop, which needs an element whose Drop panics: here elements are bytes or
+    # serde-visited values of crates that never name heapless. None is reachable. No release of
+    # postcard or faster-hex uses heapless >= 0.9.4 yet. Remove when both move; revisit by 2026-12-31.
+    { id = "RUSTSEC-2026-0574", reason = "heapless SortedLinkedList FindMutView::pop; heapless only via postcard/faster-hex, which use Vec/String only; revisit by 2026-12-31" },
+    { id = "RUSTSEC-2026-0575", reason = "heapless spsc::Spsc::peek ordering; not used (postcard/faster-hex use Vec/String only); revisit by 2026-12-31" },
+    { id = "RUSTSEC-2026-0576", reason = "heapless IndexMap::truncate; not used (postcard/faster-hex use Vec/String only); revisit by 2026-12-31" },
+    { id = "RUSTSEC-2026-0577", reason = "heapless panic-safety in Deque/HistoryBuf/IndexMap and vec::IntoIter::drop; Vec elements here are bytes or serde values with no panicking Drop; revisit by 2026-12-31" },
+    { id = "RUSTSEC-2026-0578", reason = "heapless SortedLinkedList::zeroize; not used (postcard/faster-hex use Vec/String only); revisit by 2026-12-31" },
+    { id = "RUSTSEC-2026-0579", reason = "heapless Deque::try_from; not used (postcard/faster-hex use Vec/String only); revisit by 2026-12-31" },
+    { id = "RUSTSEC-2026-0580", reason = "heapless pool (treiber stack) race; not used (postcard/faster-hex use Vec/String only); revisit by 2026-12-31" },
+    { id = "RUSTSEC-2026-0581", reason = "heapless Deque::make_contiguous; not used (postcard/faster-hex use Vec/String only); revisit by 2026-12-31" },
+    { id = "RUSTSEC-2026-0582", reason = "heapless IndexMap::insert; not used (postcard/faster-hex use Vec/String only); revisit by 2026-12-31" },
+    # AVX-512 backend bug in curve25519-dalek 1.1.0 to 5.0.0, fixed in 5.1.0 (2026-11-29). iroh's
+    # copy is 5.1.0; x25519-dalek 2.0.1 holds 4.1.3, whose line has no fixed release. Its AVX-512
+    # backend needs a nightly compiler, and x25519's x-only multiplication is unaffected (the
+    # advisory). Remove when nothing needs curve25519-dalek 4. Revisit by 2026-12-31.
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 via x25519-dalek 2.0.1 only: x-only multiplication, unaffected; the 5.x copy is 5.1.0" },
 ]
 
 [licenses]

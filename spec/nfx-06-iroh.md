@@ -1,6 +1,6 @@
 # NFX-06 — iroh transport profile
 
-**Status: Frozen (M1)** · 2026-09-24 · depends on NFX-01/03/05
+**Status: Draft** (was Frozen at M1, 2026-09-24 to 2026-11-27) · 2026-09-24 · depends on NFX-01/03/05
 
 iroh is the native transport: QUIC connections with hole-punching, relay fallback,
 and hash-verified blob transfer built in. This profile pins *how* NFX uses it; it
@@ -161,3 +161,8 @@ lands on 2/3 and verifies NFX-05 §4.
 - **Frozen at M1, 2026-09-24** (sovtech). From here on, a behaviour change needs a
   `specver` bump (NFX-01 §4); only clarifications that change no behaviour are edited in
   place. Record: `docs/nfx/freeze-m1-candidate.md`.
+- **Returned to Draft, 2026-11-27** (the maintainer's decision, sovtech): no NFX document is
+  frozen before nfx 0.10.0 (`README.md`, status model). This entry changes no rule. Until the
+  document is frozen again, a change to it is an edit in place with a line in this changelog,
+  and a regenerated vector where it touches one; the freeze gate of NFX-01 §4 does not apply
+  to it until then.

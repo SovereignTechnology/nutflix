@@ -71,9 +71,131 @@ pub fn filter_candidates(sdp: &str, local: SocketAddr) -> String {
     out
 }
 
+/// The distinct IP addresses of the candidates in `sdp`, as [`filter_candidates`] left it: the
+/// addresses this node's ICE agent will send checks to for that peer.
+#[must_use]
+pub fn candidate_ips(sdp: &str) -> Vec<IpAddr> {
+    let mut out = Vec::new();
+    for line in sdp.lines() {
+        if let Some(cand) = line.trim_end().strip_prefix("a=")
+            && cand.starts_with("candidate:")
+            && let Ok(c) = Candidate::from_sdp_string(cand)
+            && !out.contains(&c.addr().ip())
+        {
+            out.push(c.addr().ip());
+        }
+    }
+    out
+}
+
+/// `kinds` counted, in the order each first appears and with no address: `host 1, srflx 2`,
+/// or `none`. What a link that failed is logged with: which kinds of candidate it tried,
+/// never where (a viewer's address is not written down).
+#[must_use]
+pub fn count_kinds<I: IntoIterator<Item = String>>(kinds: I) -> String {
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    for k in kinds {
+        match counts.iter_mut().find(|(name, _)| *name == k) {
+            Some((_, n)) => *n += 1,
+            None => counts.push((k, 1)),
+        }
+    }
+    if counts.is_empty() {
+        return "none".into();
+    }
+    counts
+        .iter()
+        .map(|(k, n)| format!("{k} {n}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The largest message the peer whose SDP this is takes on its data channels (RFC 8841 §6):
+/// the `a=max-message-size` of its SCTP media section (a media-level attribute: one anywhere
+/// else is not the data channels', and str0m ignores it too), 64 KiB when it names none,
+/// unbounded (`usize::MAX`) at 0.
+#[must_use]
+pub fn max_message_size(sdp: &str) -> usize {
+    let mut sctp = false;
+    let mut named = None;
+    for line in sdp.lines().map(str::trim_end) {
+        if let Some(media) = line.strip_prefix("m=") {
+            // `UDP/DTLS/SCTP`, `TCP/DTLS/SCTP` or the older `DTLS/SCTP`.
+            sctp = media
+                .split_whitespace()
+                .nth(2)
+                .is_some_and(|p| p.ends_with("SCTP"));
+        } else if sctp
+            && named.is_none()
+            && let Some(v) = line.strip_prefix("a=max-message-size:")
+        {
+            named = v.trim().parse::<u64>().ok();
+        }
+    }
+    match named {
+        None => 65_536,
+        Some(0) => usize::MAX,
+        Some(n) => usize::try_from(n).unwrap_or(usize::MAX),
+    }
+}
+
+/// The kinds of the candidates in `sdp`, as [`filter_candidates`] left it, counted by
+/// [`count_kinds`].
+#[must_use]
+pub fn candidate_kinds(sdp: &str) -> String {
+    count_kinds(sdp.lines().filter_map(|line| {
+        let cand = line.trim_end().strip_prefix("a=")?;
+        if !cand.starts_with("candidate:") {
+            return None;
+        }
+        Candidate::from_sdp_string(cand)
+            .ok()
+            .map(|c| c.kind().to_string())
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn max_message_size_follows_rfc_8841() {
+        let m = "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n";
+        assert_eq!(max_message_size(m), 65_536, "none named: 64 KiB");
+        assert_eq!(
+            max_message_size(&format!("{m}a=max-message-size:262144\r\n")),
+            262_144
+        );
+        assert_eq!(
+            max_message_size(&format!("{m}a=max-message-size:0\r\n")),
+            usize::MAX,
+            "0: unbounded"
+        );
+        assert_eq!(
+            max_message_size(&format!("{m}a=max-message-size:1200\r\n")),
+            1_200
+        );
+        // Only the SCTP media section's counts: not one at session level, nor another
+        // section's.
+        let session = "v=0\r\na=max-message-size:1200\r\n";
+        assert_eq!(
+            max_message_size(&format!("{session}{m}a=max-message-size:65536\r\n")),
+            65_536
+        );
+        assert_eq!(max_message_size(&format!("{session}{m}")), 65_536, "none");
+        let audio = "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=max-message-size:1200\r\n";
+        assert_eq!(
+            max_message_size(&format!("v=0\r\n{audio}{m}a=max-message-size:262144\r\n")),
+            262_144
+        );
+        assert_eq!(
+            max_message_size(
+                "v=0\r\nm=application 5000 DTLS/SCTP 5000\r\na=max-message-size:1200\r\n"
+            ),
+            1_200,
+            "the older proto"
+        );
+    }
 
     fn sa(s: &str) -> SocketAddr {
         s.parse().unwrap()
@@ -138,5 +260,8 @@ mod tests {
         );
         assert!(out.starts_with("v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\n"));
         assert!(out.ends_with("a=end-of-candidates\r\n"));
+        let ips = candidate_ips(&out);
+        assert_eq!(ips[0], "203.0.113.9".parse::<IpAddr>().unwrap());
+        assert_eq!(ips.len(), MAX_REMOTE_CANDIDATES, "each address once");
     }
 }

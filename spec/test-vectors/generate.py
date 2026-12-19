@@ -40,6 +40,9 @@ MAX_SAFE_INT = 2**53 - 1
 from pay1 import pay1_vectors  # noqa: E402  (pinned with the money code: crates/ci/check-locked.sh)
 from ratings import ratings_vectors  # noqa: E402  (NFX-16)
 from meshsig import meshsig_vectors  # noqa: E402  (NFX-10 §6)
+from stunad import stunad_vectors  # noqa: E402  (NFX-10 §1, STUN servers named over Nostr)
+from lookup import lookup_vectors  # noqa: E402  (NFX-17)
+from filechan import filechan_vectors  # noqa: E402  (NFX-10 §6.10)
 
 
 def uvarint(n: int) -> bytes:
@@ -501,6 +504,13 @@ def main() -> int:
             target[path[-1]] = value
         return m
 
+    def thirty_three_renditions(h):
+        # 32 more renditions, each with a playlist entry of its own (distinct name and sha256).
+        for i in range(32):
+            name = f"x{i}.m3u8"
+            h["files"].append({"name": name, "role": "playlist", "sha256": f"{i + 1:064x}", "size": 100})
+            h["renditions"].append(dict(h["renditions"][0], id=f"x{i}", playlist=name))
+
     hashlist_invalid = [
         hashlist_case("root-mismatch", "sha256(bytes) must equal the manifest root", lambda h: None,
                       root_override="00" * 32),
@@ -520,6 +530,8 @@ def main() -> int:
                       set_field(["files", 3, "name"], "init-720.mp4")),
         hashlist_case("duplicate-rendition-playlist", "renditions name distinct playlists (NFX-05 §2)",
                       lambda h: h["renditions"].append(dict(h["renditions"][0], id="480p", bandwidth=1_000_000))),
+        hashlist_case("33-renditions", "at most 32 renditions (NFX-05 §2), otherwise valid",
+                      thirty_three_renditions, segs=len(files) + 32),
     ]
     path_like = r720.replace((fhash["seg-1"] + ".m4s").encode(), b"seg/0001.m4s")
     unlisted = r720.replace(fhash["seg-1"].encode(), ("ab" * 32).encode())
@@ -694,7 +706,7 @@ def main() -> int:
     ]
 
     # How many renditions' iroh tickets fit in a gossip envelope beside a hyperdht endpoint
-    # (NFX-06 §4: 4 KiB on the wire; nfxd sends nothing above 4096 - 64). Every rendition's
+    # (NFX-06 §4: 4 KiB on the wire; nutflixd sends nothing above 4096 - 64). Every rendition's
     # ticket has the 720p ticket's length, which is what a ticket for the same endpoint has.
     rendition_ids = ["2160p", "1440p", "1080p", "720p", "540p", "480p", "360p", "240p", "144p",
                      "audio-hi", "audio-lo", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9"]
@@ -756,6 +768,33 @@ def main() -> int:
         held_case("renditions-empty-id", "rendition ids are non-empty", [""]),
         held_case("renditions-repeated", "distinct ids", ["720p", "720p"]),
         held_case("renditions-not-a-string", "rendition ids are strings", [720]),
+    ]
+
+    # ---- 8d. NFX-12 §2: the renditions a hyperdht endpoint serves ----
+    # The https rule of 8c on the hyperdht endpoint: optional, absent means every rendition. A
+    # seeder of some renditions, such as a viewer keeping what it watched (NFX-18), names them.
+    # Appended to beacon-hyperdht.json's lists, after the cases already there.
+    hd_valid += [
+        {"name": "hyperdht-names-one-rendition", "event": hd_beacon(
+            [dict(hyperdht_ep, renditions=["720p"])], chunks=5, free=True,
+            accepts_mints=None, price_hint=0)},
+        {"name": "iroh-hyperdht-and-webrtc-name-the-same-rendition", "event": hd_beacon(
+            [iroh_ep, dict(hyperdht_ep, renditions=["720p"]), webrtc_ep], chunks=5, free=True,
+            accepts_mints=None, price_hint=0)},
+    ]
+
+    def hd_held_case(name, reason, renditions):
+        return {"name": name, "reason": reason,
+                "event": hd_beacon([dict(hyperdht_ep, renditions=renditions), https_ep])}
+
+    hd_invalid += [
+        hd_held_case("renditions-empty", "present, it names 1 or more renditions", []),
+        hd_held_case("renditions-not-an-array", "an array of rendition ids", "720p"),
+        hd_held_case("renditions-null", "an array of rendition ids", None),
+        hd_held_case("renditions-meta", "`meta` is reserved (NFX-03 §4)", ["meta"]),
+        hd_held_case("renditions-empty-id", "rendition ids are non-empty", [""]),
+        hd_held_case("renditions-repeated", "distinct ids", ["720p", "720p"]),
+        hd_held_case("renditions-not-a-string", "rendition ids are strings", [720]),
     ]
 
     # ---- 8a (cont.). NFX-12 nfx/files/1 and pay/1 over Protomux (§§4-5) ----
@@ -926,7 +965,10 @@ def main() -> int:
                            "+ seeder + \":\" + namespace)), RFC 8032. A reader implementing NFX-12 "
                            "MUST accept 'valid' and MUST reject every 'invalid' beacon whole; a "
                            "reader that does not implement it skips the endpoint and accepts them "
-                           "all (NFX-03 §4). 'gossip_budget' counts the renditions whose tickets "
+                           "all (NFX-03 §4). The optional 'renditions' follows the https "
+                           "endpoint's rule (NFX-03 §4): absent means every rendition; present, "
+                           "a non-empty array of distinct rendition ids, none of them 'meta'. "
+                           "'gossip_budget' counts the renditions whose tickets "
                            "fit in one NFX-06 §4 envelope with and without the endpoint.",
             "secret_keys_DO_NOT_USE": {"seeder": secrets["seeder"], "hyperdht_peer": peer_seed.hex(),
                                        "hyperdht_other": other_seed.hex()},
@@ -952,6 +994,11 @@ def main() -> int:
             "invalid": stun_invalid,
         },
         **meshsig_vectors(keypair, schnorr_id_pubkey, nostr_event),
+        **stunad_vectors(keypair, nostr_event),
+        **lookup_vectors(keypair, schnorr_id_pubkey, nostr_event, secrets, a_tag, beacon_content),
+        **filechan_vectors(keypair, schnorr_id_pubkey, nostr_event, namespace=NAMESPACE, a_tag=a_tag,
+                           root=root, hashlist_bytes=hashlist_bytes, fabricated=fabricated,
+                           files=files, beacon_content=beacon_content),
         "files1.json": files1,
         "canon.json": {
             "description": "NFX-11 §9 canonical JSON. 'input' is received JSON text; 'canon' "

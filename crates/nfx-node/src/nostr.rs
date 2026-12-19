@@ -1,5 +1,6 @@
-//! Manifests (NFX-02) and beacons (NFX-03) over Nostr relays, through nostr-sdk, and the
-//! inputs of seeder ratings (NFX-16) from general relays.
+//! Manifests (NFX-02), beacons (NFX-03) and STUN service announcements (NFX-10 §1) over
+//! Nostr relays, through nostr-sdk, and the inputs of seeder ratings (NFX-16) from general
+//! relays.
 //!
 //! Signing is nostr-sdk's: any async signer, a local key today and NIP-46 later. Every
 //! event is parsed back through `nfx-proto` before it is sent, so nothing leaves that a
@@ -21,10 +22,11 @@ use nfx_proto::{KIND_BEACON, KIND_MANIFEST, KIND_RATING, Verified};
 use nostr_sdk::prelude as ns;
 use nostr_sdk::prelude::{AsyncGetPublicKey, AsyncSignEvent, FinalizeEventAsync as _};
 
+use crate::relay_class::RelayClasses;
 use crate::{NodeError, Result, unix_now};
 
 /// Beacon lifetime used by [`Relays::announce`]; republish every `BEACON_TTL / 2` (NFX-03 §3).
-pub const BEACON_TTL: u64 = 120;
+pub const BEACON_TTL: u64 = 60;
 
 /// Most (seeder, manifest) entries a [`BeaconWatch`] holds. Keys are free to mint, so a
 /// flood of valid beacons must not grow the table without bound: past the cap, the entry
@@ -138,6 +140,32 @@ where
     Ok(event)
 }
 
+/// Sign a kind-33478 STUN service announcement (NFX-10 §1): the STUN server at `addr`
+/// (global unicast `ip:port`, canonical form) serves `networks`, for `ttl` seconds (at most
+/// 24 h). Checked as a reader checks it before it is returned.
+pub async fn sign_stun_announcement<S>(
+    signer: &S,
+    addr: &str,
+    networks: &[Namespace],
+    created_at: u64,
+    ttl: u64,
+) -> Result<Event>
+where
+    S: AsyncGetPublicKey + AsyncSignEvent,
+{
+    let tags = nfx_proto::stun::tags(addr, networks, created_at, ttl)?;
+    let event = sign(
+        signer,
+        nfx_proto::KIND_STUN_ANNOUNCEMENT,
+        tags,
+        String::new(),
+        created_at,
+    )
+    .await?;
+    nfx_proto::stun::StunAnnouncement::from_event(&event, created_at)?;
+    Ok(event)
+}
+
 /// Sign a NIP-09 deletion of `manifest_a_tags` (each a [`Manifest::a_tag`] of the
 /// signer's own) and check it is a valid NFX deletion (NFX-02 §6).
 pub async fn sign_deletion<S>(
@@ -176,15 +204,29 @@ impl ManifestQuery {
     }
 }
 
-/// A set of Nostr relays.
+/// A set of Nostr relays. Each connection is classed by the address it reached
+/// ([`crate::relay_class`]), so a caller can tell a relay on this host's own networks from
+/// any other.
 pub struct Relays {
     client: ns::Client,
+    classes: RelayClasses,
 }
 
 impl Relays {
     /// Add `urls` and connect, waiting at most `timeout` for the connections.
     pub async fn connect(urls: &[String], timeout: Duration) -> Result<Self> {
-        let client = ns::Client::default();
+        Self::connect_with(urls, timeout, RelayClasses::default()).await
+    }
+
+    /// As [`Relays::connect`], counting the connections in `classes`.
+    pub async fn connect_with(
+        urls: &[String],
+        timeout: Duration,
+        classes: RelayClasses,
+    ) -> Result<Self> {
+        let client = ns::Client::builder()
+            .websocket_transport(classes.transport())
+            .build();
         for url in urls {
             client
                 .add_relay(url.as_str())
@@ -192,7 +234,13 @@ impl Relays {
                 .map_err(NodeError::relay)?;
         }
         client.connect().and_wait(timeout).await;
-        Ok(Self { client })
+        Ok(Self { client, classes })
+    }
+
+    /// Each relay's class, from the address its connection reached.
+    #[must_use]
+    pub fn classes(&self) -> &RelayClasses {
+        &self.classes
     }
 
     /// How many relays are connected now.
@@ -229,6 +277,64 @@ impl Relays {
             )));
         }
         Ok(out.success.len())
+    }
+
+    /// These relays' URLs, as [`Relays::publish_to`] takes them.
+    pub async fn urls(&self) -> Vec<String> {
+        self.client
+            .relays()
+            .await
+            .keys()
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    /// Send a signed event to `urls` only, each one of [`Relays::urls`]. Each relay's answer,
+    /// by URL: `Ok` when it accepted the event, else why not (its `OK` message, say
+    /// `rate-limited: …`, or why it was not reached).
+    pub async fn publish_to(
+        &self,
+        event: &Event,
+        urls: &[String],
+    ) -> Result<BTreeMap<String, core::result::Result<(), String>>> {
+        if urls.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let out = self
+            .client
+            .send_event(&to_nostr(event)?)
+            .to(urls.iter().map(String::as_str))
+            .await
+            .map_err(NodeError::relay)?;
+        let mut answers: BTreeMap<String, core::result::Result<(), String>> = out
+            .failed
+            .into_iter()
+            .map(|(url, why)| (url.to_string(), Err(why)))
+            .collect();
+        answers.extend(out.success.into_keys().map(|url| (url.to_string(), Ok(()))));
+        Ok(answers)
+    }
+
+    /// Send `event`, which names this node's private addresses, to those of `urls` that are on
+    /// this host's own networks now ([`RelayClasses::class`]). It is marked private-only first,
+    /// so no connection to a public address carries it even if one of them reconnects there
+    /// before it leaves. Answers as [`Relays::publish_to`]; a URL that is public now is
+    /// answered with an error and sent nothing.
+    pub async fn publish_private(
+        &self,
+        event: &Event,
+        urls: &[String],
+    ) -> Result<BTreeMap<String, core::result::Result<(), String>>> {
+        self.classes.mark_private_only(&event.id);
+        let split = self.classes.partition(urls.iter().cloned());
+        let mut answers = self.publish_to(event, &split.private).await?;
+        for url in split.public {
+            answers.insert(
+                url,
+                Err("not sent: the relay is not reached at a private address now".into()),
+            );
+        }
+        Ok(answers)
     }
 
     /// Sign and publish a beacon for `manifest` now, with [`BEACON_TTL`].
@@ -312,13 +418,39 @@ impl Relays {
             .collect())
     }
 
-    /// Whether `manifest` has been withdrawn by a valid deletion from its author. Only an
-    /// actual deletion counts: a relay that no longer holds the manifest (a restart) is not
-    /// a deletion.
-    pub async fn deleted(&self, manifest: &Manifest, timeout: Duration) -> Result<bool> {
+    /// When `manifest` was withdrawn by a valid deletion from its author: the `created_at` of
+    /// the latest that withdraws it, or `None` when none does. That deletion withdraws every
+    /// revision at the address up to its own `created_at` (NFX-02 §6), so a caller that holds a
+    /// later revision too withdraws that one as well when the deletion covers it. Only an actual
+    /// deletion counts: a relay that no longer holds the manifest (a restart) is not a deletion.
+    pub async fn deleted(&self, manifest: &Manifest, timeout: Duration) -> Result<Option<u64>> {
         self.require_connected().await?;
         let deletions = self.deletions(&[manifest], timeout).await?;
-        Ok(deletions.iter().any(|d| d.deletes(manifest)))
+        Ok(deletions
+            .iter()
+            .filter(|d| d.deletes(manifest))
+            .map(|d| d.created_at)
+            .max())
+    }
+
+    /// The `created_at` of the latest valid deletion from `manifest`'s author that names its
+    /// address, whichever revisions it withdraws, or `None` when there is none. It withdraws
+    /// every revision at the address up to its own `created_at` (NFX-02 §6): one older than
+    /// `manifest` withdraws only the revisions before it, which a node may still serve, and
+    /// never `manifest` itself ([`Relays::deleted`] counts only one that withdraws `manifest`).
+    /// Only an actual deletion counts.
+    pub async fn latest_deletion(
+        &self,
+        manifest: &Manifest,
+        timeout: Duration,
+    ) -> Result<Option<u64>> {
+        self.require_connected().await?;
+        let deletions = self.deletions(&[manifest], timeout).await?;
+        Ok(deletions
+            .iter()
+            .filter(|d| d.author == manifest.author && d.addresses.contains(&manifest.addr))
+            .map(|d| d.created_at)
+            .max())
     }
 
     /// Valid NFX deletions by the authors of `manifests`, naming their addresses.

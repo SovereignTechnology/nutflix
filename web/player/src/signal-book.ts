@@ -76,6 +76,13 @@ export class PresenceBook {
     return p !== undefined && p.expiration > now;
   }
 
+  /** The peers present at `now`. */
+  presentPeers(now: number): string[] {
+    const out: string[] = [];
+    for (const [k, p] of this.#peers) if (p.expiration > now) out.push(k);
+    return out;
+  }
+
   /** Forget peers whose presence ended (a disconnect once no event older than it is fresh). */
   prune(now: number): void {
     for (const [k, p] of this.#peers) {
@@ -86,6 +93,56 @@ export class PresenceBook {
 
   get size(): number {
     return this.#peers.size;
+  }
+}
+
+/**
+ * No two of a session's `connect`s in one room go out closer than this: NFX-04 §2 admits one
+ * presence per 10 s per key, room and type (NFX-10 §6.6). One due sooner waits for the gap.
+ */
+export const PRESENCE_MIN_GAP_MS = 10_000;
+/** How often a page sends its presence out of turn for newcomers, at most, per room (NFX-10 §6.6). */
+export const ANSWER_NEWCOMERS_EVERY_MS = 30_000;
+/**
+ * When a session's `connect` may next go out in one room (NFX-10 §6.6). No two go closer than
+ * `gapMs` (NFX-04 §2 admits one presence per 10 s per key, room and type): one due sooner
+ * waits, and is not dropped. Newcomers are answered out of turn at most once per
+ * `answerEveryMs`, counted from when an answer goes out, not from when it was decided (it may
+ * wait for the gap). Times are milliseconds.
+ */
+export class PresenceClock {
+  #last = Number.NEGATIVE_INFINITY;
+  #lastAnswer = Number.NEGATIVE_INFINITY;
+  /** An answer decided and not sent yet: the `connect` it waits for serves every newcomer. */
+  #answering = false;
+  constructor(
+    readonly gapMs: number,
+    readonly answerEveryMs: number,
+  ) {}
+
+  /** How long a `connect` wanted at `now` must wait: 0 when it may go now. */
+  wait(now: number): number {
+    return Math.max(0, this.#last + this.gapMs - now);
+  }
+
+  /** A `connect` went to every relay at `now`; an answer waiting for it counts from now. */
+  sent(now: number): void {
+    this.#last = now;
+    if (this.#answering) {
+      this.#answering = false;
+      this.#lastAnswer = now;
+    }
+  }
+
+  /**
+   * Whether a newcomer seen at `now` gets our presence out of turn: not while an answer waits
+   * to go (that one serves it), nor within `answerEveryMs` of the last one sent. True makes it
+   * the answer waiting: the caller sends a `connect`, now or once `wait` allows.
+   */
+  answer(now: number): boolean {
+    if (this.#answering || now - this.#lastAnswer < this.answerEveryMs) return false;
+    this.#answering = true;
+    return true;
   }
 }
 
@@ -202,4 +259,136 @@ export function overBytes(text: string, limit: number): boolean {
   if (text.length > limit) return true; // UTF-8 never takes fewer bytes than UTF-16 code units
   if (text.length * 3 <= limit) return false; // nor more than 3 per code unit
   return new TextEncoder().encode(text).length > limit;
+}
+
+/**
+ * A server-reflexive ICE candidate (a STUN server's answer): by `type` where the browser gives
+ * it, else by the candidate line's `typ` field.
+ */
+export function isServerReflexive(c: { readonly type?: string | null; readonly candidate?: string }): boolean {
+  if (c.type === 'srflx') return true;
+  if (c.type !== undefined && c.type !== null) return false;
+  return / typ srflx(?: |$)/.test(c.candidate ?? '');
+}
+
+/** What `DroppedPeers` closes: a peer connection, as far as it needs one. */
+export interface Closable {
+  close(): void;
+  readonly connectionState?: string;
+}
+
+/**
+ * Peers dropped for the session (NFX-10 §6.10 "Receiver duties", NFX-05 §4): one that sent bytes
+ * that do not verify has every connection to its session key closed, in every room, and none is
+ * made with it again. It holds the session's open connections by peer, to close them then.
+ */
+export class DroppedPeers<C extends Closable = Closable> {
+  readonly #conns = new Map<string, Set<C>>();
+  readonly #dropped = new Set<string>();
+
+  /** A connection to `peer`: held, or closed at once (and false) when `peer` is dropped. */
+  track(peer: string, c: C): boolean {
+    if (this.#dropped.has(peer)) {
+      closeQuietly(c);
+      return false;
+    }
+    // Connections that have ended go first, so only live ones are held.
+    for (const [k, set] of this.#conns) {
+      for (const x of set) if (x.connectionState === 'closed' || x.connectionState === 'failed') set.delete(x);
+      if (set.size === 0) this.#conns.delete(k);
+    }
+    let set = this.#conns.get(peer);
+    if (set === undefined) this.#conns.set(peer, (set = new Set()));
+    set.add(c);
+    return true;
+  }
+
+  /** Drop `peer` for the session: close every connection to it now; none is made again. */
+  drop(peer: string): void {
+    this.#dropped.add(peer);
+    for (const c of this.#conns.get(peer) ?? []) closeQuietly(c);
+    this.#conns.delete(peer);
+  }
+
+  has(peer: string): boolean {
+    return this.#dropped.has(peer);
+  }
+
+  /** Forget every connection (the session ended; they are closed by their owners). */
+  clear(): void {
+    this.#conns.clear();
+  }
+}
+
+function closeQuietly(c: Closable): void {
+  try {
+    c.close();
+  } catch {
+    // closed already
+  }
+}
+
+/** The part of an `RTCPeerConnection` `closeConnection` closes. */
+export interface Connection {
+  close(): void;
+  dispatchEvent(e: Event): boolean;
+}
+
+/**
+ * Close `pc` and tell its watchers. The browser fires no `iceconnectionstatechange`,
+ * `connectionstatechange` or data channel `close` for a connection closed by the page, so the
+ * engine (which drops a peer on a terminal ICE state or a closed channel) and
+ * `endsWithConnection` would never learn of it: both state events are fired once it reads `closed`.
+ */
+export function closeConnection(pc: Connection): void {
+  try {
+    pc.close();
+  } catch {
+    // closed already
+  }
+  pc.dispatchEvent(new Event('iceconnectionstatechange'));
+  pc.dispatchEvent(new Event('connectionstatechange'));
+}
+
+/** The part of an `RTCPeerConnection` `endsWithConnection` watches. */
+export interface ConnectionLike {
+  readonly connectionState: string;
+  addEventListener(type: 'connectionstatechange', f: () => void): void;
+  removeEventListener(type: 'connectionstatechange', f: () => void): void;
+}
+
+/** The part of an `RTCDataChannel` `endsWithConnection` ends. */
+export interface ChannelLike {
+  readonly readyState: string;
+  close(): void;
+  dispatchEvent(e: Event): boolean;
+  addEventListener(type: 'close', f: () => void): void;
+  removeEventListener(type: 'close', f: () => void): void;
+}
+
+/**
+ * Ends `channel` when its connection has failed for good (`failed`; a `disconnected` one may
+ * recover, and is left alone). WebRTC closes no data channel for that, so its readers would hold
+ * it, and the requests on it, open: it is closed, and its `close` listeners are told now, not
+ * when (or if) the browser fires the event. Once the channel has closed by itself (its peer, a
+ * provider that took no second channel, the page's idle close), the connection, which may live
+ * on for media, holds nothing of it: the watch ends with the channel.
+ */
+export function endsWithConnection(pc: ConnectionLike, channel: ChannelLike): void {
+  const forget = (): void => {
+    pc.removeEventListener('connectionstatechange', onState);
+    channel.removeEventListener('close', forget);
+  };
+  const onState = (): void => {
+    if (pc.connectionState !== 'failed' && pc.connectionState !== 'closed') return;
+    forget();
+    // Told even when the channel reads `closed` already: a peer connection closed under it (by
+    // the engine, on the same state) closes its channels without an event.
+    if (channel.readyState !== 'closed') closeQuietly(channel);
+    channel.dispatchEvent(new Event('close'));
+  };
+  // A channel closed already holds nothing open, and fires no `close` again to end the watch.
+  if (channel.readyState === 'closed') return;
+  pc.addEventListener('connectionstatechange', onState);
+  channel.addEventListener('close', forget);
 }

@@ -13,12 +13,20 @@ Single table of every shared constant, so no constant lives twice across NFX doc
 | 30166 | addressable | NIP-66, profiled by NFX-04 §6 | scoped-relay announcement (adds `n` tag) |
 | 7368 | regular | `nostr-identity` fact op (`nostr-social-memory` `rating`), profiled by NFX-16 | seeder rating: scope `nfx.seeder`, adds `n` and `expiration` |
 | 25050 | ephemeral | the NIP-DC draft's signaling kind, profiled by NFX-10 §6 | mesh signaling: `connect`, `disconnect`, `offer`, `answer` with `i` = `nfx-mesh/1`, `y` = `nfx`; readers ignore every other `i` |
+| 33478 | addressable | NFX-10 §1 | STUN service announcement: `d` = the server's global unicast `ip:port`, `n` per network served (1 to 8), `expiration` at most 24 h after `created_at`; signed by the server's operator |
+| 20465 | ephemeral | NFX-17 | seeder lookup: `t` = `ask` (signed by a viewer's throwaway key) or `tell` (a seeder's answer, `p` = the ask's signer, embedding its signed kind-20464 beacon) |
 
 Provisional until submitted to `nostr-protocol/registry-of-kinds`. Both 38504/20464
 chosen unclaimed as of 2026-09-16. 7368 is not ours: it is `nostr-identity`'s, also used by
 nostr-vpn (scope `vpn.exit`), and NFX-16 only profiles it. 25050 is not ours either: it is the
 NIP-DC draft's, which other applications use under their own `i`, and hashtree uses with
-another shape; NFX-10 §6 adds only the protocol identifier `nfx-mesh/1`.
+another shape; NFX-10 §6 adds only the protocol identifier `nfx-mesh/1`. 33478 is ours,
+chosen unclaimed on 2026-11-19 (neither the NIPs kind table nor `registry-of-kinds` lists it):
+addressable, so a relay keeps one announcement per operator key and server and a newer one
+replaces the older, and NIP-40's `expiration` bounds how long one lives; its digits echo
+3478, STUN's default port (RFC 8489). 20465 is ours, chosen unclaimed on 2026-11-22 (neither the
+NIPs kind table nor `registry-of-kinds` listed it): ephemeral, like the beacon a tell carries,
+and the kind after it.
 
 ## 2. Namespaces (NFX-01 §2)
 
@@ -38,6 +46,8 @@ else; `nutflix:*` namespaces are void (NFX-01 §2).
 | web tracker infohash | `base64(sha1(stream swarm ID)[0..15])`, 20 ASCII chars (p2p-media-loader v4 `computeInfoHash`) — NFX-10 §2 |
 | web mesh room secret | the first of `h_0 = sha256(utf8("nfx/1/web/room") \|\| 0x00 \|\| utf8(stream swarm ID))`, `h_(i+1) = sha256(h_i)` that is a secp256k1 secret key; the room key `P` is its x-only public key — NFX-10 §6.1 |
 | web mesh signaling | kind 25050, `i` = `nfx-mesh/1`, `y` = `nfx`; room proof challenge `nip-dc-presence-v1` (NIP-DC §§2, 5) — NFX-10 §§6.2–6.3 |
+| web video room ID | `nfx/1/web/video/38504:<creator key>:<namespace>:<video-id>`; its room key derived as a stream swarm's is — NFX-10 §6.9 |
+| web file channel | WebRTC data channel labelled `nfx-files/1`; a type byte, then 0 `get`, 1 `data`, 2 `end`, 3 `missing` (NFX-12 §4's, byte for byte), 4 `hello`, 5 `cancel`, 6 `busy`, 7 `list`, 8 `have`, 9 `beacons` — NFX-10 §6.10 |
 | HyperDHT topic (MAY) | `sha256("nfx/1/hyper/" + namespace + "/" + video-id)`, the 32-byte digest itself (vectors print it in hex) — NFX-12 §3 |
 | HyperDHT `bind` message | `utf8("nfx/hyperdht/1:" + seeder + ":" + namespace)`, signed with Ed25519 by the peer key — NFX-12 §2 |
 | Protomux file protocol | `nfx/files/1`, channel id `utf8(<namespace>:<video-id>)`, types 0 `get`, 1 `data`, 2 `end`, 3 `missing` — NFX-12 §4 |
@@ -52,14 +62,14 @@ implement:
 | `https` | NFX-05 §6 (optional `renditions`: the renditions its origin serves, NFX-03 §4) |
 | `webrtc` | NFX-10 §2 |
 | `stun` | NFX-10 §1 (a STUN server for browsers' `iceServers`) |
-| `hyperdht` | NFX-12 §2 (optional) |
+| `hyperdht` | NFX-12 §2 (optional; optional `renditions`, as `https`'s) |
 | `hyper` | deprecated: parsed, never emitted or dialed (NFX-12 §2) |
 
 Capability keys:
 
 | Where | Key | Document |
 |---|---|---|
-| relay NIP-11 document | `"nfx"` | NFX-04 §3 |
+| relay NIP-11 document | `"nfx"` | NFX-04 §3 (optional `stun_port`: the UDP port its host answers STUN on, NFX-10 §1) |
 | mint NUT-06 info | `"nfx"` (incl. `redeem_pubkey`) | NFX-09 §1 |
 
 ## 4. Pinned dependency series
@@ -130,16 +140,23 @@ New codes are non-breaking (NFX-01 §4); clients MUST tolerate unknown ones.
 | pay/1 messages, valid and invalid (NFX-07 §2) | `test-vectors/pay1.json` |
 | Gossip envelope vector | `test-vectors/gossip.json` |
 | Derived identifiers (namespaces, topics, infohash) | `test-vectors/derived.json` |
-| `hyperdht` beacon endpoints, valid and invalid (NFX-12 §2) | `test-vectors/beacon-hyperdht.json` |
+| `hyperdht` beacon endpoints, valid and invalid, `renditions` included (NFX-12 §2) | `test-vectors/beacon-hyperdht.json` |
 | `stun` beacon endpoints, valid and invalid (NFX-10 §1) | `test-vectors/beacon-stun.json` |
-| Mesh signaling: rooms, room proofs, presence, offer and answer, NIP-44 v2 (NFX-10 §6) | `test-vectors/mesh-signal.json` |
+| Mesh signaling: rooms and video rooms, room proofs, presence, offer and answer, NIP-44 v2 (NFX-10 §§6, 6.9) | `test-vectors/mesh-signal.json` |
 | Mesh signaling events that MUST be rejected or ignored (NFX-10 §6.5) | `test-vectors/mesh-signal-invalid.json` |
+| File channel: every message, a transfer, `have`, a `beacons` answer, and the beacons a reader takes with their tier (NFX-10 §6.10) | `test-vectors/file-channel.json` |
+| File channel messages that MUST close the channel, and beacons a reader MUST refuse (NFX-10 §6.10) | `test-vectors/file-channel-invalid.json` |
+| STUN service announcements, valid and invalid (NFX-10 §1) | `test-vectors/stun-announcement.json` |
+| STUN server selection, and the addresses a client may take from Nostr (NFX-10 §1) | `test-vectors/stun-select.json` |
+| STUN at a relay's own host, from its NIP-11 `nfx.stun_port`, and its place in the selection (NFX-10 §1) | `test-vectors/relay-stun.json` |
+| Seeder lookup asks and tells, valid at `now`, with events on each limit (NFX-17 §§1–2, §7) | `test-vectors/lookup.json` |
+| Seeder lookup events that MUST be rejected or ignored (NFX-17 §2, §7) | `test-vectors/lookup-invalid.json` |
 | `https` endpoints naming their renditions, valid and invalid (NFX-03 §4) | `test-vectors/beacon-renditions.json` |
 | `nfx/files/1` messages, valid and invalid (NFX-12 §4) | `test-vectors/files1.json` |
 | Seeder ratings, valid (NFX-16 §1) | `test-vectors/ratings.json` |
 | Invalid seeder ratings (every one MUST be rejected; NFX-16 §1) | `test-vectors/ratings-invalid.json` |
 | Seeder rating scores (NFX-16 §4) | `test-vectors/ratings-scoring.json` |
-| Generator (source of truth) | `test-vectors/generate.py` (with `pay1.py`, `ratings.py` and `meshsig.py`) |
+| Generator (source of truth) | `test-vectors/generate.py` (with `pay1.py`, `ratings.py`, `meshsig.py`, `stunad.py`, `filechan.py`) |
 
 Vectors use throwaway keys whose *secret is published in the file* — never use them
 elsewhere. Regenerate and re-verify (needs `coincurve`):
@@ -169,17 +186,32 @@ of NFX-12 §8.
   admitted; of `mesh-signal-invalid.json`, every rejected case a reader rejects before
   decrypting refused except `other-room`, the ones only the receiver can reject (it alone
   decrypts) and `other-room` carried; `not-for-us` carried and every other ignored case
-  refused.
+  refused. A relay that admits STUN service announcements (NFX-04 §1, a MAY) also claims
+  their checks and limits, and is tested against `stun-announcement.json` as a relay: every
+  valid event admitted when it serves one of the event's networks, refused as out of scope
+  when it serves none, and every invalid one refused.
 
 A README badge that doesn't name a level is non-claim.
 
 Seeder ratings (NFX-16) are optional and no level requires them. A claim names them beside a
 level ("L2 + NFX-16") and passes the three `ratings*.json` vector files.
 
+STUN servers named over Nostr (NFX-10 §1) are optional too, and no level requires them: a
+client that uses them claims it beside a level ("L2 + NFX-10 §1 STUN") and passes
+`stun-select.json`. A client that reads announcements, to show the directory they form, also
+passes `stun-announcement.json` as a reader. A client that uses the STUN servers of the
+relays it signals through (`nfx.stun_port`, NFX-04 §3) also passes `relay-stun.json`.
+
+Keeping and seeding what is watched (NFX-18) is optional, and no level requires it. A watcher
+that keeps what its user watches or downloads and seeds it claims it beside a level
+("L2 + NFX-18") against NFX-18 §8's checklist. If it emits a `hyperdht` endpoint, it passes the
+`renditions` cases of `beacon-hyperdht.json`.
+
 ## 9. Canonical JSON (`canon`)
 
 The suite's one canonicalization, used wherever an NFX-defined JSON object is signed
-(NFX-06 §4 gossip envelopes, NFX-08 §5 vouchers). Freezes with its first user (M1).
+(NFX-06 §4 gossip envelopes, NFX-08 §5 vouchers). Freezes with its first user, NFX-06, so
+not before nfx 0.10.0 (it was frozen with it from M1 until 2026-11-27).
 Nostr event ids are **not** `canon`; they use NIP-01's own serialization.
 
 `canon(value)` is the UTF-8 encoding of:
@@ -276,3 +308,32 @@ UTF-16 code units. `test-vectors/canon.json` pins the edge cases.
 - 2026-11-18 (issue #96) — L5 covers a scoped relay that admits kind-25050 mesh signaling
   (NFX-04 §1 as amended in place): it is tested against `mesh-signal-invalid.json` as a
   relay. No vector changes.
+- 2026-11-19 (issue #104) — kind 33478, the STUN service announcement (NFX-10 §1),
+  registered as ours: addressable, `d` = `ip:port`, `n`, `expiration` at most 24 h on. L5
+  covers a scoped relay that admits it (NFX-04 §1 as amended in place 2026-11-19); a client
+  that uses STUN servers named over Nostr claims it beside a level. New vectors
+  `stun-announcement.json` and `stun-select.json` (source `test-vectors/stunad.py`).
+- 2026-11-24 (ADR 0107) — NFX-10 §1 selects STUN servers from the creator's beacon only, so
+  a client that claims "NFX-10 §1 STUN" passes `stun-select.json`, whose cases change shape,
+  and passes `stun-announcement.json` only if it reads announcements. Kind 33478 is
+  unchanged.
+- 2026-11-24 (ADR 0108) — the relay NIP-11 `nfx` object gains an optional `stun_port`
+  (NFX-04 §3 as amended in place 2026-11-24): the UDP port on which the relay's own host
+  answers STUN. A client that uses its relays' STUN servers (NFX-10 §1) also passes the new
+  `relay-stun.json` (source `test-vectors/stunad.py`). `stun-select.json` is unchanged.
+- 2026-11-26 (decision record 0110) — NFX-18, keeping and seeding what is watched: an optional
+  claim beside a level. The `hyperdht` endpoint gains an optional `renditions` (NFX-12 §2), with
+  the `https` endpoint's rule; `beacon-hyperdht.json` gains 2 valid and 7 invalid cases for it,
+  and the beacon schema checks it as it checks `https`'s.
+- 2026-11-27 — NFX-01 to NFX-06 return from Frozen to Draft: no document is frozen before nfx
+  0.10.0 (`README.md`, status model). No kind, constant, pin, schema or vector changes with
+  it. `canon` (§9) freezes with NFX-06, as before.
+- NFX-17 (decision record 0105, decided 2026-11-22) — kind 20465, seeder lookup (an ask and a
+  tell, ephemeral), with its vectors `lookup.json` and `lookup-invalid.json` (source
+  `test-vectors/lookup.py`); a scoped relay that carries it lists the NIP-11 role `lookup`
+  (NFX-04 §3, changed in place with it).
+- 2026-12-01 (ADR 0112) — §3 registers the web video room ID (NFX-10 §6.9) and the file
+  channel `nfx-files/1` (NFX-10 §6.10), whose types 0 to 3 are NFX-12 §4's. Their vectors,
+  `file-channel*.json` and `mesh-signal.json`'s `video_rooms`, join §7 with their generator.
+- 2026-12-08 — §7's file channel rows and `video_rooms` are no longer pending: the vectors and
+  `filechan.py` came with the reference implementation. No kind, constant or schema changes.

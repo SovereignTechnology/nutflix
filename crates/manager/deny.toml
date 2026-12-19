@@ -1,0 +1,71 @@
+# The manager's policy: its own tree (egui/eframe, winit, glow), checked on its own.
+# Run: cargo deny --manifest-path manager/Cargo.toml --config manager/deny.toml check
+# (crates/manager/check.sh runs it for the default build and for the `a11y` feature).
+
+[graph]
+# Linux only: the window uses Linux's prctl and peer credentials.
+targets = [
+    { triple = "x86_64-unknown-linux-gnu" },
+    { triple = "aarch64-unknown-linux-gnu" },
+]
+
+[advisories]
+# Every RustSec advisory (vulnerability, unmaintained, unsound, notice) fails the check
+# unless it is listed here with a reason; both scopes cover the whole tree, as in
+# crates/deny.toml.
+yanked = "deny"
+unmaintained = "all"
+unsound = "all"
+ignore = [
+    # The `a11y` feature only (off by default): accesskit_unix > accesskit_atspi_common > zbus 5
+    # brings zvariant, zvariant_derive and zbus_names, each marked "no longer maintained as a
+    # standalone crate" (folded into zbus), not vulnerable. check.sh checks the a11y build's
+    # advisories, licenses and sources; its bans are checked on the default build, where zbus is
+    # banned. Remove when accesskit moves to the folded zbus; revisit by 2027-01-31.
+    { id = "RUSTSEC-2026-0370", reason = "zvariant via accesskit_unix > zbus, a11y feature only; unmaintained notice; revisit by 2027-01-31" },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names via accesskit_unix > zbus, a11y feature only; unmaintained notice; revisit by 2027-01-31" },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive via accesskit_unix > zbus, a11y feature only; unmaintained notice; revisit by 2027-01-31" },
+]
+
+[licenses]
+# Permissive licenses only for dependencies; this crate is AGPL-3.0-or-later and
+# unpublished, so it is exempt via `private`. No copyleft exception is needed: the fonts
+# are Go's (BSD-3-Clause, fonts/LICENSE), not a crate.
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.9
+unused-allowed-license = "allow"
+
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+# The window never speaks to the network, and never through D-Bus or a web view.
+deny = [
+    { crate = "reqwest" },
+    { crate = "hyper" },
+    { crate = "tokio" },
+    { crate = "rustls" },
+    { crate = "openssl" },
+    { crate = "wgpu" },
+    { crate = "webkit2gtk" },
+    { crate = "zbus", reason = "D-Bus belongs to the tray helper only; it comes in only with the a11y feature" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

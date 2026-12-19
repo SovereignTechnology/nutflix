@@ -7,9 +7,33 @@
  *   stream swarm through `signalingClientFactory` (the hook web/player/engine adds).
  * - `RoomClient`, one per stream swarm: joins the swarm's room, announces presence every
  *   30 s, and negotiates peer connections: the lower session key offers (NFX-10 §6.6), each
- *   SDP complete (ICE gathering finished) and NIP-44 encrypted to its receiver. It claims a
- *   peer from the engine before negotiating and reports each peer connected or failed, so
- *   the engine keeps its peer de-duplication and limits.
+ *   SDP complete (ICE gathering finished) and NIP-44 encrypted to its receiver. A peer's
+ *   SDP reaches `setRemoteDescription` through the session's `remoteCandidates` filter
+ *   (./remote-sdp.ts; `all`, the default, passes it as it is). When the session's STUN found
+ *   no mapping (or it asks no server), a connection may also ask a seeder's STUN server at
+ *   that peer's own address (`stunFallback`, ./stun-fallback.ts, NFX-10 §1). With
+ *   `relayStun` (./relay-stun.ts), each connection also asks the STUN servers the session's
+ *   relays named for themselves so far, after the page's own and before the creator's. It
+ *   claims a peer from the engine before negotiating and reports each peer connected or
+ *   failed, so the engine keeps its peer de-duplication and limits.
+ *
+ * The file channel (NFX-10 §6.10): on a stream-room connection the offerer opens an
+ * `nfx-files/1` channel once the first is open, never with the offer, and either side takes a
+ * channel of that label, by its label alone, as the connection's file channel: it goes to the
+ * session's `onFileChannel` (./file-peer.ts reads it), never to p2p-media-loader.
+ *
+ * The video room (NFX-10 §6.9, `NostrSignaler.videoRoom`): a `RoomClient` in the room named by
+ * the manifest's address, which a page joins before it holds the hash list. There it offers
+ * only while it wants start-up files, whatever the order of keys, only to present peers it is
+ * not connected to, at most `VIDEO_PENDING_OFFERS` pending, picked at random; each offer
+ * carries the file channel alone, which goes to `onFileChannel` (never to the engine). It
+ * answers no offer there: a page that serves no start-up files does not. A file channel ends
+ * with its connection: a connection whose ICE has failed for good closes it (and a video-room
+ * connection is let go), while a `disconnected` one, which may recover, is waited for.
+ *
+ * A peer that sent bytes that do not verify is dropped for the session (`dropPeer`, NFX-10
+ * §6.10): every connection to its session key closes, in every room, the engine's included,
+ * and no offer or answer is exchanged with it again.
  *
  * Every event is built, signed, checked and decrypted by nfx-proto in WASM (MeshSession,
  * MeshRoom), the same code native peers use. Every event is signed when it is sent: stock
@@ -22,27 +46,50 @@ import { PeerConnectError } from 'p2p-media-loader-core';
 
 import { MeshRoom, MeshSession } from '../out/wasm/nfx_wasm.js';
 
+import { LABEL as FILE_CHANNEL_LABEL, MIN_PEER_MESSAGE } from './file-channel';
+
+import type { RemoteCandidates } from './api';
+import type { RelayStunBook } from './relay-stun';
+import { filterRemoteSdpCounted } from './remote-sdp';
+import type { StunFallbackBook } from './stun-fallback';
 import {
+  ANSWER_NEWCOMERS_EVERY_MS,
+  type Closable,
+  DroppedPeers,
   LIMITS,
   OfferBackoff,
   PresenceBook,
+  PresenceClock,
+  PRESENCE_MIN_GAP_MS,
   SeenIds,
   SenderLimiter,
+  closeConnection,
+  endsWithConnection,
   eventHead,
   eventId,
+  isServerReflexive,
   nowSeconds,
   offersTo,
   overBytes,
 } from './signal-book';
 
-export { LIMITS, PresenceBook, SeenIds, SenderLimiter, eventId, nowSeconds, offersTo };
+export { ANSWER_NEWCOMERS_EVERY_MS, LIMITS, PRESENCE_MIN_GAP_MS, PresenceBook, PresenceClock, SeenIds, SenderLimiter, eventId, nowSeconds, offersTo };
 
 /** NFX-10 §6 constants the library uses (nfx-proto holds the same). */
 export const PRESENCE_INTERVAL_MS = 30_000;
 export const KIND_SIGNAL = 25050;
 export const PROTOCOL = 'nfx-mesh/1';
+/** A video room's offers of ours pending at once, at most (NFX-10 §6.9). */
+export const VIDEO_PENDING_OFFERS = 3;
 const FRESH_SECONDS = 60;
 const DEFAULT_ICE_GATHERING_TIMEOUT_MS = 5_000;
+/**
+ * Gathering ends this long after the first server-reflexive candidate (decision record 0111): the
+ * NAT mapping is known then, and one STUN server that never answers (its host down) no longer
+ * holds every connection for the whole gathering timeout. Long enough for the other servers'
+ * answers to the same probe, which arrive within a round trip of the first.
+ */
+const EARLY_GATHER_AFTER_SRFLX_MS = 300;
 const DEFAULT_CONNECTION_TIMEOUT_MS = 15_000;
 const RECONNECT_MIN_MS = 1_000;
 const RECONNECT_MAX_MS = 30_000;
@@ -342,14 +389,56 @@ export class NostrSignaler {
   readonly pool: RelayPool;
   readonly stats: SignalerStats = { sent: 0, received: 0, offers: 0, answers: 0 };
   readonly #rooms = new Set<RoomClient>();
+  readonly #dropped = new DroppedPeers<Closable>();
   #destroyed = false;
+  /**
+   * Given each file channel a connection of this session carries (NFX-10 §6.10), with the
+   * peer's session key; null (the default): such a channel is closed.
+   */
+  onFileChannel: ((peer: string, channel: RTCDataChannel, room: 'stream' | 'video') => void) | null = null;
 
   constructor(
     readonly relays: readonly string[],
     readonly log: (m: string) => void,
+    /** Which candidates of a peer's SDP reach `setRemoteDescription` (./remote-sdp.ts). */
+    readonly remoteCandidates: RemoteCandidates = 'all',
+    /** What to try when this session's own STUN fails; null (the default) for nothing. */
+    readonly stunFallback: StunFallbackBook | null = null,
+    /** The STUN servers the relays name for themselves; null (the default): not asked. */
+    readonly relayStun: RelayStunBook | null = null,
   ) {
     this.session = newSession();
     this.pool = new RelayPool(relays, log);
+  }
+
+  /**
+   * Join the video room of the manifest at `manifestA` (NFX-10 §6.9). `wanting` says whether
+   * the page still wants start-up files (it offers only then), `connected` whether it already
+   * reaches a peer (in any room). Its file channels go to `onFileChannel`.
+   */
+  videoRoom(
+    manifestA: string,
+    o: {
+      rtcConfig: () => RTCConfiguration | undefined;
+      wanting: () => boolean;
+      connected: (peer: string) => boolean;
+      iceGatheringTimeout?: () => number;
+      connectionTimeout?: () => number;
+    },
+  ): RoomClient {
+    const ctx: SignalingContext = {
+      infoHash: '',
+      streamSwarmId: MeshRoom.videoRoomId(manifestA),
+      peerId: this.session.pubkey,
+      rtcConfig: o.rtcConfig,
+      claimPeer: (peer) => !o.connected(peer),
+      shouldGenerateOffers: o.wanting,
+      ...(o.iceGatheringTimeout ? { iceGatheringTimeout: o.iceGatheringTimeout } : {}),
+      ...(o.connectionTimeout ? { connectionTimeout: o.connectionTimeout } : {}),
+    };
+    const client = new RoomClient(ctx, this, () => this.#rooms.delete(client), 'video');
+    if (!this.#destroyed) this.#rooms.add(client);
+    return client;
   }
 
   /** p2p-media-loader's `signalingClientFactory`: one client per stream swarm. */
@@ -363,12 +452,43 @@ export class NostrSignaler {
     return this.#destroyed;
   }
 
+  /**
+   * `peer` sent bytes that do not verify (NFX-10 §6.10, NFX-05 §4): close every connection to
+   * it, in every room (the engine's too: closing the peer connection ends its peer), and make
+   * none with it again this session.
+   */
+  dropPeer(peer: string): void {
+    this.#dropped.drop(peer);
+    for (const r of this.#rooms) r.dropPeer(peer);
+    this.log(`mesh: ${peer.slice(0, 12)}… dropped for the session`);
+  }
+
+  /** Whether `peer` was dropped for the session. */
+  isDropped(peer: string): boolean {
+    return this.#dropped.has(peer);
+  }
+
+  /**
+   * A connection to `peer` the session makes: held, to close (telling its watchers, the
+   * engine's included) if `peer` is dropped; false (closed) if it was.
+   */
+  track(peer: string, pc: RTCPeerConnection): boolean {
+    return this.#dropped.track(peer, {
+      get connectionState() {
+        return pc.connectionState;
+      },
+      close: () => closeConnection(pc),
+    });
+  }
+
   /** Close every room (sending their `disconnect`s first) and the relay sockets. */
   destroy(): void {
     if (this.#destroyed) return;
     this.#destroyed = true;
+    this.#dropped.clear();
     for (const r of [...this.#rooms]) r.destroy();
     this.pool.destroy();
+    this.relayStun?.destroy();
     this.session.free();
   }
 }
@@ -387,6 +507,8 @@ function newSession(): MeshSession {
 interface Negotiation {
   role: 'offerer' | 'answerer';
   pc: RTCPeerConnection;
+  /** It also asks a fallback STUN server, so its gathering says nothing of the session's own. */
+  fallback: boolean;
   /** The offer's event id, once sent (offerer). */
   offerId: string | null;
   /** Hands the answer's SDP to the waiting offerer. */
@@ -438,10 +560,19 @@ export class RoomClient {
   #me = '';
   #unsubscribe: (() => void) | null = null;
   #timer: ReturnType<typeof setInterval> | null = null;
+  /** When our `connect` may next go out (NFX-10 §6.6), and the one deferred until then. */
+  readonly #clock = new PresenceClock(PRESENCE_MIN_GAP_MS, ANSWER_NEWCOMERS_EVERY_MS);
+  #due: ReturnType<typeof setTimeout> | null = null;
   #started = false;
   #destroyed = false;
 
-  constructor(ctx: SignalingContext, signaler: NostrSignaler, forget: () => void) {
+  /** A stream room (the engine's), or a video room (NFX-10 §6.9). */
+  readonly kind: 'stream' | 'video';
+  /** The video room's connections, by peer: closed with their file channel, or on destroy. */
+  readonly #videoConns = new Map<string, RTCPeerConnection>();
+
+  constructor(ctx: SignalingContext, signaler: NostrSignaler, forget: () => void, kind: 'stream' | 'video' = 'stream') {
+    this.kind = kind;
     this.#ctx = ctx;
     this.#s = signaler;
     this.#forget = forget;
@@ -480,10 +611,10 @@ export class RoomClient {
       (json) => this.#onEvent(json),
       (send) => this.#announce(send),
     );
-    this.#announce();
+    this.#announceAll();
     this.#timer = setInterval(() => {
       this.#presence.prune(nowSeconds());
-      this.#announce();
+      this.#announceAll();
     }, PRESENCE_INTERVAL_MS);
     this.#s.log(`mesh: nostr room ${room.slice(0, 12)}… for ${this.#ctx.streamSwarmId}`);
   }
@@ -497,6 +628,41 @@ export class RoomClient {
     const ev = this.#s.session.connect(this.#room, nowSeconds());
     if (send) send(ev);
     else this.#publish(ev);
+  }
+
+  /**
+   * Our presence to every relay, now, or once `PRESENCE_MIN_GAP_MS` has passed since the last
+   * one: a presence due sooner is deferred, never dropped, and one deferred serves every
+   * reason for it met meanwhile.
+   */
+  #announceAll(): void {
+    if (this.#destroyed || this.#room === null) return;
+    const wait = this.#clock.wait(Date.now());
+    if (wait > 0) {
+      this.#due ??= setTimeout(() => {
+        this.#due = null;
+        this.#announceAll();
+      }, wait);
+      return;
+    }
+    if (this.#due !== null) clearTimeout(this.#due);
+    this.#due = null;
+    this.#clock.sent(Date.now());
+    this.#announce();
+  }
+
+  /**
+   * A newcomer is to offer (its key is lower) and heard nothing of this session yet: relays
+   * keep no ephemeral event, so without this it waits for our next round, up to 30 s. Our
+   * presence goes out of turn, at most once per `ANSWER_NEWCOMERS_EVERY_MS`, and only with
+   * room for another peer (NFX-10 §6.6). Not in a video room: there only a session that
+   * serves start-up files tells newcomers (§6.9), and a page serves none.
+   */
+  #answerNewcomer(peer: string): void {
+    if (this.kind === 'video') return;
+    if (offersTo(this.#me, peer) || this.#negotiating.has(peer)) return;
+    if (this.#negotiating.size >= LIMITS.negotiationsPerRoom || !this.#ctx.shouldGenerateOffers()) return;
+    if (this.#clock.answer(Date.now())) this.#announceAll();
   }
 
   #publish(eventJson: string): void {
@@ -521,11 +687,17 @@ export class RoomClient {
     this.#s.stats.received += 1;
     const now = nowSeconds();
     switch (r.type) {
-      case 'connect':
-        if (this.#presence.add(r.sender, r.created_at, r.expiration ?? 0, now)) this.#maybeOffer(r.sender);
+      case 'connect': {
+        const newcomer = !this.#presence.present(r.sender, now);
+        if (this.#presence.add(r.sender, r.created_at, r.expiration ?? 0, now)) {
+          this.#maybeOffer(r.sender);
+          if (newcomer) this.#answerNewcomer(r.sender);
+        }
         break;
+      }
       case 'disconnect':
         this.#presence.add(r.sender, r.created_at, null, now);
+        this.#s.stunFallback?.forget(r.sender);
         break;
       case 'offer':
         this.#onOffer(r.sender, r.id, r.content ?? '');
@@ -543,11 +715,15 @@ export class RoomClient {
    * offer to that peer is still backing off.
    */
   #maybeOffer(peer: string): void {
-    if (this.#negotiating.has(peer) || !offersTo(this.#me, peer)) return;
+    const video = this.kind === 'video';
+    if (this.#s.isDropped(peer)) return;
+    if (this.#negotiating.has(peer) || (!video && !offersTo(this.#me, peer))) return;
+    if (video && this.#videoConns.has(peer)) return;
     if (this.#negotiating.size >= LIMITS.negotiationsPerRoom) return;
     let offering = 0;
     for (const n of this.#negotiating.values()) if (n.role === 'offerer') offering += 1;
-    if (offering >= LIMITS.pendingOffersPerRoom || !this.#backoff.allowed(peer, Date.now())) return;
+    const cap = video ? VIDEO_PENDING_OFFERS : LIMITS.pendingOffersPerRoom;
+    if (offering >= cap || !this.#backoff.allowed(peer, Date.now())) return;
     if (!this.#ctx.shouldGenerateOffers() || !this.#ctx.claimPeer(peer)) return;
     void this.#offer(peer);
   }
@@ -561,7 +737,23 @@ export class RoomClient {
     }
   }
 
+  /**
+   * A video room: offer to more of its present peers, picked at random, up to the pending
+   * cap (the file channel's provider asks when every peer has failed a file).
+   */
+  offerMore(): void {
+    if (this.kind !== 'video' || this.#destroyed || this.#room === null) return;
+    const peers = this.#presence.presentPeers(nowSeconds());
+    for (let i = peers.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [peers[i], peers[j]] = [peers[j]!, peers[i]!];
+    }
+    for (const p of peers) this.#maybeOffer(p);
+  }
+
   #onOffer(peer: string, offerId: string, content: string): void {
+    // A page serves no start-up files, so it answers no video-room offer (NFX-10 §6.9).
+    if (this.kind === 'video' || this.#s.isDropped(peer)) return;
     const held = this.#negotiating.get(peer);
     if (held && (held.role === 'answerer' || offersTo(this.#me, peer))) return; // ours stands, or a repeat
     if (!held && this.#negotiating.size >= LIMITS.negotiationsPerRoom) return;
@@ -584,6 +776,7 @@ export class RoomClient {
     if (!held || held.role !== 'offerer' || held.offerId !== offerId || held.answer === null) return;
     const sdp = this.#open(peer, content);
     if (sdp === null) return;
+    this.#s.stunFallback?.signaled(peer, sdp);
     const deliver = held.answer;
     held.answer = null;
     deliver(sdp);
@@ -592,13 +785,35 @@ export class RoomClient {
   /** A negotiation for `peer`, registered; null (and the claim released) if no peer connection could be made. */
   #begin(peer: string, role: Negotiation['role'], offerId: string | null): Negotiation | null {
     let pc: RTCPeerConnection;
+    let extra: string[] = [];
     try {
-      pc = new RTCPeerConnection(this.#ctx.rtcConfig());
+      let config = this.#ctx.rtcConfig();
+      const relayStun = this.#s.relayStun;
+      if (relayStun !== null) {
+        // Its own, then the relays' known so far, then the creator's; at most 4 in the session.
+        const configured = (config?.iceServers ?? []).flatMap((i) => (typeof i.urls === 'string' ? [i.urls] : i.urls));
+        config = { ...config, iceServers: relayStun.serversFor(configured).map((urls) => ({ urls })) };
+      }
+      extra = this.#s.stunFallback?.serversFor(peer, nowSeconds(), relayStun?.asked) ?? [];
+      relayStun?.noteAsked(extra);
+      pc = new RTCPeerConnection(
+        extra.length === 0 ? config : { ...config, iceServers: [...(config?.iceServers ?? []), ...extra.map((urls) => ({ urls }))] },
+      );
     } catch (e) {
       this.#release(peer, e);
       return null;
     }
-    const n: Negotiation = { role, pc, offerId, answer: null, superseded: false, abort: new AbortController() };
+    // Held, to close if the peer is dropped for the session; closed now if it was meanwhile.
+    if (!this.#s.track(peer, pc)) {
+      this.#release(peer, new Error('dropped for the session'));
+      return null;
+    }
+    if (extra.length > 0) this.#s.pool.log(`mesh: no STUN mapping: also asking ${extra.length} seeder STUN server(s) for one peer`);
+    // The peer's file channel, whenever it opens it: by its label alone, for the connection's life.
+    pc.addEventListener('datachannel', (e: RTCDataChannelEvent) => {
+      if (e.channel.label === FILE_CHANNEL_LABEL) this.#fileChannel(peer, e.channel, pc);
+    });
+    const n: Negotiation = { role, pc, fallback: extra.length > 0, offerId, answer: null, superseded: false, abort: new AbortController() };
     this.#negotiating.set(peer, n);
     return n;
   }
@@ -608,11 +823,14 @@ export class RoomClient {
     if (n === null) return;
     const { pc } = n;
     try {
-      const channel = pc.createDataChannel('webtorrent', this.#ctx.channelConfig);
+      const video = this.kind === 'video';
+      // In a video room the file channel is the only channel, opened with the offer.
+      const channel = video ? pc.createDataChannel(FILE_CHANNEL_LABEL) : pc.createDataChannel('webtorrent', this.#ctx.channelConfig);
       channel.binaryType = 'arraybuffer';
       await pc.setLocalDescription(await pc.createOffer());
       await this.#gathered(pc, n.abort.signal);
       this.#check(n, peer);
+      this.#noteGathered(n);
       const ev = this.#s.session.offer(this.#room!, peer, pc.localDescription!.sdp, random(32), nowSeconds());
       n.offerId = eventId(ev);
       // Armed before the offer goes out: its answer cannot come sooner.
@@ -630,12 +848,29 @@ export class RoomClient {
       this.#s.log(`mesh: nostr offer to ${peer.slice(0, 12)}…`);
       const sdp = await answer;
       this.#check(n, peer);
-      await pc.setRemoteDescription({ type: 'answer', sdp });
+      await pc.setRemoteDescription({ type: 'answer', sdp: this.#remote(peer, sdp) });
       const open = await this.#connected(pc, channel, n.abort.signal);
       this.#check(n, peer);
       this.#negotiating.delete(peer);
       this.#backoff.connected(peer);
+      if (video) {
+        this.#videoConns.set(peer, pc);
+        open.addEventListener('close', () => {
+          if (this.#videoConns.get(peer) === pc) this.#videoConns.delete(peer);
+          pc.close();
+        });
+        this.#fileChannel(peer, open, pc);
+        return;
+      }
       this.#emit('peerConnected', { peerId: peer, connection: pc, channel: open });
+      // The offerer opens the file channel once the first is open (NFX-10 §6.10).
+      if (this.#s.onFileChannel !== null) {
+        try {
+          this.#fileChannel(peer, pc.createDataChannel(FILE_CHANNEL_LABEL), pc);
+        } catch {
+          // a closed connection: nothing to open
+        }
+      }
     } catch (e) {
       if (!n.superseded && !this.#destroyed) this.#backoff.failed(peer, Date.now());
       this.#failed(n, peer, e);
@@ -643,16 +878,18 @@ export class RoomClient {
   }
 
   async #answer(peer: string, offerId: string, offerSdp: string): Promise<void> {
+    this.#s.stunFallback?.signaled(peer, offerSdp);
     const n = this.#begin(peer, 'answerer', offerId);
     if (n === null) return;
     const { pc } = n;
     const channelP = this.#connected(pc, null, n.abort.signal);
     channelP.catch(() => {}); // awaited below
     try {
-      await pc.setRemoteDescription({ type: 'offer', sdp: offerSdp });
+      await pc.setRemoteDescription({ type: 'offer', sdp: this.#remote(peer, offerSdp) });
       await pc.setLocalDescription(await pc.createAnswer());
       await this.#gathered(pc, n.abort.signal);
       this.#check(n, peer);
+      this.#noteGathered(n);
       const ev = this.#s.session.answer(this.#room!, peer, offerId, pc.localDescription!.sdp, random(32), nowSeconds());
       this.#publish(ev);
       this.#s.stats.answers += 1;
@@ -664,6 +901,25 @@ export class RoomClient {
     } catch (e) {
       this.#failed(n, peer, e);
     }
+  }
+
+  /**
+   * A peer's SDP as this session's ICE agent may take it (`remoteCandidates`). Under
+   * `global`, a line is logged when a candidate was dropped or none is left (counts only,
+   * never an address).
+   */
+  #remote(peer: string, sdp: string): string {
+    if (this.#s.remoteCandidates === 'all') return sdp;
+    const f = filterRemoteSdpCounted(sdp, this.#s.remoteCandidates);
+    if (f.dropped > 0 || f.kept === 0) {
+      this.#s.log(`mesh: nostr SDP from ${peer.slice(0, 12)}…: ${f.kept} candidate(s) kept, ${f.dropped} dropped (remoteCandidates: global)`);
+    }
+    return f.sdp;
+  }
+
+  /** What a gathering with only the session's own servers says of them (`stunFallback`). */
+  #noteGathered(n: Negotiation): void {
+    if (!n.fallback) this.#s.stunFallback?.gathered(n.pc.localDescription?.sdp ?? '');
   }
 
   /** Throws unless `n` is still this peer's live negotiation. */
@@ -693,14 +949,24 @@ export class RoomClient {
     });
   }
 
-  /** Wait until ICE gathering is complete (the SDP then carries every candidate), or the timeout. */
+  /**
+   * Wait until ICE gathering is complete (the SDP then carries every candidate), until
+   * `EARLY_GATHER_AFTER_SRFLX_MS` after the first server-reflexive candidate, or the timeout.
+   */
   #gathered(pc: RTCPeerConnection, signal: AbortSignal): Promise<void> {
     return abortable<void>(signal, (resolve, reject) => {
+      let early: ReturnType<typeof setTimeout> | undefined;
       const onState = (): void => {
         if (pc.iceGatheringState === 'complete') resolve();
       };
       const onCandidate = (e: RTCPeerConnectionIceEvent): void => {
-        if (e.candidate === null) resolve();
+        if (e.candidate === null) {
+          resolve();
+          return;
+        }
+        if (early === undefined && isServerReflexive(e.candidate)) {
+          early = setTimeout(() => resolve(), EARLY_GATHER_AFTER_SRFLX_MS);
+        }
       };
       const onSignaling = (): void => {
         if (pc.signalingState === 'closed') reject(new Error('peer connection closed while gathering'));
@@ -712,6 +978,7 @@ export class RoomClient {
       if (pc.iceGatheringState === 'complete') queueMicrotask(resolve);
       return () => {
         clearTimeout(timer);
+        if (early !== undefined) clearTimeout(early);
         pc.removeEventListener('icegatheringstatechange', onState);
         pc.removeEventListener('icecandidate', onCandidate);
         pc.removeEventListener('signalingstatechange', onSignaling);
@@ -741,7 +1008,8 @@ export class RoomClient {
         else if (c.readyState === 'closing' || c.readyState === 'closed') queueMicrotask(onClose);
       };
       const onChannel = (e: RTCDataChannelEvent): void => {
-        if (channel === null) bind(e.channel);
+        // The file channel is never p2p-media-loader's, whenever it opens.
+        if (channel === null && e.channel.label !== FILE_CHANNEL_LABEL) bind(e.channel);
       };
       // The answerer's wait also covers its own answer's gathering and the trip back.
       const wait =
@@ -766,6 +1034,49 @@ export class RoomClient {
     });
   }
 
+  /** A file channel of a connection with `peer`: the session's, or closed when it takes none. */
+  #fileChannel(peer: string, channel: RTCDataChannel, pc: RTCPeerConnection): void {
+    const take = this.#s.onFileChannel;
+    // A peer whose `max-message-size` is below the longest `have` with its header gets no
+    // file channel (NFX-10 §6.10); the size is known once the SCTP transport is up.
+    const tooSmall = (): boolean => (pc.sctp?.maxMessageSize ?? Infinity) < MIN_PEER_MESSAGE;
+    if (take === null || this.#destroyed || this.#s.isDropped(peer) || tooSmall()) {
+      channel.close();
+      return;
+    }
+    // ICE failed for good: the channel ends now, with its open requests (and a video-room
+    // connection with it, by its `close`), not whenever the browser gets round to it.
+    endsWithConnection(pc, channel);
+    if (channel.readyState !== 'open') {
+      channel.addEventListener('open', () => {
+        if (tooSmall()) channel.close();
+      }, { once: true });
+    }
+    try {
+      take(peer, channel, this.kind);
+    } catch (e) {
+      globalThis.reportError?.(e);
+      channel.close();
+    }
+  }
+
+  /**
+   * `peer` was dropped for the session (`NostrSignaler.dropPeer`): end a negotiation with it
+   * and its video-room connection. Its connections that opened are closed by the signaler.
+   */
+  dropPeer(peer: string): void {
+    const n = this.#negotiating.get(peer);
+    if (n !== undefined) {
+      n.abort.abort();
+      closeConnection(n.pc);
+    }
+    const v = this.#videoConns.get(peer);
+    if (v !== undefined) {
+      this.#videoConns.delete(peer);
+      closeConnection(v);
+    }
+  }
+
   /**
    * Leave: our `disconnect` to the relays, then close every connection still negotiating
    * (connections already reported belong to the engine) and send no further events.
@@ -782,6 +1093,8 @@ export class RoomClient {
     this.#destroyed = true;
     if (this.#timer !== null) clearInterval(this.#timer);
     this.#timer = null;
+    if (this.#due !== null) clearTimeout(this.#due);
+    this.#due = null;
     this.#unsubscribe?.();
     this.#unsubscribe = null;
     for (const n of this.#negotiating.values()) {
@@ -789,6 +1102,8 @@ export class RoomClient {
       n.pc.close();
     }
     this.#negotiating.clear();
+    for (const pc of this.#videoConns.values()) pc.close();
+    this.#videoConns.clear();
     this.#listeners.clear();
     this.#room?.free();
     this.#room = null;

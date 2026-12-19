@@ -1,0 +1,35 @@
+[package]
+name = "nutflixd"
+version = "0.1.4"
+description = "The headless NFX node: seed, fetch, pull-through origin and an embedded scoped relay"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+hex.workspace = true
+iroh.workspace = true
+nfx-node.workspace = true
+nfx-proto.workspace = true
+nostr-sdk.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["signal"] }
+
+[dev-dependencies]
+base64.workspace = true
+bytes.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client"] }
+hyper-util.workspace = true
+# The daemon tests read the addresses inside beacons' tickets.
+iroh-blobs.workspace = true
+iroh-relay = { workspace = true, features = ["server", "test-utils"] }
+n0-future.workspace = true
+
+[lints]
+workspace = true

@@ -19,7 +19,10 @@ import jsonschema
 HERE = Path(__file__).resolve().parent
 VECTORS = HERE.parent / "test-vectors"
 
-SCHEMA_REJECTS_HASHLISTS = {"version-2", "meta-rendition-id", "bad-sha256", "unknown-role", "no-files"}
+SCHEMA_REJECTS_HASHLISTS = {
+    "version-2", "meta-rendition-id", "bad-sha256", "unknown-role", "no-files",
+    "33-renditions",  # the schema's maxItems: 32 (NFX-05 §2)
+}
 SCHEMA_REJECTS_BEACONS = {
     "content-not-json", "paying-without-mints", "paying-empty-mints", "no-endpoints", "chunks-missing",
 }
@@ -93,6 +96,12 @@ def main() -> int:
     for case in held["invalid"]:
         got = conforms(json.loads(case["event"]["content"]), beacon_schema)
         expect(f"beacon-renditions/invalid/{case['name']}", got, False)
+
+    # NFX-17: the beacon a tell carries is an ordinary beacon.
+    lookup = json.loads((VECTORS / "lookup.json").read_text())
+    embedded = json.loads(lookup["tell"]["content"])
+    expect("lookup.json tell's embedded beacon is the vector's", embedded == lookup["beacon"], True)
+    expect("lookup.json embedded beacon content", conforms(json.loads(embedded["content"]), beacon_schema), True)
 
     if failures:
         print(f"\n{len(failures)} schema/vector disagreement(s)", file=sys.stderr)

@@ -14,6 +14,7 @@ use nfx_proto::canon;
 use nfx_proto::event::{Event, public_key_hex};
 use nfx_proto::gossip::{Envelope, Op};
 use nfx_proto::hashlist::{HashList, Role, verify_file};
+use nfx_proto::lookup;
 use nfx_proto::manifest::{License, Manifest};
 use nfx_proto::namespace::{Namespace, VideoAddr, validate_video_id};
 use nfx_proto::nip44;
@@ -21,6 +22,7 @@ use nfx_proto::signal::{
     self, Parsed, Received, Room, Session, Signal, challenge, is_valid_scalar, read, room_h0,
     roomproof_id,
 };
+use nfx_proto::stun::{self, StunAnnouncement};
 use nfx_proto::voucher::Voucher;
 use nfx_proto::{KIND_BEACON, KIND_MANIFEST, sha256};
 use serde_json::Value;
@@ -295,7 +297,8 @@ fn hyperdht_beacons_are_skipped_by_a_reader_without_nfx_12() {
         assert_eq!(b.content.skipped, ["hyperdht"], "{name}");
         seen += 1;
     }
-    assert_eq!(seen, 12);
+    // 12 cases, then 9 for the endpoint's optional `renditions` (NFX-12 §2, 2026-11-26).
+    assert_eq!(seen, 21);
 }
 
 #[test]
@@ -765,6 +768,31 @@ fn rooms_derive_from_stream_swarm_ids() {
 }
 
 #[test]
+fn video_rooms_derive_from_manifest_addresses() {
+    let v = vector!("mesh-signal.json");
+    let rooms = v["video_rooms"].as_array().unwrap();
+    assert!(rooms.len() >= 3);
+    for r in rooms {
+        let addr = str_of(r, "address");
+        let id = signal::video_room_id(addr).unwrap();
+        assert_eq!(id, str_of(r, "video_room_id"));
+        assert!(id.starts_with(signal::VIDEO_ROOM_PREFIX));
+        assert_eq!(hex::encode(room_h0(&id)), str_of(r, "h0"));
+        let room = Room::video(addr).unwrap();
+        assert_eq!(hex::encode(room.secret()), str_of(r, "secret"));
+        assert_eq!(room.pubkey(), str_of(r, "pubkey"));
+    }
+    for bad in v["video_room_refused"].as_array().unwrap() {
+        let addr = str_of(bad, "address");
+        assert!(
+            signal::video_room_id(addr).is_err(),
+            "{} must be refused",
+            str_of(bad, "name")
+        );
+    }
+}
+
+#[test]
 fn events_are_reproduced_read_and_opened() {
     let v = vector!("mesh-signal.json");
     let now = v["now"].as_u64().unwrap();
@@ -1058,4 +1086,410 @@ fn a_relay_admits_what_a_reader_would_and_needs_no_session() {
     }
     assert_eq!(refused + carried, 36 + 7);
     assert!(refused >= 30, "refused only {refused}");
+}
+
+/// NFX-10 §1: every valid STUN service announcement reads as the vector says, and is
+/// reproduced byte for byte from the published key; every invalid one is rejected.
+#[test]
+fn stun_announcements_read_strictly() {
+    let v = vector!("stun-announcement.json");
+    let now = v["now"].as_u64().unwrap();
+    let mut valid = 0;
+    for case in v["valid"].as_array().unwrap() {
+        let name = str_of(case, "name");
+        let ev = event(&case["event"]);
+        let a = StunAnnouncement::from_event(&ev, now).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let want = &case["reads_as"];
+        assert_eq!(a.operator, str_of(want, "operator"), "{name}");
+        assert_eq!(a.addr, str_of(want, "addr"), "{name}");
+        let networks: Vec<String> = a.networks.iter().map(ToString::to_string).collect();
+        let want_networks: Vec<String> = serde_json::from_value(want["networks"].clone()).unwrap();
+        assert_eq!(networks, want_networks, "{name}");
+        assert_eq!(a.created_at, want["created_at"].as_u64().unwrap(), "{name}");
+        assert_eq!(a.expiration, want["expiration"].as_u64().unwrap(), "{name}");
+        assert_eq!(resign(&ev, &secret(&v, "operator")), ev, "{name}");
+        // A sender's tags for the same announcement are the vector's own (beyond tags readers
+        // ignore).
+        let ttl = a.expiration - a.created_at;
+        let tags = stun::tags(&a.addr, &a.networks, a.created_at, ttl).unwrap();
+        let known: Vec<Vec<String>> = ev
+            .tags
+            .iter()
+            .filter(|t| matches!(t[0].as_str(), "d" | "n" | "expiration"))
+            .cloned()
+            .collect();
+        assert_eq!(tags, known, "{name}");
+        valid += 1;
+    }
+    let mut invalid = 0;
+    for case in v["invalid"].as_array().unwrap() {
+        let name = str_of(case, "name");
+        let ev = event(&case["event"]);
+        assert!(
+            StunAnnouncement::from_event(&ev, now).is_err(),
+            "{name} must be rejected"
+        );
+        invalid += 1;
+    }
+    assert_eq!((valid, invalid), (5, 38));
+}
+
+/// NFX-10 §1: the selection rules give exactly the vector's servers, from the addresses of
+/// the beacons the creator signed (no other key's, and no announcement, is even an input),
+/// and the addresses a client may take from Nostr are exactly the vector's.
+#[test]
+fn stun_selection_matches_the_vectors() {
+    let v = vector!("stun-select.json");
+    let max = usize::try_from(v["max"].as_u64().unwrap()).unwrap();
+    assert_eq!(max, stun::MAX_SERVERS);
+    let strings = |v: &Value| -> Vec<String> { serde_json::from_value(v.clone()).unwrap() };
+    let mut n = 0;
+    for case in v["cases"].as_array().unwrap() {
+        let name = str_of(case, "name");
+        let own = strings(&case["own"]);
+        let creator = str_of(case, "creator");
+        let beacons: Vec<Vec<String>> = serde_json::from_value(case["beacons"].clone()).unwrap();
+        let creator_named = beacons
+            .iter()
+            .filter(|p| p[0] == creator)
+            .map(|p| p[1].as_str());
+        assert_eq!(
+            stun::select(&own, creator_named, max),
+            strings(&case["selected"]),
+            "{name}"
+        );
+        n += 1;
+    }
+    assert_eq!(n, 21);
+    for a in strings(&v["global_unicast"]["yes"]) {
+        assert!(stun::usable(&a), "{a}");
+    }
+    for a in strings(&v["global_unicast"]["no"]) {
+        assert!(!stun::usable(&a), "{a}");
+    }
+}
+
+/// NFX-10 §1's fallback gives exactly the vector's servers. The function takes no
+/// announcement at all: a server only `announced` cannot be picked.
+#[test]
+fn stun_fallback_matches_the_vectors() {
+    let v = vector!("stun-select.json");
+    let max = usize::try_from(v["max"].as_u64().unwrap()).unwrap();
+    let strings = |v: &Value| -> Vec<String> { serde_json::from_value(v.clone()).unwrap() };
+    let cases = v["fallback"].as_array().unwrap();
+    for case in cases {
+        let name = str_of(case, "name");
+        let beacons: Vec<Vec<String>> = serde_json::from_value(case["beacons"].clone()).unwrap();
+        let signaling: Vec<std::net::IpAddr> = strings(&case["signaling"])
+            .iter()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        let got: Vec<&str> = stun::fallback(
+            &strings(&case["own"]),
+            &strings(&case["in_use"]),
+            case["mapped"].as_bool().unwrap(),
+            beacons.iter().map(|p| (p[0].as_str(), p[1].as_str())),
+            &signaling,
+            max,
+        )
+        .into_iter()
+        .map(|(_, addr)| addr)
+        .collect();
+        assert_eq!(got, strings(&case["selected"]), "{name}");
+    }
+    assert_eq!(cases.len(), 22);
+}
+
+/// NFX-17: an ask and a tell reproduce byte for byte from the throwaway keys, and the tell
+/// delivers exactly the signed beacon.
+#[test]
+fn lookup_events_reproduce_and_verify() {
+    let v = vector!("lookup.json");
+    let now = v["now"].as_u64().unwrap();
+    let a = str_of(&v, "manifest_a");
+    let (asker, seeder) = (secret(&v, "asker"), secret(&v, "seeder"));
+    assert_eq!(public_key_hex(&asker).unwrap(), str_of(&v, "asker"));
+    assert_eq!(public_key_hex(&seeder).unwrap(), str_of(&v, "seeder"));
+
+    let want_ask = event(&v["ask"]);
+    let ask = lookup::ask(&asker, a, want_ask.created_at).unwrap();
+    assert_eq!(ask, want_ask);
+    let lookup::Parsed::Ask(read_ask) = lookup::read(&ask, now).unwrap() else {
+        panic!("an ask")
+    };
+    assert_eq!(read_ask.asker, str_of(&v, "asker"));
+    assert_eq!(read_ask.a, a);
+
+    let beacon = event(&v["beacon"]);
+    Beacon::from_event(&beacon, now).unwrap();
+    let want_tell = event(&v["tell"]);
+    let tell = lookup::tell(&seeder, &beacon, &read_ask.asker, want_tell.created_at).unwrap();
+    assert_eq!(tell, want_tell);
+    let lookup::Parsed::Tell(told) = lookup::read(&tell, now).unwrap() else {
+        panic!("a tell")
+    };
+    assert_eq!(told.asker, read_ask.asker);
+    assert_eq!(told.seeder, str_of(&v, "seeder"));
+    assert_eq!(told.event, beacon, "the beacon arrives as it was signed");
+
+    for name in ["ask_with_unknown_tag", "tell_with_unknown_tag"] {
+        lookup::read(&event(&v[name]), now).unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
+    let boundaries = v["boundaries"].as_array().unwrap();
+    assert_eq!(boundaries.len(), 7);
+    for case in boundaries {
+        let name = str_of(case, "name");
+        let ev = event(&case["event"]);
+        lookup::read(&ev, now).unwrap_or_else(|e| panic!("{name}: {e}"));
+        lookup::relayable(&ev, now).unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
+}
+
+/// NFX-17 §2: every rejected event is refused by a reader and by a relay; another type is ignored
+/// by a reader and refused by a relay.
+#[test]
+fn lookup_events_that_must_be_refused_are() {
+    let v = vector!("lookup-invalid.json");
+    let now = v["now"].as_u64().unwrap();
+    let mut rejected = 0;
+    for case in v["rejected"].as_array().unwrap() {
+        let name = str_of(case, "name");
+        let ev = event(&case["event"]);
+        assert!(lookup::read(&ev, now).is_err(), "{name} must be rejected");
+        assert!(
+            lookup::relayable(&ev, now).is_err(),
+            "{name} must be refused by a relay"
+        );
+        rejected += 1;
+    }
+    let mut ignored = 0;
+    for case in v["ignored"].as_array().unwrap() {
+        let name = str_of(case, "name");
+        let ev = event(&case["event"]);
+        ev.verify().unwrap();
+        assert!(
+            matches!(lookup::read(&ev, now), Ok(lookup::Parsed::Ignored(_))),
+            "{name} must be ignored"
+        );
+        assert!(
+            lookup::relayable(&ev, now).is_err(),
+            "{name}: another type is out of scope for a relay"
+        );
+        ignored += 1;
+    }
+    assert_eq!((rejected, ignored), (52, 1));
+}
+
+/// A relay admits what a reader accepts, and its pre-signature check agrees on who asked.
+#[test]
+fn a_relay_admits_valid_lookup_events() {
+    let v = vector!("lookup.json");
+    let now = v["now"].as_u64().unwrap();
+    let asker = str_of(&v, "asker");
+    for (name, kind) in [
+        ("ask", lookup::Type::Ask),
+        ("tell", lookup::Type::Tell),
+        ("ask_with_unknown_tag", lookup::Type::Ask),
+        ("tell_with_unknown_tag", lookup::Type::Tell),
+    ] {
+        let ev = event(&v[name]);
+        lookup::relayable(&ev, now).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let s = lookup::shape(&ev, now).unwrap();
+        assert_eq!((s.kind, s.asker.as_str()), (kind, asker), "{name}");
+        assert_eq!(s.a, str_of(&v, "manifest_a"), "{name}");
+    }
+    let size = |e: &Event| serde_json::to_string(e).unwrap().len();
+    assert!(size(&event(&v["ask"])) <= lookup::MAX_ASK_BYTES);
+    assert!(size(&event(&v["tell"])) <= lookup::MAX_TELL_BYTES);
+}
+
+fn hex_bytes(v: &Value) -> Vec<u8> {
+    hex::decode(v.as_str().unwrap()).unwrap()
+}
+
+/// A requester's view of one transfer: its `get`, then the server's data messages and `end`.
+fn received_file(messages: &[Vec<u8>]) -> (u32, [u8; 32], Vec<u8>) {
+    use nfx_proto::file_channel::Message;
+    let Message::Get { req, sha } = Message::decode(&messages[0]).unwrap() else {
+        panic!("a transfer begins with get")
+    };
+    let mut file = Vec::new();
+    for (i, m) in messages[1..].iter().enumerate() {
+        match Message::decode(m).unwrap() {
+            Message::Data { req: r, bytes } => {
+                assert_eq!(r, req);
+                file.extend_from_slice(bytes);
+            }
+            Message::End { req: r } => {
+                assert_eq!(r, req);
+                assert_eq!(i, messages.len() - 2, "end comes last");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    (req, sha, file)
+}
+
+#[test]
+fn file_channel_messages_read_and_write_as_the_vector() {
+    use nfx_proto::file_channel::{self as fc, Message};
+    let v = vector!("file-channel.json");
+    assert_eq!(str_of(&v, "label"), fc::LABEL);
+    let limits = &v["limits"];
+    assert_eq!(limits["max_message"], fc::MAX_MESSAGE);
+    assert_eq!(limits["max_data"], fc::MAX_DATA);
+    assert_eq!(limits["max_open_requests"], fc::MAX_OPEN_REQUESTS);
+    assert_eq!(limits["max_have_json"], fc::MAX_HAVE_JSON);
+    assert_eq!(limits["max_have_ids"], fc::MAX_HAVE_IDS);
+    assert_eq!(limits["max_beacons"], fc::MAX_BEACONS);
+    assert_eq!(limits["max_beacons_answer"], fc::MAX_BEACONS_ANSWER);
+    for m in v["messages"].as_array().unwrap() {
+        let name = str_of(m, "name");
+        let bytes = hex_bytes(&m["hex"]);
+        let got = Message::decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let kind = name.split('-').next().unwrap();
+        assert_eq!(fc::TYPES[usize::from(bytes[0])], kind, "{name}");
+        if let Some(req) = m["req"].as_u64() {
+            assert_eq!(u64::from(got.req().unwrap()), req, "{name}");
+        }
+        match &got {
+            Message::Get { sha, .. } => assert_eq!(hex::encode(sha), str_of(m, "sha256")),
+            Message::List { root, .. } => assert_eq!(hex::encode(root), str_of(m, "root")),
+            Message::Data { bytes, .. } => assert_eq!(*bytes, &hex_bytes(&m["bytes_hex"])[..]),
+            Message::Hello { flags, .. } => {
+                let want = m["reads_as_flags"]
+                    .as_u64()
+                    .or(m["flags"].as_u64())
+                    .unwrap();
+                assert_eq!(
+                    u64::from(flags & (fc::FLAG_FILES | fc::FLAG_BEACONS)),
+                    want,
+                    "{name}"
+                );
+            }
+            Message::Have { have, .. } => {
+                let ids = |k: &str| -> Vec<u8> {
+                    m[k].as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|x| u8::try_from(x.as_u64().unwrap()).unwrap())
+                        .collect()
+                };
+                assert_eq!(have.whole, ids("whole"), "{name}");
+                assert_eq!(have.part, ids("part"), "{name}");
+            }
+            _ => {}
+        }
+        if m["read_only"].as_bool() != Some(true) {
+            assert_eq!(got.encode().unwrap(), bytes, "{name} is written as read");
+        }
+    }
+}
+
+#[test]
+fn file_channel_transfers_rebuild_their_files() {
+    use nfx_proto::file_channel as fc;
+    let v = vector!("file-channel.json");
+    let t = &v["transfers"];
+    for key in ["hash_list", "init"] {
+        let msgs: Vec<Vec<u8>> = t[key]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(hex_bytes)
+            .collect();
+        let (req, sha, file) = received_file(&msgs);
+        assert_eq!(hex::encode(sha), str_of(&t[key], "sha256"), "{key}");
+        assert_eq!(
+            hex::encode(sha256(&file)),
+            str_of(&t[key], "sha256"),
+            "{key}"
+        );
+        assert_eq!(file.len() as u64, t[key]["size"].as_u64().unwrap());
+        assert_eq!(fc::data_messages(req, &file).unwrap(), msgs[1..], "{key}");
+    }
+    assert_eq!(str_of(&t["hash_list"], "sha256"), str_of(&v, "root"));
+    let big_v = &t["three_data_messages"];
+    let size = usize::try_from(big_v["size"].as_u64().unwrap()).unwrap();
+    let big: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+    assert_eq!(hex::encode(sha256(&big)), str_of(big_v, "sha256"));
+    let req = u32::try_from(big_v["req"].as_u64().unwrap()).unwrap();
+    let msgs = fc::data_messages(req, &big).unwrap();
+    let want = big_v["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), want.len());
+    assert_eq!(msgs.len(), 4, "three data, then end");
+    for (m, w) in msgs.iter().zip(want) {
+        assert_eq!(m.len() as u64, w["length"].as_u64().unwrap());
+        assert_eq!(hex::encode(&m[..m.len().min(16)]), str_of(w, "head_hex"));
+        assert_eq!(hex::encode(sha256(m)), str_of(w, "sha256"));
+    }
+}
+
+#[test]
+fn file_channel_beacons_answers_are_one_spelling() {
+    use nfx_proto::file_channel as fc;
+    let v = vector!("file-channel.json");
+    let a = &v["beacons_answer"];
+    let events: Vec<Event> = a["events"].as_array().unwrap().iter().map(event).collect();
+    let text = str_of(a, "text");
+    assert_eq!(fc::beacons_answer(&events).unwrap(), text.as_bytes());
+    assert_eq!(fc::read_beacons_answer(text.as_bytes()).unwrap(), events);
+    let msgs: Vec<Vec<u8>> = a["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(hex_bytes)
+        .collect();
+    assert_eq!(msgs[0], fc::Message::Beacons { req: 3 }.encode().unwrap());
+    let (_, _, body) = received_file(
+        &[fc::Message::Get {
+            req: 3,
+            sha: [0; 32],
+        }
+        .encode()
+        .unwrap()]
+        .into_iter()
+        .chain(msgs[1..].iter().cloned())
+        .collect::<Vec<_>>(),
+    );
+    assert_eq!(body, text.as_bytes());
+    let bad = vector!("file-channel-invalid.json");
+    for case in bad["beacons_refused"].as_array().unwrap() {
+        assert!(
+            fc::read_beacons_answer(str_of(case, "text").as_bytes()).is_err(),
+            "{} must be refused",
+            str_of(case, "name")
+        );
+    }
+}
+
+#[test]
+fn file_channel_protocol_errors_close_the_channel() {
+    use nfx_proto::file_channel::{Channel, Message};
+    let v = vector!("file-channel-invalid.json");
+    for m in v["messages"].as_array().unwrap() {
+        assert!(
+            Message::decode(&hex_bytes(&m["hex"])).is_err(),
+            "{} must be refused",
+            str_of(m, "name")
+        );
+    }
+    for s in v["sequences"].as_array().unwrap() {
+        let name = str_of(s, "name");
+        let sent: Vec<Vec<u8>> = s["sent"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(hex_bytes)
+            .collect();
+        let mut ch = Channel::default();
+        for (i, m) in sent.iter().enumerate() {
+            let got = ch.read(m);
+            if i + 1 == sent.len() {
+                assert!(got.is_err(), "{name}: the last message closes the channel");
+            } else {
+                got.unwrap_or_else(|e| panic!("{name}: message {i}: {e}"));
+            }
+        }
+    }
 }
