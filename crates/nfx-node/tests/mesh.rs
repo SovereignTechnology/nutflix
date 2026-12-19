@@ -50,13 +50,11 @@ fn dir(name: &str) -> std::path::PathBuf {
 }
 
 async fn relay() -> (ns::LocalRelay, String) {
-    let relay = ns::LocalRelay::builder()
-        .rate_limit(ns::RateLimit {
-            max_reqs: 500,
-            notes_per_minute: 100_000,
-        })
-        .build();
-    relay.run().await.unwrap();
+    let relay = common::run_local_relay(ns::LocalRelay::builder().rate_limit(ns::RateLimit {
+        max_reqs: 500,
+        notes_per_minute: 100_000,
+    }))
+    .await;
     let url = relay.url().await.to_string();
     (relay, url)
 }

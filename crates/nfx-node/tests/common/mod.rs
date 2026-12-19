@@ -72,6 +72,31 @@ pub async fn relay() -> (iroh_relay::server::Server, RelayUrl) {
     (server, url)
 }
 
+/// Starts nostr-sdk's local relay, built from `builder`, on a port no other test holds.
+///
+/// `LocalRelay::run` picks a random port, checks it with a bind it drops at once and binds it
+/// again only later, so a test running in parallel can take the port in between (`AddrInUse`).
+/// A relay keeps the port it picked, so each try builds a new one.
+pub async fn run_local_relay(
+    builder: nostr_sdk::prelude::LocalRelayBuilder,
+) -> nostr_sdk::prelude::LocalRelay {
+    for _ in 0..8 {
+        let relay = builder.clone().build();
+        match relay.run().await {
+            Ok(()) => return relay,
+            Err(e) if addr_in_use(&e) => {}
+            Err(e) => panic!("local relay: {e}"),
+        }
+    }
+    panic!("local relay: 8 ports in a row were taken");
+}
+
+fn addr_in_use(e: &nostr_sdk::prelude::Error) -> bool {
+    std::error::Error::source(e)
+        .and_then(|s| s.downcast_ref::<std::io::Error>())
+        .is_some_and(|io| io.kind() == std::io::ErrorKind::AddrInUse)
+}
+
 pub fn tmp(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("nfx-node-it-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
