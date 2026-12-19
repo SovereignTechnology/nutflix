@@ -24,8 +24,9 @@ pub fn is_sha256_name(s: &str) -> bool {
 
 /// A content-addressed store. Swappable (spike S1): iroh-blobs is transport, not storage.
 ///
-/// Implement the `raw_*` methods; call the provided ones. The provided methods are the
-/// verification boundary and must not be overridden.
+/// Implement the `raw_*` methods and `remove`, and [`ContentStore::removals`] when `remove` can
+/// drop a file; call the provided ones. [`ContentStore::get`], [`ContentStore::put_verified`]
+/// and [`ContentStore::put`] are the verification boundary and must not be overridden.
 pub trait ContentStore: Send + Sync {
     /// Whether a file named `sha256` is present (not whether it is intact).
     fn has(&self, sha256: &str) -> bool;
@@ -37,6 +38,13 @@ pub trait ContentStore: Send + Sync {
     fn remove(&self, sha256: &str) -> Result<()>;
     /// A filesystem path for the file, when the store has one (for import by reference).
     fn path_of(&self, sha256: &str) -> Option<PathBuf>;
+    /// A number that changes whenever [`ContentStore::remove`] has dropped a file (how many it
+    /// has, since the store was opened), so that what a cache counted as held is looked for
+    /// again. 0 for a store that never drops one; a cache still looks again now and then
+    /// (a file can go behind the store's back).
+    fn removals(&self) -> u64 {
+        0
+    }
 
     /// Read a file and check it against its name before returning it.
     fn get(&self, sha256: &str) -> Result<Vec<u8>> {
@@ -79,6 +87,8 @@ pub trait ContentStore: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct FsStore {
     dir: PathBuf,
+    /// Files dropped by [`ContentStore::remove`], shared by every clone.
+    removed: std::sync::Arc<AtomicU64>,
 }
 
 impl FsStore {
@@ -86,6 +96,7 @@ impl FsStore {
         fs::create_dir_all(dir.as_ref())?;
         Ok(Self {
             dir: dir.as_ref().canonicalize()?,
+            removed: std::sync::Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -144,13 +155,21 @@ impl ContentStore for FsStore {
             return Ok(());
         };
         match fs::remove_file(path) {
+            Ok(()) => {
+                self.removed.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
-            _ => Ok(()),
+            Err(_) => Ok(()),
         }
     }
 
     fn path_of(&self, sha256: &str) -> Option<PathBuf> {
         self.file(sha256).filter(|p| p.is_file())
+    }
+
+    fn removals(&self) -> u64 {
+        self.removed.load(Ordering::Relaxed)
     }
 }
 
@@ -186,9 +205,15 @@ mod tests {
         assert_eq!(store.get(&sha).unwrap(), *bytes);
         let leftovers = fs::read_dir(&dir).unwrap().count();
         assert_eq!(leftovers, 1, "no temp files left behind");
+        assert_eq!(store.removals(), 0);
         store.remove(&sha).unwrap();
         store.remove(&sha).unwrap();
         assert!(!store.has(&sha));
+        assert_eq!(
+            store.removals(),
+            1,
+            "counted once: the second found nothing"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

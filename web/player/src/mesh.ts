@@ -88,6 +88,56 @@ export interface MeshTuning {
   peerWaitMs?: number;
   /** A segment came over HTTPS although peers come first. */
   onRescue?: (url: string) => void;
+  /** Counts what peers send of each segment, for the set-aside wait (NFX-10 §6.10). */
+  segmentBytes?: SegmentBytes;
+}
+
+/** How many segments `SegmentBytes` remembers: the newest. */
+const SEGMENT_BYTES_KEPT = 256;
+
+/** A peer in a swarm (an info hash is hex, so no space). */
+const sendingKey = (swarm: string, peerId: string): string => `${swarm} ${peerId}`;
+
+/**
+ * The bytes peers sent of each segment, by URL. A page waiting for the segment playback needs
+ * counts only that segment's bytes (NFX-10 §6.10 "Which levels"): bytes of segments fetched
+ * ahead must not keep a stalled rendition offered. The engine (p2p-media-loader-core 4.0.0)
+ * asks a peer for one segment at a time (`Peer.downloadingSegment`) and names the peer when that
+ * download starts, so a peer's chunks between its start and its end are that segment's. A peer
+ * is one per swarm (`swarm`: the event's `infoHash`): one connected in two renditions' swarms,
+ * as after a level switch, sends each swarm's segment on its own connection, and the close of
+ * one ends that swarm's download only.
+ */
+export class SegmentBytes {
+  readonly #sending = new Map<string, string>();
+  readonly #bytes = new Map<string, number>();
+
+  /** `peerId` began sending the segment at `url`, in `swarm`. */
+  started(peerId: string, url: string, swarm = ''): void {
+    this.#sending.set(sendingKey(swarm, peerId), url);
+  }
+
+  /** `peerId`'s download in `swarm` ended: loaded, failed, aborted, or the peer closed. */
+  ended(peerId: string, swarm = ''): void {
+    this.#sending.delete(sendingKey(swarm, peerId));
+  }
+
+  /** `n` bytes came from `peerId` in `swarm`: they belong to the segment it is sending there, if any. */
+  received(peerId: string, n: number, swarm = ''): void {
+    const url = this.#sending.get(sendingKey(swarm, peerId));
+    if (url === undefined) return;
+    const had = this.#bytes.get(url);
+    if (had === undefined && this.#bytes.size >= SEGMENT_BYTES_KEPT) {
+      const oldest = this.#bytes.keys().next().value;
+      if (oldest !== undefined) this.#bytes.delete(oldest);
+    }
+    this.#bytes.set(url, (had ?? 0) + n);
+  }
+
+  /** The bytes peers sent of the segment at `url` so far. */
+  of(url: string): number {
+    return this.#bytes.get(url) ?? 0;
+  }
 }
 
 /** `OpenCommon.peerWaitMs`'s default and bound. */
@@ -194,6 +244,56 @@ export class PlayIntent {
 
   get wanted(): boolean {
     return this.#wanted;
+  }
+}
+
+/**
+ * Whether a reload for other levels (./lib.ts `reload`) plays on once the new manifest is parsed.
+ * Replacing the MediaSource runs the media element's load algorithm, which sets `paused` with no
+ * `pause` event and drops one still queued (HTML, "media element load algorithm"): the element
+ * stays paused through the reload whatever the viewer does, and the swap says nothing. So it plays
+ * on only when it was playing as the reload began (asked to, and not paused then: a pause the
+ * swap swallowed shows there), and no viewer has paused it since. A viewer can pause the paused
+ * element only after playing it, so a `pause` counts once a `play` has come since the reload
+ * began: one with none before it (a browser that fires one for the swap) is not the viewer's.
+ */
+export class ReloadResume {
+  #pending = false;
+  #playing = false;
+  #played = false;
+  #paused = false;
+
+  /** A reload begins; `playing`: the element was asked to play and is not paused. */
+  begin(playing: boolean): void {
+    if (this.#pending) return; // one under way already: what it began with holds
+    this.#pending = true;
+    this.#playing = playing;
+    this.#played = false;
+    this.#paused = false;
+  }
+
+  /** The element's `play` event. */
+  played(): void {
+    if (!this.#pending) return;
+    this.#played = true;
+    this.#paused = false;
+  }
+
+  /** Its `pause` event: the viewer's once a `play` has come since the reload began. */
+  paused(): void {
+    if (this.#pending && this.#played) this.#paused = true;
+  }
+
+  /** Whether a reload is under way (its manifest not parsed yet). */
+  get pending(): boolean {
+    return this.#pending;
+  }
+
+  /** The new manifest is parsed: whether to play on. The reload is over. */
+  end(): boolean {
+    const on = this.#pending && (this.#paused ? false : this.#playing || this.#played);
+    this.#pending = false;
+    return on;
   }
 }
 
@@ -593,32 +693,42 @@ export function meshConfig(
       },
       onHlsJsCreated(hls: { p2pEngine: EngineEvents }) {
         const e = hls.p2pEngine;
-        e.addEventListener('onChunkDownloaded', (n: number, source: string, peerId?: string) => {
+        e.addEventListener('onChunkDownloaded', (n: number, source: string, peerId?: string, _streamType?: string, infoHash?: string) => {
           if (source === 'p2p' || source === 'http') stats.bytes[source] += n;
-          if (source === 'p2p' && peerId !== undefined) book.received(peerId, n);
+          if (source === 'p2p' && peerId !== undefined) {
+            book.received(peerId, n);
+            tuning.segmentBytes?.received(peerId, n, infoHash ?? '');
+          }
         });
         e.addEventListener('onChunkUploaded', (n: number, peerId?: string) => {
           stats.uploaded += n;
           if (peerId !== undefined) book.sent(peerId, n);
         });
-        e.addEventListener('onSegmentStart', (d: { downloadSource?: string; segment?: { runtimeId?: unknown; url?: unknown } }) => {
+        e.addEventListener('onSegmentStart', (d: { downloadSource?: string; peerId?: string; infoHash?: string; segment?: { runtimeId?: unknown; url?: unknown } }) => {
+          if (d.downloadSource === 'p2p' && typeof d.peerId === 'string' && typeof d.segment?.url === 'string') {
+            tuning.segmentBytes?.started(d.peerId, d.segment.url, d.infoHash ?? '');
+          }
           if (d.downloadSource !== 'http') return;
           // Bounded: a download that neither loads, fails nor aborts would otherwise stay.
           if (httpBeganAsRescue.size >= 256) httpBeganAsRescue.clear();
           httpBeganAsRescue.set(segmentKey(d), stats.source === 'peers-then-https');
         });
-        const forget = (d: { downloadSource?: string; segment?: { runtimeId?: unknown; url?: unknown } }): void => {
+        const forget = (d: { downloadSource?: string; peerId?: string; infoHash?: string; segment?: { runtimeId?: unknown; url?: unknown } }): void => {
           if (d.downloadSource === 'http') httpBeganAsRescue.delete(segmentKey(d));
+          if (d.downloadSource === 'p2p' && typeof d.peerId === 'string') tuning.segmentBytes?.ended(d.peerId, d.infoHash ?? '');
         };
         e.addEventListener('onSegmentError', forget);
         e.addEventListener('onSegmentAbort', forget);
-        e.addEventListener('onSegmentLoaded', (d: { downloadSource?: string; peerId?: string; segment?: { runtimeId?: unknown; url?: unknown } }) => {
+        e.addEventListener('onSegmentLoaded', (d: { downloadSource?: string; peerId?: string; infoHash?: string; segment?: { runtimeId?: unknown; url?: unknown } }) => {
           if (d.downloadSource === 'p2p' || d.downloadSource === 'http') {
             stats.segments[d.downloadSource] += 1;
             stats.startup.segmentMs ??= since();
           }
           if (d.downloadSource === 'p2p') stats.startup.peerSegmentMs ??= since();
-          if (d.downloadSource === 'p2p' && d.peerId !== undefined) book.segment(d.peerId);
+          if (d.downloadSource === 'p2p' && d.peerId !== undefined) {
+            book.segment(d.peerId);
+            tuning.segmentBytes?.ended(d.peerId, d.infoHash ?? '');
+          }
           // This one came over HTTP, and peers came first when its download began: a rescue.
           if (d.downloadSource === 'http') {
             const key = segmentKey(d);
@@ -638,6 +748,8 @@ export function meshConfig(
         });
         e.addEventListener('onPeerClose', (d: { peerId?: string; infoHash?: string }) => {
           book.close(d);
+          // That swarm's connection only: the peer may still send another swarm's segment.
+          if (typeof d.peerId === 'string') tuning.segmentBytes?.ended(d.peerId, d.infoHash ?? '');
         });
       },
     },
