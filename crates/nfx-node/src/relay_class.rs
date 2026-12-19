@@ -490,6 +490,42 @@ mod tests {
         s.parse().unwrap()
     }
 
+    /// Starts nostr-sdk's local relay, built from `builder`, on a port no other test holds.
+    ///
+    /// `LocalRelay::run` picks a random port, checks it with a bind it drops at once and binds
+    /// it again only later, so a test running in parallel can take the port in between
+    /// (`AddrInUse`). A relay keeps the port it picked, so each try builds a new one.
+    async fn run_local_relay(
+        builder: nostr_sdk::prelude::LocalRelayBuilder,
+    ) -> nostr_sdk::prelude::LocalRelay {
+        for _ in 0..8 {
+            let relay = builder.clone().build();
+            match relay.run().await {
+                Ok(()) => return relay,
+                Err(e) if addr_in_use(&e) => {}
+                Err(e) => panic!("local relay: {e}"),
+            }
+        }
+        panic!("local relay: 8 ports in a row were taken");
+    }
+
+    fn addr_in_use(e: &nostr_sdk::prelude::Error) -> bool {
+        std::error::Error::source(e)
+            .and_then(|s| s.downcast_ref::<std::io::Error>())
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::AddrInUse)
+    }
+
+    /// The error a local relay gives for a port something else holds is the one
+    /// `run_local_relay` tries again on.
+    #[tokio::test]
+    async fn a_local_relay_on_a_taken_port_reads_as_addr_in_use() {
+        let held = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = held.local_addr().unwrap().port();
+        let relay = nostr_sdk::prelude::LocalRelay::builder().port(port).build();
+        let e = relay.run().await.unwrap_err();
+        assert!(addr_in_use(&e), "{e:?}");
+    }
+
     /// The two halves of a connection that sends nowhere and receives nothing.
     fn idle() -> (WebSocketSink, WebSocketStream) {
         use async_wsocket::futures_util::{sink, stream};
@@ -683,8 +719,7 @@ mod tests {
     #[tokio::test]
     async fn a_private_only_event_never_leaves_on_a_connection_to_a_public_address() {
         use crate::nostr::Relays;
-        let relay = nostr_sdk::prelude::LocalRelay::builder().build();
-        relay.run().await.unwrap();
+        let relay = run_local_relay(nostr_sdk::prelude::LocalRelay::builder()).await;
         let url = relay.url().await.to_string();
         let urls = std::slice::from_ref(&url);
         let wait = Duration::from_secs(10);
