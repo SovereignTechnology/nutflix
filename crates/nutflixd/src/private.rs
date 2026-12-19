@@ -2,10 +2,10 @@
 //! where the node keeps what no other user of the machine may reach (its creator keys, its
 //! control socket).
 
-use std::fs::{File, Permissions};
-use std::os::fd::OwnedFd;
-use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
-use std::path::Path;
+use std::fs::{File, Metadata, Permissions};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::path::{Path, PathBuf};
 
 use rustix::fs::{Mode, OFlags};
 
@@ -20,24 +20,51 @@ use crate::{Error, Result};
 /// directory that is not yet in it but grants its own group nothing is moved into it. This
 /// user must be in the group.
 ///
-/// Refused, with or without `group`: a symlink (it is not followed), anything that is not a
-/// directory, and another user's directory. Without `group`: a directory open to group or
-/// others. With it: one open to others, writable by its group, or open to a group other
-/// than `group`; and a `group` of -1, which `chown` reads as "no change".
+/// Refused, with or without `group`: a symlink (it is not followed, however the path
+/// spells it), anything that is not a directory, another user's directory, and a path that
+/// does not end in the directory's own name (`/`, `..`). Without `group`: a directory open
+/// to group or others. With it: one open to others, writable by its group, or open to a
+/// group other than `group`; and a `group` of -1, which `chown` reads as "no change".
 ///
 /// The directory is returned open, as it was checked: work relative to it, and a directory
 /// put at the same path afterwards is never used.
 pub fn dir(dir: &Path, what: &str, group: Option<u32>) -> Result<OwnedFd> {
-    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e.into()),
-    }
+    open(dir, what, group)?.grant()
+}
+
+/// [`dir`] in two steps: this one creates the directory if it is not there, opens it and
+/// checks it, and changes nothing of one that is there. [`Private::grant`] then gives it to
+/// the group. A caller that serializes the users of a directory (the control socket's lock)
+/// takes its lock in between, so a start that is refused changes nothing.
+pub fn open(dir: &Path, what: &str, group: Option<u32>) -> Result<Private> {
     let refuse = |why: &str| Error::Config(format!("{}: {what} {why}", dir.display()));
+    // The directory is named by its last component in the directory above it, whatever the
+    // path's spelling: `link/.` and `link/` are `link` in its parent, so a symlink is
+    // refused for each. The parent's own path may lead through symlinks; it is not checked.
+    let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
+        return Err(refuse("must be named by a path that ends in its own name"));
+    };
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    // PATH: the parent is only looked in, so it need not be readable.
+    let parent = rustix::fs::open(
+        parent,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(io)?;
+    match rustix::fs::mkdirat(&parent, name, Mode::from_raw_mode(0o700)) {
+        Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+        Err(e) => return Err(io(e)),
+    }
     // NOFOLLOW: a symlink at `dir` is refused, not followed. DIRECTORY: so is anything
-    // else that is not a directory. The checks below read the directory opened.
-    let fd = rustix::fs::open(
-        dir,
+    // else that is not a directory. The checks read the directory opened.
+    let fd = rustix::fs::openat(
+        &parent,
+        name,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )
@@ -45,63 +72,107 @@ pub fn dir(dir: &Path, what: &str, group: Option<u32>) -> Result<OwnedFd> {
         if e == rustix::io::Errno::LOOP || e == rustix::io::Errno::NOTDIR {
             refuse("is not a directory (a symlink is refused)")
         } else {
-            Error::Io(e.into())
+            io(e)
         }
     })?;
-    let file = File::from(fd);
-    let meta = file.metadata()?;
-    if meta.uid() != rustix::process::geteuid().as_raw() {
-        return Err(refuse("belongs to another user"));
-    }
-    let mode = meta.mode() & 0o7777;
-    let Some(gid) = group else {
-        if mode & 0o077 != 0 {
-            return Err(refuse("is open to group or others; chmod 700 it"));
-        }
-        return Ok(file.into());
+    let private = Private {
+        file: File::from(fd),
+        path: dir.to_path_buf(),
+        what: what.to_owned(),
+        group,
     };
-    // To chown, -1 means "leave the group as it is": the directory would be opened to the
-    // group it has, not to the one named.
-    if gid == u32::MAX {
-        return Err(refuse(
-            "cannot be put in group 4294967295 (-1): name a real group",
-        ));
+    private.check()?;
+    Ok(private)
+}
+
+/// A directory [`open`] checked, held open, and not yet given to its group.
+#[derive(Debug)]
+pub struct Private {
+    file: File,
+    /// For messages only.
+    path: PathBuf,
+    what: String,
+    group: Option<u32>,
+}
+
+impl AsFd for Private {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.file.as_fd()
     }
-    if mode & 0o007 != 0 {
-        return Err(refuse("is open to others; chmod 710 it"));
+}
+
+impl Private {
+    /// Check the directory again, as it is now, and with a group named, move it into that
+    /// group and make it 0710. Returned open, as [`dir`] returns it.
+    pub fn grant(self) -> Result<OwnedFd> {
+        let meta = self.check()?;
+        let Some(gid) = self.group else {
+            return Ok(self.file.into());
+        };
+        if meta.gid() != gid {
+            // Its group is let in to nothing yet (see `check`), so moving it lets in no one
+            // but `gid`. On the open directory, so a symlink put at the path since is never
+            // changed.
+            std::os::unix::fs::fchown(&self.file, None, Some(gid)).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::PermissionDenied {
+                    self.refuse(&format!(
+                        "cannot be put in group {gid}: the node's user must be in it"
+                    ))
+                } else {
+                    Error::Io(e)
+                }
+            })?;
+        }
+        if meta.mode() & 0o7777 != 0o710 {
+            self.file.set_permissions(Permissions::from_mode(0o710))?;
+        }
+        Ok(self.file.into())
     }
-    if mode & 0o020 != 0 {
-        return Err(refuse("is writable by its group; chmod 710 it"));
+
+    fn refuse(&self, why: &str) -> Error {
+        Error::Config(format!("{}: {} {why}", self.path.display(), self.what))
     }
-    if meta.gid() != gid {
-        if mode & 0o070 != 0 {
-            return Err(refuse(&format!(
+
+    /// The directory's metadata, or why it is refused. Changes nothing.
+    fn check(&self) -> Result<Metadata> {
+        let meta = self.file.metadata()?;
+        if meta.uid() != rustix::process::geteuid().as_raw() {
+            return Err(self.refuse("belongs to another user"));
+        }
+        let mode = meta.mode() & 0o7777;
+        let Some(gid) = self.group else {
+            if mode & 0o077 != 0 {
+                return Err(self.refuse("is open to group or others; chmod 700 it"));
+            }
+            return Ok(meta);
+        };
+        // To chown, -1 means "leave the group as it is": the directory would be opened to
+        // the group it has, not to the one named.
+        if gid == u32::MAX {
+            return Err(self.refuse("cannot be put in group 4294967295 (-1): name a real group"));
+        }
+        if mode & 0o007 != 0 {
+            return Err(self.refuse("is open to others; chmod 710 it"));
+        }
+        if mode & 0o020 != 0 {
+            return Err(self.refuse("is writable by its group; chmod 710 it"));
+        }
+        if meta.gid() != gid && mode & 0o070 != 0 {
+            return Err(self.refuse(&format!(
                 "is open to group {}, not group {gid}; chgrp {gid} it",
                 meta.gid()
             )));
         }
-        // Its group is let in to nothing yet, so moving it lets in no one but `gid`. On
-        // the open directory, so a symlink put at the path since is never changed.
-        std::os::unix::fs::fchown(&file, None, Some(gid)).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::PermissionDenied {
-                refuse(&format!(
-                    "cannot be put in group {gid}: the node's user must be in it"
-                ))
-            } else {
-                Error::Io(e)
-            }
-        })?;
+        Ok(meta)
     }
-    if mode != 0o710 {
-        file.set_permissions(Permissions::from_mode(0o710))?;
-    }
-    Ok(file.into())
+}
+
+fn io(e: rustix::io::Errno) -> Error {
+    Error::Io(e.into())
 }
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use super::*;
 
     fn scratch(name: &str) -> PathBuf {
@@ -165,12 +236,38 @@ mod tests {
         dir(&real, "test directory", None).unwrap();
         let link = d.join("link");
         std::os::unix::fs::symlink(&real, &link).unwrap();
-        for group in [None, Some(egid())] {
-            let e = dir(&link, "test directory", group).unwrap_err().to_string();
-            assert!(e.contains("symlink is refused"), "{e}");
+        // However the path spells it: `link/.` and `link/` open the directory behind it
+        // with O_NOFOLLOW alone.
+        let spellings = [
+            link.clone(),
+            link.join("."),
+            PathBuf::from(format!("{}/", link.display())),
+        ];
+        for path in &spellings {
+            for group in [None, Some(egid())] {
+                let e = dir(path, "test directory", group).unwrap_err().to_string();
+                assert!(e.contains("symlink is refused"), "{}: {e}", path.display());
+            }
         }
         // The directory behind the link was not touched.
         assert_eq!(mode_and_gid(&real).0, 0o700);
+        // The same spellings of the directory itself name it.
+        dir(&real.join("."), "test directory", None).unwrap();
+        dir(
+            &PathBuf::from(format!("{}/", real.display())),
+            "test directory",
+            None,
+        )
+        .unwrap();
+        // A path that does not end in a directory's own name.
+        for path in [real.join(".."), PathBuf::from("/")] {
+            let e = dir(&path, "test directory", None).unwrap_err().to_string();
+            assert!(
+                e.contains("ends in its own name"),
+                "{}: {e}",
+                path.display()
+            );
+        }
         let file = d.join("file");
         std::fs::write(&file, b"").unwrap();
         assert!(dir(&file, "test directory", None).is_err());
@@ -211,6 +308,27 @@ mod tests {
             dir(&made, "test directory", Some(g)).unwrap();
             assert_eq!(mode_and_gid(&made), (0o710, g), "{mode:o}");
         }
+    }
+
+    #[test]
+    fn open_changes_nothing_and_grant_checks_again() {
+        let d = scratch("two-steps");
+        let path = d.join("private");
+        dir(&path, "test directory", None).unwrap();
+        let g = egid();
+        // Checked for the group, and left as it was until it is granted.
+        let checked = open(&path, "test directory", Some(g)).unwrap();
+        assert_eq!(mode_and_gid(&path), (0o700, g));
+        checked.grant().unwrap();
+        assert_eq!(mode_and_gid(&path), (0o710, g));
+        // What changed in between is checked again: opened to others since, it is refused
+        // and left as it is.
+        chmod(&path, 0o700);
+        let checked = open(&path, "test directory", Some(g)).unwrap();
+        chmod(&path, 0o701);
+        let e = checked.grant().unwrap_err().to_string();
+        assert!(e.contains("is open to others"), "{e}");
+        assert_eq!(mode_and_gid(&path), (0o701, g));
     }
 
     #[test]

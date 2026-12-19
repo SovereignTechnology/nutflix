@@ -6,7 +6,8 @@
 //!   names a group they are in: the directory is then 0710 and the socket 0660, both in
 //!   that group, so its members may reach the socket and list nothing.
 //! - **One node.** A lock file in that directory is held for the listener's life. A second
-//!   node fails to take it and stops; it never removes the first one's socket.
+//!   node fails to take it and stops; it never removes the first one's socket, nor changes
+//!   the directory. A socket file left there is removed only when nothing is bound to it.
 //! - **Who.** The peer's uid, read from the kernel on each connection, must be the node's
 //!   own or one the operator allowed. Anyone else, a member of the group among them, is
 //!   closed without a reply.
@@ -21,10 +22,10 @@
 //! Everything else is the [`Handler`]'s.
 
 use std::collections::VecDeque;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{File, TryLockError};
 use std::future::Future;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -74,7 +75,8 @@ pub fn answer<T: Serialize>(result: &T) -> Answer {
 /// returns: every wait on the network is the handler's to bound.
 ///
 /// A refusal goes out as its code and that code's fixed text, never the handler's
-/// `message`, and with its `field` only when that is a name (§3).
+/// `message`, and with its `field` only when that names a parameter or setting of the
+/// protocol ([`proto::FIELDS`], §3).
 pub trait Handler: Send + Sync + 'static {
     /// What `hello` reports: the node's key, capabilities, pinned settings and namespaces.
     /// The server sets the protocol version, the node's version and the `shutdown`
@@ -128,8 +130,9 @@ impl Default for Limits {
 pub struct Listener {
     listener: UnixListener,
     path: PathBuf,
-    /// The directory checked at bind, held open: the lock, the socket's mode and group, and
-    /// its removal all work in it, never by the path, which may lead elsewhere since.
+    /// The directory checked at bind, held open: the lock, the bind (through `/proc`), the
+    /// socket's mode and group, and its removal all work in it, never by the path, which
+    /// may lead elsewhere since.
     dir: OwnedFd,
     /// The socket's name in `dir`.
     name: OsString,
@@ -175,9 +178,11 @@ impl Listener {
         }
         // From here on everything works in the directory checked, held open, and follows no
         // symlink: a directory put at the same path since (by whoever can write to its
-        // parent) is never used. Only `bind` takes a path, as Linux has no `bindat`; the
-        // socket it made is then looked for in the directory checked.
-        let dir = crate::private::dir(dir, "control directory", group)?;
+        // parent) is never used.
+        let dir = crate::private::open(dir, "control directory", group)?;
+        // Linux has no `bindat`: the socket is bound, and an old one tried, by a path that
+        // leads to the directory held.
+        let at = held_path(&dir, &name).map_err(|why| refuse(&why))?;
 
         // NONBLOCK: a FIFO here fails to open instead of waiting for a reader. It has no
         // effect on a regular file or its lock.
@@ -196,10 +201,23 @@ impl Listener {
             }
             Err(TryLockError::Error(e)) => return Err(e.into()),
         }
-        // The lock is ours, so nothing is listening on a socket file left here: it is a
-        // dead node's. Anything that is not a socket is not ours to remove.
+        // Only with the lock held is the directory given to the group: a start refused
+        // above leaves it as the running node has it.
+        let dir = dir.grant()?;
+        // The lock is ours, so no node is listening on a socket file left here. Something
+        // that takes no lock still may: the file is removed only when it is this user's
+        // and nothing is bound to it. Anything that is not a socket is not ours to remove.
         match rustix::fs::statat(&dir, &name, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(st) if FileType::from_raw_mode(st.st_mode).is_socket() => {
+                if st.st_uid != own_uid {
+                    return Err(refuse("is another user's socket"));
+                }
+                if !unbound(&at) {
+                    return Err(refuse(
+                        "is a socket that may still be in use; stop what listens on it, \
+                         or remove it",
+                    ));
+                }
                 rustix::fs::unlinkat(&dir, &name, AtFlags::empty()).map_err(io)?;
             }
             Ok(_) => return Err(refuse("exists and is not a socket")),
@@ -209,7 +227,7 @@ impl Listener {
         let (quit, _) = watch::channel(false);
         // Built at once, so a failure below removes the socket (see `Drop`).
         let listener = Self {
-            listener: UnixListener::bind(&path)?,
+            listener: UnixListener::bind(&at)?,
             path,
             dir,
             name,
@@ -221,13 +239,12 @@ impl Listener {
             limits: Limits::default(),
         };
         let (dir, name) = (&listener.dir, &listener.name);
-        // The socket must be in the directory checked. If the path led elsewhere when it
-        // was bound, it is not served.
+        // What is changed below must be the socket just made.
         match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(st) if FileType::from_raw_mode(st.st_mode).is_socket() => {}
             _ => {
                 return Err(Error::Config(format!(
-                    "--control {}: its directory was replaced while the socket was bound",
+                    "--control {}: the socket was not made in its directory",
                     listener.path.display()
                 )));
             }
@@ -336,6 +353,41 @@ impl Drop for Listener {
 
 fn io(e: rustix::io::Errno) -> Error {
     Error::Io(e.into())
+}
+
+/// `name` in `dir`, by a path that leads to the directory held whatever is at its own path
+/// now: the directory's descriptor in `/proc`. Or why there is none.
+fn held_path(dir: &impl std::os::fd::AsFd, name: &OsStr) -> core::result::Result<PathBuf, String> {
+    let fd = PathBuf::from(format!("/proc/self/fd/{}", dir.as_fd().as_raw_fd()));
+    let held = rustix::fs::fstat(dir).map_err(|e| e.to_string())?;
+    // It leads to the directory held only where /proc is procfs.
+    match rustix::fs::stat(&fd) {
+        Ok(st) if (st.st_dev, st.st_ino) == (held.st_dev, held.st_ino) => {}
+        _ => {
+            return Err(
+                "cannot reach its directory through /proc/self/fd: is /proc mounted?".into(),
+            );
+        }
+    }
+    let path = fd.join(name);
+    if path.as_os_str().len() > SUN_PATH_MAX {
+        let room = SUN_PATH_MAX - (fd.as_os_str().len() + 1);
+        return Err(format!(
+            "the socket's file name is too long: at most {room} bytes"
+        ));
+    }
+    Ok(path)
+}
+
+/// Whether no socket is bound to the socket file at `path`, so that removing it takes no
+/// one's name. A datagram `connect` asks the kernel without reaching whoever listens there,
+/// and never waits: it is refused with `ECONNREFUSED` only when nothing is bound to the
+/// file. A socket bound there, of any type and listening or not, answers otherwise; so does
+/// a file that cannot be tried, and that is not removed either.
+fn unbound(path: &Path) -> bool {
+    std::os::unix::net::UnixDatagram::unbound()
+        .and_then(|probe| probe.connect(path))
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)
 }
 
 /// Whether a peer with `uid` may use the socket of a node running as `own`.
@@ -504,10 +556,6 @@ async fn respond<H: Handler>(
                 e.proto = Some(proto::PROTO);
                 return (Reply::err_with(id, e), false);
             }
-            if !*greeted {
-                crate::status!("control: hello from \"{}\"", printable(&hello.client, 64));
-            }
-            *greeted = true;
             let mut ok = handler.hello().await;
             ok.proto = proto::PROTO;
             ok.version = env!("CARGO_PKG_VERSION").to_owned();
@@ -515,7 +563,20 @@ async fn respond<H: Handler>(
             if shared.allow_shutdown {
                 ok.caps.push(cap::SHUTDOWN.to_owned());
             }
-            (Reply::ok(id, &ok), false)
+            let reply = Reply::ok(id, &ok);
+            // Only a reply that goes out as it is greets: one too large for a frame would be
+            // sent as `internal` (see `send`), and a client told that is not greeted.
+            if reply.error.is_some() || proto::encode(&reply).is_err() {
+                return (Reply::err(id, ErrorCode::Internal), false);
+            }
+            if !*greeted {
+                match client_name(&hello.client) {
+                    Some(name) => crate::status!("control: hello from \"{name}\""),
+                    None => crate::status!("control: hello from a client whose name is not logged"),
+                }
+            }
+            *greeted = true;
+            (reply, false)
         }
         Call::Shutdown => {
             if shared.allow_shutdown {
@@ -534,41 +595,54 @@ async fn respond<H: Handler>(
             let handler = Arc::clone(handler);
             let task = tokio::spawn(async move {
                 let about = change.then(|| subject(&call));
-                let result = handler.call(call).await;
+                let reply = reply_to(id, handler.call(call).await);
+                // Here, so it is written even when the client has gone.
                 if let Some(about) = about {
-                    let about = if about.is_empty() {
-                        made(&result)
-                    } else {
-                        about
-                    };
-                    let outcome = result.as_ref().map_or_else(|e| e.code.text(), |_| "ok");
-                    crate::status!("control: {method}{about}: {outcome}");
+                    crate::status!("{}", change_line(method, about, &reply));
                 }
-                result
+                reply
             });
-            let result = task.await.unwrap_or_else(|_| {
+            let reply = task.await.unwrap_or_else(|_| {
                 // The handler panicked; its cause is on stderr already.
                 crate::status!("control: {method}: {}", ErrorCode::Internal.text());
-                Err(ErrorBody::new(ErrorCode::Internal))
+                Reply::err(id, ErrorCode::Internal)
             });
-            let reply = match result {
-                Ok(value @ serde_json::Value::Object(_)) => Reply {
-                    id,
-                    result: Some(value),
-                    error: None,
-                },
-                // A result is an object (§3); anything else is the node's failure.
-                Ok(_) => Reply::err(id, ErrorCode::Internal),
-                Err(e) => Reply::err_with(id, refusal(e)),
-            };
             (reply, false)
         }
     }
 }
 
+/// A handler's answer as the client is told it: a result that is an object as it is, a
+/// refusal as [`refusal`] rebuilds it, and any other result `internal` (§3: a result is an
+/// object).
+fn reply_to(id: u32, answer: Answer) -> Reply {
+    match answer {
+        Ok(value @ serde_json::Value::Object(_)) => Reply {
+            id,
+            result: Some(value),
+            error: None,
+        },
+        Ok(_) => Reply::err(id, ErrorCode::Internal),
+        Err(e) => Reply::err_with(id, refusal(e)),
+    }
+}
+
+/// A change's log line: the method, what it was about, and its outcome as the client is
+/// told it.
+fn change_line(method: &str, about: String, reply: &Reply) -> String {
+    let (about, outcome) = match &reply.error {
+        Some(e) => (about, e.code.text()),
+        // A result too large for one frame goes out as `internal` (see `send`).
+        None if proto::encode(reply).is_err() => (about, ErrorCode::Internal.text()),
+        None if about.is_empty() => (made(reply), "ok"),
+        None => (about, "ok"),
+    };
+    format!("control: {method}{about}: {outcome}")
+}
+
 /// A handler's refusal as it is sent (§3): its code with that code's fixed text, and the
-/// field it names only when that is a name. Whatever else a handler put in it (a value the
-/// client sent, a path, a key) never leaves the node.
+/// field it names only when that is a parameter or a setting of the protocol. Whatever else
+/// a handler put in it (a value the client sent, a path, a key) never leaves the node.
 fn refusal(e: ErrorBody) -> ErrorBody {
     let code = match e.code {
         // Only the server answers a version, and `unknown` is not a code a node sends.
@@ -576,15 +650,9 @@ fn refusal(e: ErrorBody) -> ErrorBody {
         code => code,
     };
     ErrorBody {
-        field: e.field.filter(|f| is_name(f)),
+        field: e.field.filter(|f| proto::FIELDS.contains(&f.as_str())),
         ..ErrorBody::new(code)
     }
-}
-
-/// A parameter's or a setting's name as the protocol spells them: lowercase letters and
-/// `_`, at most 32. No key, address, URL, path or npub is one.
-fn is_name(s: &str) -> bool {
-    (1..=32).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
 }
 
 /// What a change is about, for its log line: a video's address or the names of the
@@ -615,12 +683,9 @@ fn subject(call: &Call) -> String {
 
 /// The address a change made, for the log line of one whose request names none (`publish`
 /// replies with the new video's address). Never a key: `key.create`'s npub is not logged.
-fn made(result: &Answer) -> String {
-    match result {
-        Ok(serde_json::Value::Object(o)) => match o.get("a") {
-            Some(serde_json::Value::String(a)) => address(a),
-            _ => String::new(),
-        },
+fn made(reply: &Reply) -> String {
+    match reply.result.as_ref().and_then(|r| r.get("a")) {
+        Some(serde_json::Value::String(a)) => address(a),
         _ => String::new(),
     }
 }
@@ -635,14 +700,29 @@ fn address(a: &str) -> String {
     }
 }
 
-/// Text a client sent, fit for one log line: printable ASCII only, and no more than `max`
-/// characters, so it cannot start a line of its own or bury the log.
-fn printable(s: &str, max: usize) -> String {
-    s.chars()
-        .filter(|c| c.is_ascii_graphic() || *c == ' ')
-        .filter(|c| *c != '"')
-        .take(max)
-        .collect()
+/// A `hello`'s client name as it is logged, or `None` when it is not: only a name of the
+/// form `nutflix-manager/0.1.0` is. That is a name of 1 to 32 characters of `a-z`, `0-9` and
+/// `-`, starting with a letter, then optionally `/` and a version of 1 to 24 characters of
+/// `a-z`, `0-9`, `.`, `+` and `-`. Nothing a client sends beyond that reaches the log: no
+/// line of its own, no escape, and no key (64 hex digits fit neither part). A name that
+/// holds a key whole was already refused (`Call::check`).
+fn client_name(s: &str) -> Option<&str> {
+    let (name, version) = match s.split_once('/') {
+        Some((name, version)) => (name, Some(version)),
+        None => (s, None),
+    };
+    let name_ok = (1..=32).contains(&name.len())
+        && name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    let version_ok = version.is_none_or(|v| {
+        (1..=24).contains(&v.len())
+            && v.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'+' | b'-')
+            })
+    });
+    (name_ok && version_ok).then_some(s)
 }
 
 async fn send(stream: &mut UnixStream, reply: &Reply, within: Duration) -> bool {
@@ -681,14 +761,20 @@ mod tests {
         finished: Mutex<Vec<&'static str>>,
         /// How long a `pause` takes.
         slow: Duration,
+        /// Whether its `hello` is too large for a frame.
+        huge_hello: bool,
     }
 
     impl Handler for Fake {
         async fn hello(&self) -> HelloOk {
+            let mut namespaces = vec!["nfx:testnet:1".to_owned()];
+            if self.huge_hello {
+                namespaces.resize(proto::MAX_FRAME / 8, "x".repeat(16));
+            }
             HelloOk {
                 // A handler that claims `shutdown` does not get it unless the operator did.
                 caps: vec![cap::LIBRARY.to_owned(), cap::SHUTDOWN.to_owned()],
-                namespaces: vec!["nfx:testnet:1".to_owned()],
+                namespaces,
                 ..HelloOk::default()
             }
         }
@@ -1108,6 +1194,17 @@ mod tests {
         assert_eq!(e.proto, Some(proto::PROTO));
         // A refused hello greets nobody.
         assert_eq!(c.code(3, &Call::Status).await, ErrorCode::BadRequest);
+        // Nor does one whose client name holds a key: refused by its field, never echoed.
+        let pasted = Call::Hello(proto::Hello {
+            proto: proto::PROTO,
+            client: format!("nsec1{}", "q".repeat(58)),
+        });
+        let reply = c.call(6, &pasted).await.unwrap();
+        assert_eq!(
+            reply.error,
+            Some(ErrorBody::about(ErrorCode::Invalid, "client"))
+        );
+        assert_eq!(c.code(7, &Call::Status).await, ErrorCode::BadRequest);
         assert!(node.handler.calls.lock().unwrap().is_empty());
 
         assert!(c.call(4, &hello()).await.unwrap().error.is_none());
@@ -1187,7 +1284,13 @@ mod tests {
         });
         let reply = c.call(2, &pasted).await.unwrap();
         assert_eq!(reply.error, Some(ErrorBody::new(ErrorCode::NotFound)));
-        // A field that is a name goes out as it is.
+        // A value that looks like a name is still not one the protocol has.
+        let bunny = Call::Sources(VideoRef {
+            a: "bunny".to_owned(),
+        });
+        let reply = c.call(6, &bunny).await.unwrap();
+        assert_eq!(reply.error, Some(ErrorBody::new(ErrorCode::NotFound)));
+        // A field the protocol names goes out as it is.
         let lookup = Call::Lookup(Lookup {
             npub: format!("npub1{}", "q".repeat(58)),
             namespace: "nfx:testnet:1".to_owned(),
@@ -1209,21 +1312,36 @@ mod tests {
     }
 
     #[test]
-    fn a_field_is_sent_only_when_it_is_a_name() {
-        for name in ["a", "npub", "iroh_relays", "cap_bytes", "settings"] {
-            assert!(is_name(name), "{name}");
+    fn a_field_is_sent_only_when_the_protocol_names_it() {
+        for name in [
+            "a",
+            "npub",
+            "iroh_relays",
+            "cap_bytes",
+            "settings",
+            "package",
+        ] {
+            let e = ErrorBody {
+                field: Some(name.to_owned()),
+                ..ErrorBody::new(ErrorCode::Invalid)
+            };
+            assert_eq!(refusal(e).field.as_deref(), Some(name));
         }
-        let long = "x".repeat(33);
         for value in [
             "",
+            "bunny",
             "npub1qqqq",
             "wss://relay.example.org",
             "/home/me/bunny.pkg",
             A,
             "Bunny",
-            &long,
+            "wallet",
         ] {
-            assert!(!is_name(value), "{value}");
+            let e = ErrorBody {
+                field: Some(value.to_owned()),
+                ..ErrorBody::new(ErrorCode::Invalid)
+            };
+            assert_eq!(refusal(e), ErrorBody::new(ErrorCode::Invalid), "{value}");
         }
     }
 
@@ -1559,16 +1677,36 @@ mod tests {
 
     #[test]
     fn a_log_line_carries_only_what_is_safe_to_print() {
-        assert_eq!(
-            printable("nutflix-manager/0.1.0", 64),
-            "nutflix-manager/0.1.0"
-        );
-        // No line breaks, no escapes, no quotes, no other scripts, and a cap.
-        assert_eq!(
-            printable("a\nb\rc\x1b[31m\"d\u{202e}e\u{0}", 64),
-            "abc[31mde"
-        );
-        assert_eq!(printable(&"x".repeat(500), 64).len(), 64);
+        // A client's name only of the form `name/version`.
+        for name in [
+            "nutflix-manager/0.1.0",
+            "test/1",
+            "t",
+            "nfx-tray/1.2.3-rc.1+b7",
+        ] {
+            assert_eq!(client_name(name), Some(name));
+        }
+        let hex = "ab".repeat(32);
+        for name in [
+            "",
+            "a\nb",
+            "x\x1b[31m",
+            "\"quoted\"",
+            "nutflix manager",
+            "Nutflix-Manager/0.1.0",
+            "1nutflix/0.1",
+            "nutflix/",
+            "/0.1",
+            "a/b/c",
+            "e\u{202e}",
+            &"a".repeat(33),
+            &format!("a/{}", "1".repeat(25)),
+            // Nor does a key in hex split across the two.
+            &format!("{}/{}", &hex[..32], &hex[32..]),
+            &format!("{}/{}", &hex[..40], &hex[40..]),
+        ] {
+            assert_eq!(client_name(name), None, "{name:?}");
+        }
 
         assert_eq!(subject(&Call::Pause(video())), format!(" {A}"));
         assert_eq!(
@@ -1603,13 +1741,139 @@ mod tests {
 
         // A publish names the address it made, checked the same way; nothing else a
         // result carries is logged, a key least of all.
+        let made = |answer| made(&reply_to(1, answer));
         let published = Ok(serde_json::json!({"a": A, "relays": 3}));
-        assert_eq!(made(&published), format!(" {A}"));
+        assert_eq!(made(published), format!(" {A}"));
         let odd = Ok(serde_json::json!({"a": format!("{A}\nx"), "relays": 3}));
-        assert_eq!(made(&odd), "");
+        assert_eq!(made(odd), "");
         let key = Ok(serde_json::json!({"npub": "npub1qqqq"}));
-        assert_eq!(made(&key), "");
-        assert_eq!(made(&Ok(serde_json::json!({"a": 5}))), "");
-        assert_eq!(made(&Err(ErrorBody::new(ErrorCode::Invalid))), "");
+        assert_eq!(made(key), "");
+        assert_eq!(made(Ok(serde_json::json!({"a": 5}))), "");
+        assert_eq!(made(Err(ErrorBody::new(ErrorCode::Invalid))), "");
+    }
+
+    #[test]
+    fn a_change_is_logged_as_the_client_is_told_it() {
+        let line =
+            |about: &str, answer| change_line("pause", about.to_owned(), &reply_to(9, answer));
+        let about = format!(" {A}");
+        assert_eq!(
+            line(&about, Ok(serde_json::json!({}))),
+            format!("control: pause {A}: ok")
+        );
+        assert_eq!(
+            line(&about, Err(ErrorBody::new(ErrorCode::OverCap))),
+            format!("control: pause {A}: over the storage cap")
+        );
+        // Told `internal`, and logged so: a result that is not an object, a refusal only the
+        // server may give, and a result too large for a frame.
+        let failed = format!("control: pause {A}: the node failed");
+        assert_eq!(line(&about, Ok(serde_json::Value::from(5))), failed);
+        assert_eq!(
+            line(&about, Err(ErrorBody::new(ErrorCode::Unknown))),
+            failed
+        );
+        let version = ErrorBody {
+            proto: Some(proto::PROTO),
+            ..ErrorBody::new(ErrorCode::UnsupportedVersion)
+        };
+        assert_eq!(line(&about, Err(version)), failed);
+        let huge = serde_json::json!({ "x": "y".repeat(proto::MAX_FRAME) });
+        assert_eq!(line(&about, Ok(huge)), failed);
+        // A publish names what it made only when it is told so.
+        let published = || Ok(serde_json::json!({"a": A, "relays": 3}));
+        assert_eq!(
+            change_line("publish", String::new(), &reply_to(9, published())),
+            format!("control: publish {A}: ok")
+        );
+        assert_eq!(
+            change_line(
+                "publish",
+                String::new(),
+                &reply_to(9, Err(ErrorBody::new(ErrorCode::Unavailable)))
+            ),
+            "control: publish: not available now"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hello_too_large_to_send_greets_nobody() {
+        let path = scratch("huge-hello").join("ctl").join("control.sock");
+        let fake = Fake {
+            huge_hello: true,
+            ..Fake::default()
+        };
+        let node = start_with(Listener::bind(options(&path)).unwrap(), fake);
+        let mut c = Client::connect(&path).await;
+        assert_eq!(c.code(1, &hello()).await, ErrorCode::Internal);
+        // Told the node failed, the client is not greeted: the next request is refused
+        // as one before `hello`, and never reaches the node.
+        assert_eq!(c.code(2, &Call::Status).await, ErrorCode::BadRequest);
+        assert!(node.handler.calls.lock().unwrap().is_empty());
+        node.stop.send_replace(true);
+        node.task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_second_node_refused_leaves_the_directory_as_it_was() {
+        let dir = scratch("second").join("ctl");
+        let path = dir.join("control.sock");
+        let g = rustix::process::getegid().as_raw();
+        let first = Listener::bind(options(&path)).unwrap();
+        assert_eq!((mode(&dir), gid(&dir)), (0o700, g));
+        // A second start that would open the directory to a group: refused by the lock,
+        // before it changed anything.
+        let mut grouped = options(&path);
+        grouped.group = Some(g);
+        let e = Listener::bind(grouped.clone()).unwrap_err().to_string();
+        assert!(e.contains("another node holds this control socket"), "{e}");
+        assert_eq!((mode(&dir), gid(&dir)), (0o700, g));
+        // The first starts again as it was.
+        drop(first);
+        drop(Listener::bind(options(&path)).unwrap());
+        // Once it has the lock, the second opens the directory to its group.
+        drop(Listener::bind(grouped).unwrap());
+        assert_eq!((mode(&dir), gid(&dir)), (0o710, g));
+    }
+
+    #[tokio::test]
+    async fn the_socket_is_made_in_the_directory_held() {
+        let d = scratch("held");
+        let path = d.join("ctl");
+        let held = crate::private::dir(&path, "test directory", None).unwrap();
+        // The directory checked is moved away and another takes its path.
+        std::fs::rename(&path, d.join("moved")).unwrap();
+        crate::private::dir(&path, "test directory", None).unwrap();
+        let at = held_path(&held, OsStr::new("control.sock")).unwrap();
+        let _bound = UnixListener::bind(&at).unwrap();
+        let made = std::fs::symlink_metadata(d.join("moved").join("control.sock")).unwrap();
+        assert!(made.file_type().is_socket());
+        assert!(std::fs::symlink_metadata(path.join("control.sock")).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_socket_something_still_listens_on_is_never_removed() {
+        use std::os::unix::net::{UnixDatagram, UnixListener as Plain, UnixStream as PlainStream};
+        let dir = scratch("live").join("ctl");
+        let path = dir.join("control.sock");
+        crate::private::dir(&dir, "test directory", None).unwrap();
+        // A listener that takes no lock, and a datagram socket: both still bound.
+        let live = Plain::bind(&path).unwrap();
+        let e = Listener::bind(options(&path)).unwrap_err().to_string();
+        assert!(e.contains("may still be in use"), "{e}");
+        // It keeps its name, and still answers there.
+        PlainStream::connect(&path).unwrap();
+        drop(live);
+        std::fs::remove_file(&path).unwrap();
+        let live = UnixDatagram::bind(&path).unwrap();
+        let e = Listener::bind(options(&path)).unwrap_err().to_string();
+        assert!(e.contains("may still be in use"), "{e}");
+        assert!(path.exists());
+        // Once nothing is bound to it, it is a dead node's, and replaced.
+        drop(live);
+        let node = start(Listener::bind(options(&path)).unwrap());
+        Client::greeted(&path).await;
+        node.stop.send_replace(true);
+        node.task.await.unwrap();
     }
 }

@@ -92,6 +92,31 @@ pub mod setting {
     pub const SEEDING: &str = "seeding";
 }
 
+/// Every name an error's `field` may carry (§3): the parameters of the methods, and the
+/// settings. A node sends no other.
+pub const FIELDS: &[&str] = &[
+    "proto",
+    "client",
+    "rev",
+    "cursor",
+    "a",
+    "delete_files",
+    "npub",
+    "namespace",
+    "settings",
+    "attempt",
+    "package",
+    "key",
+    "title",
+    "description",
+    "alt",
+    "tags",
+    setting::RELAYS,
+    setting::IROH_RELAYS,
+    setting::CAP_BYTES,
+    setting::SEEDING,
+];
+
 // ---------------------------------------------------------------------------------------
 // Framing
 // ---------------------------------------------------------------------------------------
@@ -697,10 +722,17 @@ impl Call {
         params_of::<NoParams>(params).map(|_| call)
     }
 
-    /// The length limits of [`limit`]. A client may run this before it sends.
+    /// The length limits of [`limit`], and no key in a `hello`'s client name. A client may
+    /// run this before it sends.
     pub fn check(&self) -> Result<(), ErrorBody> {
         match self {
-            Self::Hello(p) => chars("client", &p.client, 0, limit::CLIENT),
+            Self::Hello(p) => {
+                chars("client", &p.client, 0, limit::CLIENT)?;
+                if holds_key(&p.client) {
+                    return Err(ErrorBody::about(ErrorCode::Invalid, "client"));
+                }
+                Ok(())
+            }
             Self::Sources(p)
             | Self::Routes(p)
             | Self::Add(p)
@@ -727,6 +759,16 @@ impl Call {
             }
         }
     }
+}
+
+/// Whether `s` holds what may be a secret key: an nsec, or 64 hex digits in a row, as a key
+/// file holds one. A name that does is refused, so a key pasted there never reaches a log.
+fn holds_key(s: &str) -> bool {
+    let run = s.bytes().fold((0usize, 0usize), |(longest, now), b| {
+        let now = if b.is_ascii_hexdigit() { now + 1 } else { 0 };
+        (longest.max(now), now)
+    });
+    s.to_ascii_lowercase().contains("nsec1") || run.0 >= 64
 }
 
 /// A `publish` attempt: 16 bytes in lowercase hex, one spelling of each.
@@ -1593,6 +1635,63 @@ mod tests {
             assert_eq!(e.code, r.code, "{}", r.name);
             assert_eq!(e.field, r.field, "{}", r.name);
             assert_eq!(e.message, r.code.text(), "{}", r.name);
+        }
+    }
+
+    #[test]
+    fn fields_are_the_parameters_and_settings_the_requests_carry() {
+        let v = vectors();
+        let mut names = std::collections::BTreeSet::new();
+        for r in &v.requests {
+            let Some(Value::Object(params)) = r.json.get("params") else {
+                continue;
+            };
+            for (name, value) in params {
+                names.insert(name.as_str());
+                // The settings `settings.set` carries are named as fields too.
+                if name == "settings"
+                    && let Value::Object(settings) = value
+                {
+                    names.extend(settings.keys().map(String::as_str));
+                }
+            }
+        }
+        let fields: std::collections::BTreeSet<&str> = FIELDS.iter().copied().collect();
+        assert_eq!(names, fields);
+        for r in &v.refused {
+            if let Some(field) = &r.field {
+                assert!(FIELDS.contains(&field.as_str()), "{}: {field}", r.name);
+            }
+        }
+    }
+
+    #[test]
+    fn a_client_name_that_holds_a_key_is_refused() {
+        let hello = |client: String| {
+            Call::Hello(Hello {
+                proto: PROTO,
+                client,
+            })
+        };
+        for client in [
+            format!("nsec1{}", "q".repeat(58)),
+            format!("NSEC1{}", "Q".repeat(58)),
+            format!("x {}", "7F".repeat(32)),
+            "ab".repeat(32),
+        ] {
+            let e = hello(client.clone()).check().expect_err(&client);
+            assert_eq!(
+                (e.code, e.field.as_deref()),
+                (ErrorCode::Invalid, Some("client"))
+            );
+        }
+        for client in [
+            String::new(),
+            "nutflix-manager/0.1.0".to_owned(),
+            "ab".repeat(31) + "a",
+            format!("{} {}", "ab".repeat(15), "ab".repeat(16)),
+        ] {
+            assert!(hello(client.clone()).check().is_ok(), "{client}");
         }
     }
 

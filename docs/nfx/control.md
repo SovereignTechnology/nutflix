@@ -22,9 +22,17 @@ Status: **design**. Nothing here is built yet; the types will live in
   then refuses a directory that grants anything to other, write to the group, or anything
   to another group. A non-root uid allowed without `--control-group` could not reach the
   socket at all, so the node refuses to start with that combination.
-- The node takes an exclusive lock on `control.lock` in that directory, then removes any
-  old socket file and binds. A second node on the same directory fails to take the lock
-  and stops; it never removes the first one's socket.
+- The node checks the directory, then takes an exclusive lock on `control.lock` in it.
+  Only with the lock held does it open the directory to the `--control-group` group. It
+  then removes an old socket file, and binds. A second node on the same directory fails to
+  take the lock and stops; it never removes the first one's socket or changes the
+  directory.
+- An old socket file is removed only when it belongs to the node's user and nothing is
+  bound to it any more. One that a program still listens on (a program that takes no
+  lock) is left in place, and the node refuses to start.
+- The node binds in the directory it checked, through that directory's descriptor
+  (`/proc/self/fd`), so a directory put at the same path since is never used. Without
+  `/proc` mounted it refuses to start the socket.
 - On each connection the node reads the peer's credentials. The peer's uid must be the
   node's own, or one named by `--control-allow-uid <uid>` (for a node that runs as a
   service account). Any other peer, a member of the group among them, is closed without
@@ -78,8 +86,9 @@ OpenSSH sets the socket's mode, not the directory's.
   does not know as "unknown". This is what lets an older window manage a newer node.
 - The first request on a connection must be `hello`. Anything else: `bad_request`.
 - An error is `{"code": …, "message": …}`. `message` is fixed text chosen by the node.
-  `field`, when present, names the parameter or setting the error is about. Neither ever
-  repeats a value the client sent.
+  `field`, when present, names the parameter or setting the error is about: one of the
+  parameter names of §4 or a setting of §4.5, never any other text. Neither ever repeats a
+  value the client sent.
 
 ### Error codes
 
@@ -112,7 +121,12 @@ there is one. Never a key, never a peer's address, never a path.
 {"proto": 1, "client": "nutflix-manager/0.1.0"}
 ```
 
-`client` is at most 64 characters and is only written to the log.
+`client` is at most 64 characters and is only written to the log, and only when it has
+the form `name` or `name/version`: a name of 1 to 32 characters of `a-z`, `0-9` and `-`
+that starts with a letter, and a version of 1 to 24 characters of `a-z`, `0-9`, `.`, `+`
+and `-`. Any other name is not written. A `client` that holds an nsec (the text `nsec1`, in
+either case), or 64 hex digits in a row as a key file holds a secret key, is refused:
+`invalid`, field `client`.
 
 ```json
 {"proto": 1, "version": "0.2.0", "node": "<64 hex>", "caps": ["library", "lookup", "publish", "settings", "shutdown"],
