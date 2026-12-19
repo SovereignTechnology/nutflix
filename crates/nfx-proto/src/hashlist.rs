@@ -11,6 +11,12 @@ use crate::{Error, Result, sha256};
 
 /// Rendition id reserved for the metadata collection (NFX-03 §4, NFX-06 §2).
 pub const RESERVED_RENDITION_ID: &str = "meta";
+/// The most renditions a hash list has (NFX-05 §2): what a file channel's `have` can name
+/// (NFX-10 §6.10) and a page probes.
+pub const MAX_RENDITIONS: usize = 32;
+/// The largest hash list, in bytes (NFX-05 §2): a packager writes none longer, and every
+/// reader, origin or peer alike, reads at most this much of one.
+pub const MAX_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -56,8 +62,16 @@ pub struct HashList {
 
 impl HashList {
     /// Verify hash-list `bytes` against a manifest's `root`, address and `segs`.
-    /// `root` commits to the exact bytes, so the hash is checked before anything is parsed.
+    /// `root` commits to the exact bytes, so the hash is checked before anything is parsed, and
+    /// the length before that: a hash list longer than [`MAX_BYTES`] is no valid one, whatever it
+    /// hashes to (NFX-05 §2), as no reader would take it from a peer or an origin.
     pub fn verify(bytes: &[u8], root: &[u8; 32], video: &VideoAddr, segs: u64) -> Result<Self> {
+        if bytes.len() > MAX_BYTES {
+            return Err(bad(&format!(
+                "{} bytes, over NFX-05's {MAX_BYTES}",
+                bytes.len()
+            )));
+        }
         if sha256(bytes) != *root {
             return Err(bad("sha256(bytes) does not equal the manifest root"));
         }
@@ -103,6 +117,12 @@ impl HashList {
         }
         if self.renditions.is_empty() {
             return Err(bad("`renditions` is empty"));
+        }
+        if self.renditions.len() > MAX_RENDITIONS {
+            return Err(bad(&format!(
+                "more than {MAX_RENDITIONS} renditions ({})",
+                self.renditions.len()
+            )));
         }
         let mut ids = BTreeSet::new();
         let mut playlist_names = BTreeSet::new();
@@ -268,4 +288,47 @@ fn tag_uris(line: &str) -> Result<Vec<&str>> {
         };
     }
     Ok(uris)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn a_hash_list_is_at_most_16_mib() {
+        // NFX-05 §2: a valid hash list padded with JSON whitespace to exactly 16 MiB verifies;
+        // one byte more is refused before it is hashed, though its root matches.
+        let video = VideoAddr::parse("nfx:mainnet:1:salt-flats-dusk").unwrap();
+        let sha = "ab".repeat(32);
+        let list = HashList {
+            v: 1,
+            video: video.to_string(),
+            files: vec![FileEntry {
+                name: "p.m3u8".into(),
+                role: Role::Playlist,
+                sha256: sha,
+                size: 1,
+                dur_ms: None,
+            }],
+            renditions: vec![Rendition {
+                id: "720p".into(),
+                playlist: "p.m3u8".into(),
+                bandwidth: 1,
+                codecs: None,
+                resolution: None,
+            }],
+        };
+        let mut bytes = list.render();
+        bytes.resize(MAX_BYTES, b' ');
+        assert_eq!(
+            HashList::verify(&bytes, &sha256(&bytes), &video, 1).unwrap(),
+            list,
+            "16 MiB exactly"
+        );
+        bytes.push(b' ');
+        let e = HashList::verify(&bytes, &sha256(&bytes), &video, 1).unwrap_err();
+        assert!(e.to_string().contains("over NFX-05"), "{e}");
+    }
 }

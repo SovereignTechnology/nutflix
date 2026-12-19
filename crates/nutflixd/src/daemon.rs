@@ -48,7 +48,7 @@ use iroh::RelayUrl;
 use nfx_node::bridge::{Bridge, BridgeConfig, MAX_PEERS_LIMIT, dialable};
 use nfx_node::gossip::{Announcer, Listener, envelope_wire};
 use nfx_node::lookup::Answerer;
-use nfx_node::mesh::{Mesh, MeshConfig, MeshStatus};
+use nfx_node::mesh::{self, Mesh, MeshConfig, MeshStatus};
 use nfx_node::node::{Node, NodeConfig};
 use nfx_node::nostr::{BEACON_TTL, ManifestQuery, Relays, sign_beacon};
 use nfx_node::origin::{Origin, SwarmPull, serve};
@@ -67,9 +67,10 @@ use nfx_proto::hashlist::HashList;
 use nfx_proto::manifest::Manifest;
 use nfx_proto::namespace::Namespace;
 use nostr_sdk::prelude::Keys;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
+use crate::web_swarms::WebSwarms;
 use crate::{Error, Result};
 
 /// How often a missing manifest or an unfetched video is retried.
@@ -333,16 +334,20 @@ pub struct Daemon {
     shared: Arc<Shared>,
     /// This node's own beacons are never learned as sources.
     own: Option<String>,
-    tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// The tasks [`Daemon::shutdown`] stops: `None` once it has started, and then nothing more is
+    /// spawned ([`Daemon::spawn`]). A video's own tasks are its life's ([`Life`]).
+    tasks: Mutex<Option<Vec<JoinHandle<()>>>>,
     /// Addresses whose beacons are learned from: a beacon for one not here is ignored, so
     /// that a released video learns nothing more.
     watching: Arc<Mutex<BTreeSet<String>>>,
-    /// Addresses being fetched, seeded or served.
-    handled: Mutex<BTreeSet<String>>,
+    /// Addresses being fetched, seeded or served. A plain watch's admission notes its own, after
+    /// its caller may have given up ([`Daemon::watch`]).
+    handled: Arc<Mutex<BTreeSet<String>>>,
     /// Each video's life here ([`Life`]). Locked before `watching`, `handled` and `state`.
-    lives: Mutex<Lives>,
+    lives: Arc<Mutex<Lives>>,
     /// Held while a root is let go ([`Daemon::release`]) and while a watch or a keep takes
-    /// one up, so that one never undoes the other halfway.
+    /// one up, so that one never undoes the other halfway. Taken before
+    /// [`Shared::admissions`].
     letting_go: tokio::sync::Mutex<()>,
     seed_watched: bool,
     keep_on_request: bool,
@@ -414,14 +419,34 @@ impl Lives {
     /// Whether a live video holds the revision whose hash list is `root`: one watched or kept
     /// at it, or one whose last resolved manifest (`manifests`) has it.
     fn hold(&self, root: &str, manifests: &BTreeMap<String, Verified<Manifest>>) -> bool {
-        self.videos.iter().any(|(a, life)| {
-            life.watched.as_ref().is_some_and(|m| m.root_hex() == root)
-                || life
-                    .kept
-                    .as_ref()
-                    .is_some_and(|k| k.root.as_deref() == Some(root))
-                || manifests.get(a).is_some_and(|m| m.root_hex() == root)
-        })
+        self.videos
+            .iter()
+            .any(|(a, life)| life.holds(a, root, manifests))
+    }
+
+    /// Whether `a`'s life, if it has one, holds the revision `root`, as [`Lives::hold`] says.
+    fn holds_for(
+        &self,
+        a: &str,
+        root: &str,
+        manifests: &BTreeMap<String, Verified<Manifest>>,
+    ) -> bool {
+        self.videos
+            .get(a)
+            .is_some_and(|life| life.holds(a, root, manifests))
+    }
+}
+
+impl Life {
+    /// Whether this life, `a`'s, holds the revision whose hash list is `root`: it watched or
+    /// keeps it, or `a`'s last resolved manifest (`manifests`) has it.
+    fn holds(&self, a: &str, root: &str, manifests: &BTreeMap<String, Verified<Manifest>>) -> bool {
+        self.watched.as_ref().is_some_and(|m| m.root_hex() == root)
+            || self
+                .kept
+                .as_ref()
+                .is_some_and(|k| k.root.as_deref() == Some(root))
+            || manifests.get(a).is_some_and(|m| m.root_hex() == root)
     }
 }
 
@@ -478,8 +503,10 @@ struct Shared {
     tracker_public_url: Option<String>,
     /// The STUN address announced as a `stun` beacon endpoint.
     stun_public: Option<SocketAddr>,
-    /// Renditions the bridge serves, by `a` tag, for the `webrtc` beacon endpoint.
-    bridged: Mutex<BTreeMap<String, Vec<String>>>,
+    /// The tracker's swarms and the bridge's, by revision: what each revision registered, and
+    /// what its deletion withdraws. The renditions the bridge joined for a revision are its
+    /// `webrtc` beacon endpoint's.
+    web: WebSwarms,
     /// The only renditions held, by `a` tag ([`Config::renditions`]).
     renditions: BTreeMap<String, Vec<String>>,
     /// The only revision held, by `a` tag ([`Config::revisions`]).
@@ -492,6 +519,76 @@ struct Shared {
     /// Why seeding waits for an iroh relay ([`come_online`]); `None` once one is reached,
     /// after [`RELAY_WAIT`], or when there is nothing to wait for.
     relay_wait: watch::Receiver<Option<String>>,
+    /// By address, what checks its deletions for the mesh ([`Shared::keep_withdrawing`]): one
+    /// check per address.
+    deletion_checks: Mutex<BTreeMap<String, Checker>>,
+    /// Held (read) by each admission to the mesh, the tracker and the bridge while it runs
+    /// ([`Shared::admit_swarms`]), and (write) while a release stops a video's tasks and lets go
+    /// of its swarms ([`Daemon::release`]): a task is never stopped halfway through an
+    /// admission, which would leave a registration half made, and what was admitted goes.
+    admissions: tokio::sync::RwLock<()>,
+    /// The revisions a withdrawal left the tracker holding a swarm for that it did not hold for
+    /// them before ([`WebSwarms::withdraw`]): [`Shared::check_kept`] checks their deletions.
+    kept: mpsc::UnboundedSender<Manifest>,
+    /// By address, how many deletion checks ([`Shared::keep_withdrawing`]) have started and how
+    /// many have ended, however (aborted included): what a test waits on, where whether one is
+    /// noted in `deletion_checks` cannot tell one that has not started from one that has ended.
+    #[cfg(test)]
+    check_runs: Arc<Mutex<BTreeMap<String, (u32, u32)>>>,
+}
+
+/// One deletion check running, counted in [`Shared::check_runs`]: started when made, ended when
+/// dropped.
+#[cfg(test)]
+struct CheckRun(Arc<Mutex<BTreeMap<String, (u32, u32)>>>, String);
+
+#[cfg(test)]
+impl CheckRun {
+    fn start(runs: &Arc<Mutex<BTreeMap<String, (u32, u32)>>>, a: &str) -> Self {
+        runs.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(a.to_owned())
+            .or_default()
+            .0 += 1;
+        Self(runs.clone(), a.to_owned())
+    }
+}
+
+#[cfg(test)]
+impl Drop for CheckRun {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(self.1.clone())
+            .or_default()
+            .1 += 1;
+    }
+}
+
+/// What checks an address's deletions ([`Shared::keep_withdrawing`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Checker {
+    /// Its seed, fetch or pull task, from when that task's own check starts, for as long as the
+    /// daemon runs.
+    Task,
+    /// A watch that admitted a revision of it to the mesh or the embedded tracker with no such
+    /// check running (no seed, fetch or pull task for it, `seed_watched` off, or no key; or one
+    /// not checking yet), whether or not the watch's caller still waited; or a withdrawal of
+    /// another revision that left the tracker holding a swarm for one of it ([`Shared::check_kept`]):
+    /// until neither serves a revision of it, or that task's check starts.
+    Watch,
+}
+
+/// What an admission did with a revision ([`Shared::admit_swarms`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Admission {
+    /// No deletion had withdrawn it: admitted wherever there was room for it (none at all on a
+    /// full tracker, or with every mesh room refused).
+    Admitted,
+    /// A deletion had withdrawn it already (NFX-02 §6), as when a watch resolved it before the
+    /// deletion and admits it after: the tracker, the bridge or the mesh refused it.
+    Withdrawn,
 }
 
 /// Aborts its task when dropped (a loop's helper dies with the loop).
@@ -500,6 +597,32 @@ struct AbortOnDrop(JoinHandle<()>);
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();
+    }
+}
+
+/// The tasks [`Daemon::start`] spawns, aborted if it fails at a later step: a dropped
+/// `JoinHandle` does not stop its task, and these hold what the start made (the shared state, a
+/// bridge, listening sockets). Once it succeeds they are the daemon's ([`StartTasks::started`]),
+/// which [`Daemon::shutdown`] stops. [`AbortOnDrop`] each, but for the hand-over.
+#[derive(Default)]
+struct StartTasks(Vec<JoinHandle<()>>);
+
+impl StartTasks {
+    fn push(&mut self, task: JoinHandle<()>) {
+        self.0.push(task);
+    }
+
+    /// The start succeeded: its tasks, no longer aborted here.
+    fn started(mut self) -> Vec<JoinHandle<()>> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl Drop for StartTasks {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
     }
 }
 
@@ -563,61 +686,252 @@ async fn gossip_send(
     }
 }
 
+/// Whether a deletion dated `deleted_at` withdraws more than a deletion check already did, the
+/// latest it applied dated `cutoff`: any, the first (`None`), one dated 0 included; then only a
+/// later one (NFX-02 §6: a deletion withdraws the revisions up to its own `created_at`).
+fn later(deleted_at: u64, cutoff: Option<u64>) -> bool {
+    cutoff.is_none_or(|c| deleted_at > c)
+}
+
 impl Shared {
     /// Open `manifest`'s browser-mesh swarms on the embedded tracker, from its hash list in
     /// the store (verified against the manifest again here). The tracker admits every
     /// rendition's swarm (NFX-10 §1: those of a hash list it holds); with a bridge, it also
-    /// joins those of the renditions held (`only`; every one when `None`).
-    async fn admit_swarms(&self, manifest: &Verified<Manifest>, only: Option<&[String]>) {
+    /// joins those of the renditions held (`only`; every one when `None`). Like the mesh, neither
+    /// takes a revision a deletion already withdrew ([`WebSwarms::admit`]): then it says so.
+    async fn admit_swarms(
+        &self,
+        manifest: &Verified<Manifest>,
+        only: Option<&[String]>,
+    ) -> Admission {
         if self.tracker.is_none() && self.mesh.is_none() {
-            return;
+            return Admission::Admitted;
         }
+        let _admitting = self.admissions.read().await;
         let Ok(bytes) = self.store.get(&manifest.root_hex()) else {
-            return;
+            return Admission::Admitted;
         };
         let Ok(list) = HashList::verify_for(&bytes, manifest) else {
-            return;
+            return Admission::Admitted;
         };
+        let mut withdrawn = false;
         if let Some(tracker) = &self.tracker {
-            let _ = tracker.admit(&list);
-            if let Some(bridge) = &self.bridge
-                && let Ok(renditions) = bridge.serve(&list, &*self.store, only).await
-            {
-                self.bridged
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(manifest.a_tag(), renditions);
-            }
+            let bridge = self.bridge.as_deref();
+            withdrawn |= !self
+                .web
+                .admit(tracker, bridge, &*self.store, manifest, &list, only)
+                .await;
         }
         // The mesh joins the rooms of the renditions held, as the bridge their swarms, and
-        // counts the STUN servers the video's beacons name (NFX-10 §1).
+        // counts the STUN servers the video's beacons name (NFX-10 §1). Beside a stream room
+        // of the video, it serves the start-up files in its video room and on its file
+        // channels (§§6.9-6.10), so a page can start with no origin: the whole hash list, so
+        // its root verifies, but a `have` names only the renditions it serves in a stream room.
+        // The mesh decides that as it takes the rooms: with every one refused, no files.
         if let Some(mesh) = &self.mesh {
-            let _ = mesh.serve(&list, &*self.store, only).await;
+            match mesh.admit(manifest, &list, &*self.store, only).await {
+                Ok(mesh::Admitted::Withdrawn) => withdrawn = true,
+                // Rooms with no files: a deletion withdrew its files alone, which only
+                // `Mesh::forget_files` does and nutflixd never asks for (a deletion here withdraws
+                // the rooms with the files, `forget_swarms`). Its stream rooms are served, so it
+                // is admitted, as a revision whose rooms the mesh refused is.
+                Ok(
+                    mesh::Admitted::Rooms
+                    | mesh::Admitted::RoomsWithoutFiles
+                    | mesh::Admitted::NoRoom,
+                )
+                | Err(_) => {}
+            }
             let _ = mesh.stun_from_beacons_of(&manifest.a_tag()).await;
+        }
+        if withdrawn {
+            Admission::Withdrawn
+        } else {
+            Admission::Admitted
         }
     }
 
-    /// Close them again (the creator deleted the video, NFX-02 §6).
-    async fn forget_swarms(&self, manifest: &Verified<Manifest>) {
-        let Ok(bytes) = self.store.get(&manifest.root_hex()) else {
-            return;
-        };
-        let Ok(list) = HashList::verify_for(&bytes, manifest) else {
-            return;
-        };
+    /// Leave the swarms of the revisions of manifest address `a` whose hash list is `root`
+    /// (every one of the address when `None`): the node let go of them ([`Daemon::release`]),
+    /// for no deletion. The mesh leaves their rooms and stops serving their start-up files, and
+    /// the tracker and the bridge their swarms, as for the revisions a deletion withdrew
+    /// ([`Shared::forget_swarms`]); but nothing is noted against them, so a later watch admits
+    /// them again. A swarm another revision still names stays, for that one. Only with
+    /// [`Shared::admissions`] held (write): no admission is under way.
+    async fn release_swarms(&self, a: &str, root: Option<&str>) {
         if let Some(mesh) = &self.mesh {
-            let _ = mesh.forget(&list).await;
+            let _ = mesh.release(a, root).await;
         }
         if let Some(tracker) = &self.tracker {
-            if let Some(bridge) = &self.bridge {
-                let _ = bridge.forget(&list).await;
-                self.bridged
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .remove(&manifest.a_tag());
+            let bridge = self.bridge.as_deref();
+            let kept_for = self
+                .web
+                .release(tracker, bridge, &*self.store, a, root)
+                .await;
+            for m in kept_for {
+                let _ = self.kept.send(m);
             }
-            let _ = tracker.forget(&list);
         }
+    }
+
+    /// Close them again: the creator of manifest address `a` deleted its revisions with a
+    /// deletion dated `deleted_at` (NFX-02 §6). The mesh withdraws every revision at `a` dated
+    /// then or before, whichever task or watch served it, and never one dated after: `deleted_at`
+    /// is the deletion's own date, whichever revision's check found it. It serves none of them
+    /// again (one resolved before the deletion and admitted after it included), and needs no hash
+    /// list for it: their rooms and files go even when the list can no longer be read or
+    /// verified, and in one step, so no request is answered from the files without the segments
+    /// or the segments without the files. The tracker and the bridge withdraw the same revisions,
+    /// up to the same date, the same way: a swarm goes once no revision left registered it
+    /// ([`WebSwarms::withdraw`]).
+    ///
+    /// A swarm a withdrawn revision held that a revision left still names stays open for that one
+    /// (NFX-10 §1), though the tracker was full at its admission: from then on it is served, and
+    /// its deletions are checked ([`Shared::check_kept`]).
+    async fn forget_swarms(&self, a: &str, deleted_at: u64) {
+        if let Some(mesh) = &self.mesh {
+            let _ = mesh.forget(a, deleted_at).await;
+        }
+        if let Some(tracker) = &self.tracker {
+            let bridge = self.bridge.as_deref();
+            let kept_for = self
+                .web
+                .withdraw(tracker, bridge, &*self.store, a, deleted_at)
+                .await;
+            for m in kept_for {
+                let _ = self.kept.send(m);
+            }
+        }
+    }
+
+    /// Check the deletions of each revision a withdrawal left the tracker holding a swarm for that
+    /// it did not hold for it before ([`Shared::forget_swarms`]), as a watch's own check does
+    /// ([`Checker::Watch`]): unless something checks its address already. Its check may have ended
+    /// while nothing of it was served (a full tracker at its admission, and no bridge or mesh).
+    /// The checks end with this task, which [`Daemon::shutdown`] stops.
+    async fn check_kept(self: Arc<Self>, mut kept: mpsc::UnboundedReceiver<Manifest>) {
+        let mut checks: Vec<AbortOnDrop> = Vec::new();
+        while let Some(m) = kept.recv().await {
+            checks.retain(|c| !c.0.is_finished());
+            if self.start_check(&m.a_tag(), Checker::Watch) {
+                let shared = self.clone();
+                checks.push(AbortOnDrop(tokio::spawn(async move {
+                    shared.keep_withdrawing(&m, None, Checker::Watch).await;
+                })));
+            }
+        }
+    }
+
+    /// Whether a revision of `a` (a manifest address) is served in the mesh, or on the embedded
+    /// tracker or the bridge: the tracker holds a swarm its admission admitted, or the bridge is in
+    /// a swarm for it ([`WebSwarms::serves`]). One the tracker was too full to admit, with no
+    /// bridge, is not served there, and keeps no watch's deletion check going.
+    async fn serves(&self, a: &str) -> bool {
+        if self.web.serves(a) {
+            return true;
+        }
+        match &self.mesh {
+            Some(mesh) => mesh.serves(a).await,
+            None => false,
+        }
+    }
+
+    /// A deletion dated `cutoff` (`Some`) withdrew `manifest` and every revision of its address up
+    /// to then (NFX-02 §6), and this video is announced no more. A revision published after it,
+    /// which a watch serves in the mesh or on the tracker, stays served until a later deletion
+    /// covers it, and nothing else checks for one: the address's task checks it
+    /// ([`Checker::Task`]), so a watch starts no check of its own. So the check goes on, asking the
+    /// relays only while a revision of the address is served ([`Shared::serves`]), and each later
+    /// deletion withdraws what it covers ([`Shared::withdraw_deleted`]). The task's check never
+    /// ends while the daemon runs: a watch may serve a later revision at any time.
+    ///
+    /// A watch's check ([`Checker::Watch`], [`Daemon::watch`], from no `cutoff`: the first
+    /// deletion counts, whatever its date) is the same, but it ends once no revision of the
+    /// address is served, and the next watch that admits one starts another; and it ends once the
+    /// address's task starts checking. With neither a mesh nor a tracker it does nothing.
+    async fn keep_withdrawing(&self, manifest: &Manifest, mut cutoff: Option<u64>, by: Checker) {
+        if !self.withdraws() {
+            return;
+        }
+        let a = manifest.a_tag();
+        #[cfg(test)]
+        let _run = CheckRun::start(&self.check_runs, &a);
+        let mut check = tokio::time::interval(self.deletion_check_every);
+        loop {
+            check.tick().await;
+            let served = self.serves(&a).await;
+            if by == Checker::Watch && !self.watch_check_goes_on(&a, served).await {
+                return;
+            }
+            if !served {
+                continue;
+            }
+            if let Some(deleted_at) = self.withdraw_deleted(manifest, cutoff).await {
+                cutoff = Some(deleted_at);
+            }
+        }
+    }
+
+    /// The latest deletion of `manifest`'s address on the relays (NFX-02 §6), when it is dated
+    /// after `cutoff`, the date up to which this node already withdrew the address's revisions
+    /// (whatever its date when `None`: none did yet, and one dated 0 counts too): what it
+    /// withdraws here goes ([`Shared::forget_swarms`]), and its date is returned. It is asked of
+    /// the address, whichever revision `manifest` is, and its own date is the cutoff: a check
+    /// started with one revision may find a revision served here that is older (a watch
+    /// resolved it before the deletion and admitted it after), and a deletion dated between the
+    /// two withdraws the older alone. Only an actual deletion counts: a relay that forgot the
+    /// manifest (a restart) is not one.
+    async fn withdraw_deleted(&self, manifest: &Manifest, cutoff: Option<u64>) -> Option<u64> {
+        let deleted_at = self
+            .relays
+            .latest_deletion(manifest, CONNECT_TIMEOUT)
+            .await
+            .ok()
+            .flatten()
+            .filter(|&at| later(at, cutoff))?;
+        self.forget_swarms(&manifest.a_tag(), deleted_at).await;
+        Some(deleted_at)
+    }
+
+    /// Whether a deletion withdraws anything here: the mesh's rooms and files, or the tracker's
+    /// swarms and the bridge's.
+    fn withdraws(&self) -> bool {
+        self.mesh.is_some() || self.tracker.is_some()
+    }
+
+    /// Whether a watch's check of `a`'s deletions goes on, `served` whether a revision of `a` is
+    /// served now ([`Shared::serves`]): not once `a`'s task checks them, nor once nothing of `a` is
+    /// served. Before it ends for the latter, it lets `a` go and looks once more: a watch that
+    /// admitted a revision meanwhile found `a` checked, and started no check.
+    async fn watch_check_goes_on(&self, a: &str, served: bool) -> bool {
+        {
+            let mut checks = self
+                .deletion_checks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if checks.get(a) != Some(&Checker::Watch) {
+                return false;
+            }
+            if served {
+                return true;
+            }
+            checks.remove(a);
+        }
+        self.serves(a).await && self.start_check(a, Checker::Watch)
+    }
+
+    /// Note that `by` checks `a`'s deletions: a task's check replaces a watch's (which ends at its
+    /// next look), and a watch's is noted only where nothing checks them. Whether it was noted.
+    fn start_check(&self, a: &str, by: Checker) -> bool {
+        let mut checks = self
+            .deletion_checks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if by == Checker::Watch && checks.contains_key(a) {
+            return false;
+        }
+        checks.insert(a.to_owned(), by);
+        true
     }
 
     /// The bootstrap for a video's swarm: configured peers plus known seeders' endpoints.
@@ -793,6 +1107,30 @@ impl Shared {
             .insert(a.to_owned(), s);
     }
 
+    /// A watch's admission found the revision it resolved withdrawn by a deletion (NFX-02 §6): a
+    /// video still [`VideoState::Fetching`] for it is [`VideoState::Deleted`] now. One further on
+    /// (served for another revision, seeded) stays as it is.
+    fn deleted_while_fetching(&self, a: &str) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(s) = state.get_mut(a)
+            && *s == VideoState::Fetching
+        {
+            *s = VideoState::Deleted;
+        }
+    }
+
+    /// A watch found `a`'s manifest: a video still [`VideoState::Resolving`] is
+    /// [`VideoState::Fetching`] now, waiting for a seeder or fetching. One further on (seeded,
+    /// served, withdrawn) stays as it is.
+    fn resolved(&self, a: &str) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(s) = state.get_mut(a)
+            && *s == VideoState::Resolving
+        {
+            *s = VideoState::Fetching;
+        }
+    }
+
     /// The current manifest at `a`, retried until a relay has it.
     async fn resolve(&self, a: &str) -> Result<Verified<Manifest>> {
         let (creator, video) = parse_a_tag(a)?;
@@ -897,12 +1235,19 @@ impl Shared {
         if let Some(origin) = &self.origin {
             origin.hold_renditions(manifest, held.as_deref()).await?;
         }
-        self.admit_swarms(manifest, held.as_deref()).await;
+        if self.admit_swarms(manifest, held.as_deref()).await == Admission::Withdrawn {
+            // A deletion withdrew this revision while it was fetched or held (NFX-02 §6): no
+            // beacon, gossip or lookup answer names it, as after one found while it was seeded.
+            self.share.forget(a);
+            drop(seeded);
+            self.withdrawn_at_admission(a, manifest).await;
+            return Ok(());
+        }
         self.set(a, VideoState::Seeding);
         // The video's gossip swarm, when on: announce into it, and learn from it.
         let secret = keys.secret_key().to_secret_bytes();
         let pubkey = keys.public_key().to_hex();
-        let (announcer, _learning) = match self.join_gossip(manifest).await {
+        let (announcer, learning) = match self.join_gossip(manifest).await {
             Some((announcer, mut listener)) => {
                 let (pull, own, manifest) = (self.pull.clone(), self.own.clone(), manifest.clone());
                 let learning = AbortOnDrop(tokio::spawn(async move {
@@ -914,13 +1259,16 @@ impl Shared {
             }
             None => (None, None),
         };
-        let _answering = Answering(self.lookup.clone(), a.to_owned());
+        let answering = Answering(self.lookup.clone(), a.to_owned());
         let mut announce = tokio::time::interval(Duration::from_secs(BEACON_TTL / 2));
         // When the newest public beacon was dated: no later than any beacon to come.
         let mut newest_public = unix_now();
         let mut gossip = tokio::time::interval(GOSSIP_EVERY);
         let mut check = tokio::time::interval(self.deletion_check_every);
-        loop {
+        self.start_check(a, Checker::Task);
+        // Up to when a deletion already withdrew the address's revisions here: none yet.
+        let mut cutoff = None;
+        let deleted_at = loop {
             tokio::select! {
                 _ = announce.tick() => {
                     // A refused or unreachable relay is retried at the next tick (beacons are
@@ -957,8 +1305,18 @@ impl Shared {
                 }
                 _ = check.tick() => {
                     // Only an actual deletion stops seeding: a relay that forgot the
-                    // manifest (a restart) is not one.
-                    if matches!(self.relays.deleted(manifest, CONNECT_TIMEOUT).await, Ok(true)) {
+                    // manifest (a restart) is not one. The address's latest says how far it
+                    // reaches: one older than this revision withdraws only older ones a watch
+                    // serves here, and this one is still seeded.
+                    if let Ok(Some(deleted_at)) =
+                        self.relays.latest_deletion(manifest, CONNECT_TIMEOUT).await
+                        && later(deleted_at, cutoff)
+                    {
+                        cutoff = Some(deleted_at);
+                        if deleted_at < manifest.created_at {
+                            self.forget_swarms(a, deleted_at).await;
+                            continue;
+                        }
                         if let Some(announcer) = &announcer {
                             let content = self.beacon(
                                 &seeded,
@@ -976,14 +1334,34 @@ impl Shared {
                             )
                             .await;
                         }
-                        self.forget_swarms(manifest).await;
+                        self.forget_swarms(a, deleted_at).await;
                         self.share.forget(a);
                         self.set(a, VideoState::Deleted);
-                        return Ok(());
+                        break deleted_at;
                     }
                 }
             }
-        }
+        };
+        // Seeding ends: no announcing, no gossip, no lookup answers, and its hash list is let go
+        // (the check needs only the manifest). A later revision a watch serves here is still
+        // withdrawn by the deletion that covers it.
+        drop((announcer, learning, answering, seeded));
+        self.keep_withdrawing(manifest, Some(deleted_at), Checker::Task)
+            .await;
+        Ok(())
+    }
+
+    /// A seed, fetch or pull task's revision of `a`, `manifest`, was refused at its admission: a
+    /// deletion had withdrawn it already (NFX-02 §6, [`Admission::Withdrawn`]). It is `Deleted`,
+    /// and never `Seeding` or `Serving`. The task checks the address's deletions on
+    /// ([`Checker::Task`]), from the date the tracker withdrew it up to when that is known, as it
+    /// does once it finds a deletion of a revision it served: a later revision a watch serves
+    /// here goes once a later deletion covers it.
+    async fn withdrawn_at_admission(&self, a: &str, manifest: &Manifest) {
+        self.set(a, VideoState::Deleted);
+        self.start_check(a, Checker::Task);
+        self.keep_withdrawing(manifest, self.web.withdrawn_up_to(a), Checker::Task)
+            .await;
     }
 
     /// This node's beacon for a seeded video, held in the renditions `held` names (every
@@ -1009,15 +1387,11 @@ impl Shared {
         }
         if let Some(url) = &self.tracker_public_url
             && self.bridge.as_ref().is_some_and(|b| b.is_running())
-            && let Some(renditions) = self
-                .bridged
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get(&manifest.a_tag())
+            && let Some(renditions) = self.web.bridged(manifest)
         {
             endpoints.push(Endpoint::Webrtc {
                 tracker_urls: vec![url.clone()],
-                renditions: renditions.clone(),
+                renditions,
             });
         }
         if let Some(addr) = self.stun_public {
@@ -1154,21 +1528,30 @@ impl Shared {
         {
             tokio::time::sleep(RETRY).await;
         }
-        self.admit_swarms(&manifest, held.as_deref()).await;
-        self.set(&a, VideoState::Serving);
-        // A deletion by its creator withdraws its mesh swarms too (NFX-02 §6).
-        let mut check = tokio::time::interval(self.deletion_check_every);
-        loop {
-            check.tick().await;
-            if matches!(
-                self.relays.deleted(&manifest, CONNECT_TIMEOUT).await,
-                Ok(true)
-            ) {
-                self.forget_swarms(&manifest).await;
-                self.set(&a, VideoState::Deleted);
-                return Ok(());
-            }
+        if self.admit_swarms(&manifest, held.as_deref()).await == Admission::Withdrawn {
+            self.withdrawn_at_admission(&a, &manifest).await;
+            return Ok(());
         }
+        self.set(&a, VideoState::Serving);
+        // A deletion by its creator withdraws its mesh swarms too (NFX-02 §6), and a later
+        // revision a watch serves here once a later deletion covers it. One older than this
+        // revision withdraws only older ones a watch serves here.
+        let mut check = tokio::time::interval(self.deletion_check_every);
+        self.start_check(&a, Checker::Task);
+        let mut cutoff = None;
+        let deleted_at = loop {
+            check.tick().await;
+            if let Some(deleted_at) = self.withdraw_deleted(&manifest, cutoff).await {
+                cutoff = Some(deleted_at);
+                if deleted_at >= manifest.created_at {
+                    break deleted_at;
+                }
+            }
+        };
+        self.set(&a, VideoState::Deleted);
+        self.keep_withdrawing(&manifest, Some(deleted_at), Checker::Task)
+            .await;
+        Ok(())
     }
 }
 
@@ -1364,7 +1747,7 @@ impl Daemon {
             }
         }
 
-        let mut tasks = Vec::new();
+        let mut tasks = StartTasks::default();
         // Bound now, so a taken port fails the start; served from the end of it.
         let stun_socket = match cfg.stun {
             None => None,
@@ -1573,6 +1956,7 @@ impl Daemon {
         };
 
         let state = Arc::new(Mutex::new(BTreeMap::new()));
+        let (kept_tx, kept_rx) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared {
             node: node.clone(),
             relays: relays.clone(),
@@ -1585,7 +1969,7 @@ impl Daemon {
             mesh,
             tracker_public_url: cfg.tracker_public_url.clone(),
             stun_public,
-            bridged: Mutex::new(BTreeMap::new()),
+            web: WebSwarms::default(),
             renditions: cfg.renditions.clone(),
             revisions: cfg.revisions.clone(),
             lookup: lookup.clone(),
@@ -1601,7 +1985,13 @@ impl Daemon {
             state: state.clone(),
             manifests: Mutex::new(BTreeMap::new()),
             relay_wait,
+            deletion_checks: Mutex::new(BTreeMap::new()),
+            admissions: tokio::sync::RwLock::new(()),
+            kept: kept_tx,
+            #[cfg(test)]
+            check_runs: Arc::default(),
         });
+        tasks.push(tokio::spawn(shared.clone().check_kept(kept_rx)));
 
         // Beacons for everything we fetch or pull feed the pull sources, while it is not
         // released ([`learn_watched`]).
@@ -1702,20 +2092,20 @@ impl Daemon {
             state,
             shared,
             own,
-            tasks: Mutex::new(tasks),
+            tasks: Mutex::new(Some(tasks.started())),
             watching,
             seed_watched: cfg.seed_watched,
             keep_on_request: cfg.keep_on_request,
-            lives: Mutex::new(lives),
+            lives: Arc::new(Mutex::new(lives)),
             letting_go: tokio::sync::Mutex::new(()),
-            handled: Mutex::new(
+            handled: Arc::new(Mutex::new(
                 cfg.seed
                     .iter()
                     .chain(&cfg.fetch)
                     .chain(&cfg.pull)
                     .cloned()
                     .collect(),
-            ),
+            )),
         })
     }
 
@@ -1729,6 +2119,20 @@ impl Daemon {
     #[must_use]
     pub fn origin(&self) -> Option<Arc<Origin>> {
         self.shared.origin.clone()
+    }
+
+    /// Run `task` until it ends or [`Daemon::shutdown`] stops it. Once shutdown has started, it is
+    /// dropped, never run: under the lock shutdown takes the tasks with, so it either stops a task
+    /// or none starts. Whether it runs.
+    fn spawn(&self, task: impl std::future::Future<Output = ()> + Send + 'static) -> bool {
+        let mut tasks = self.tasks.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(tasks) = tasks.as_mut() else {
+            return false;
+        };
+        // Every watch spawns one (its admission): those done are dropped, not kept for shutdown.
+        tasks.retain(|t| !t.is_finished());
+        tasks.push(tokio::spawn(task));
+        true
     }
 
     /// Run a task of the video `a`'s life `generation`: [`Daemon::release`] stops it, as
@@ -1753,9 +2157,14 @@ impl Daemon {
     /// With `seed_watched` (and a key) it is then fetched whole in the background and
     /// seeded, at once or, with `keep_on_request`, when [`Daemon::keep`] says so; otherwise
     /// it is only served here and never announced. Returns the manifest once the origin
-    /// holds it, or an error after `timeout`. Watching twice is harmless. A watch that a
-    /// [`Daemon::release`] of the video overtakes commits nothing: it lets go of what it held
-    /// and fails.
+    /// holds it and its swarms are admitted, or an error after `timeout`; an admission under
+    /// way then goes on, its deletions checked, until [`Daemon::shutdown`] (or a
+    /// [`Daemon::release`] withdraws what it admitted), and leaves the video's state as it would
+    /// have (a plain watch's video served). An error too when the revision it resolved turns out
+    /// withdrawn by a deletion by the time it is admitted (NFX-02 §6): nothing of it is served.
+    /// Once shutdown has started, nothing more is admitted. Watching twice is harmless. A watch
+    /// that a [`Daemon::release`] of the video overtakes commits nothing: it lets go of what it
+    /// held and fails.
     pub async fn watch(&self, a: &str, timeout: Duration) -> Result<Verified<Manifest>> {
         let origin = self
             .shared
@@ -1821,6 +2230,7 @@ impl Daemon {
         let shared = self.shared.clone();
         let hold = async {
             let manifest = shared.resolve(a).await?;
+            shared.resolved(a);
             let held = shared.held(a, &manifest, true).await?;
             while origin
                 .hold_renditions(&manifest, held.as_deref())
@@ -1829,7 +2239,6 @@ impl Daemon {
             {
                 tokio::time::sleep(RETRY).await;
             }
-            shared.admit_swarms(&manifest, held.as_deref()).await;
             Ok::<_, Error>((manifest, held))
         };
         // A release that ends this life meanwhile ends the hold too: with its beacon watch
@@ -1861,9 +2270,76 @@ impl Daemon {
                 }
             };
             if tokio::time::timeout_at(deadline, again).await.is_err() {
-                self.let_go(&root, Some(&manifest)).await?;
+                let _admissions = self.shared.admissions.write().await;
+                self.let_go(a, &root).await?;
                 return Err(late());
             }
+        }
+        // What it admits to the mesh or the tracker has its deletions checked (NFX-02 §6): by the
+        // address's seed, fetch or pull task once that task's check runs; until then, or with no
+        // such task, by a check of the admission's own (one per address). Admitting and starting
+        // that check are one task, which this caller's deadline does not cut short: what is
+        // admitted while the caller waits is checked though the caller gave up before it was done
+        // (a mesh queue that was full), and no registration is left half made. Shutdown stops that
+        // task, or, once it has started, none is spawned: nothing is admitted unchecked after it.
+        // It is the daemon's task, not the video's life's: a release waits for an admission under
+        // way ([`Shared::admissions`]) and then withdraws what it admitted, rather than cut it
+        // short, and the task notes nothing for a life a release ended.
+        //
+        // The task also ends what the watch began with the video's state, so it never stays
+        // `Fetching` once admission is done, whether or not this caller still waits: a revision a
+        // deletion had withdrawn already (NFX-02 §6; resolved before the deletion and admitted
+        // after it) is refused and shown deleted, and nothing of it is checked; a plain watch's
+        // video (no full fetch to follow) is served from here, by the first watch that admits one.
+        // The full fetch of `seed_watched` starts only for a caller still waiting (below).
+        let plain = !(self.seed_watched && shared.keys.is_some());
+        let (admitted, done) = tokio::sync::oneshot::channel();
+        let spawned = {
+            let (shared, manifest, a) = (shared.clone(), manifest.clone(), a.to_owned());
+            let (handled, lives, held) = (self.handled.clone(), self.lives.clone(), held.clone());
+            self.spawn(async move {
+                let admission = shared.admit_swarms(&manifest, held.as_deref()).await;
+                {
+                    let mut lives = lives.lock().unwrap_or_else(PoisonError::into_inner);
+                    if lives.current(&a, generation).is_some() {
+                        match admission {
+                            Admission::Withdrawn => shared.deleted_while_fetching(&a),
+                            Admission::Admitted => {
+                                let first = plain
+                                    && handled
+                                        .lock()
+                                        .unwrap_or_else(PoisonError::into_inner)
+                                        .insert(a.clone());
+                                if first {
+                                    shared.set(&a, VideoState::Serving);
+                                }
+                            }
+                        }
+                    }
+                }
+                let _ = admitted.send(admission);
+                if admission == Admission::Admitted
+                    && shared.withdraws()
+                    && shared.start_check(&a, Checker::Watch)
+                {
+                    shared
+                        .keep_withdrawing(&manifest, None, Checker::Watch)
+                        .await;
+                }
+            })
+        };
+        if !spawned {
+            return Err(shutting_down());
+        }
+        match tokio::time::timeout_at(deadline, done).await {
+            Ok(Ok(Admission::Admitted)) => {}
+            Ok(Ok(Admission::Withdrawn)) => {
+                return Err(Error::Config(format!(
+                    "{a}: deleted by its creator (its revision dated {} is withdrawn)",
+                    manifest.created_at
+                )));
+            }
+            _ => return Err(late()),
         }
         let committed = {
             let mut lives = self.lives.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1871,18 +2347,20 @@ impl Daemon {
                 None => false,
                 Some(life) => {
                     life.watched = Some(manifest.clone());
-                    // The first watch that plays starts the full fetch (or marks it served),
-                    // whichever watch that is.
-                    let first = self
-                        .handled
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .insert(a.to_owned());
-                    if first && life.kept.is_none() {
-                        if self.seed_watched && !self.keep_on_request && shared.keys.is_some() {
-                            life.kept = Some(self.keeping(a, manifest.clone(), held));
-                        } else {
-                            shared.set(a, VideoState::Serving);
+                    // The first watch that plays starts the full fetch (with `keep_on_request`,
+                    // only marks it served), whichever watch that is.
+                    if !plain {
+                        let first = self
+                            .handled
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .insert(a.to_owned());
+                        if first && life.kept.is_none() {
+                            if self.keep_on_request {
+                                shared.set(a, VideoState::Serving);
+                            } else {
+                                life.kept = Some(self.keeping(a, manifest.clone(), held));
+                            }
                         }
                     }
                     true
@@ -1894,7 +2372,8 @@ impl Daemon {
                 return Err(shutting_down());
             }
             self.forget_resolved(a);
-            self.let_go(&root, Some(&manifest)).await?;
+            let _admissions = self.shared.admissions.write().await;
+            self.let_go(a, &root).await?;
             return Err(released());
         }
         Ok(manifest)
@@ -1943,7 +2422,8 @@ impl Daemon {
     async fn overtaken(&self, a: &str) -> Result<()> {
         if let Some(manifest) = self.forget_resolved(a) {
             let _letting_go = self.letting_go.lock().await;
-            self.let_go(&manifest.root_hex(), Some(&manifest)).await?;
+            let _admissions = self.shared.admissions.write().await;
+            self.let_go(a, &manifest.root_hex()).await?;
         }
         Ok(())
     }
@@ -2022,10 +2502,12 @@ impl Daemon {
             life.kept.replace(self.keeping(a, manifest, held))
         };
         if let Some(old) = replaced {
+            // No admission of the old job's is cut short halfway.
+            let _admissions = self.shared.admissions.write().await;
             old.job.abort();
             let _ = old.job.await;
             if let Some(old_root) = old.root {
-                self.let_go(&old_root, None).await?;
+                self.let_go(a, &old_root).await?;
             }
         }
         Ok(true)
@@ -2034,12 +2516,13 @@ impl Daemon {
     /// Let go of the video `a`, whose hash list is `root`: its life here ends (a watch, keep
     /// or task it began commits nothing more; a later watch begins another), its fetch,
     /// seeding, beacon watch and swarm learner stop (no more beacons, lookup answers or
-    /// swarms for it), the seeders learned for it and its state are forgotten, the origin
-    /// serves it no more and pulls nothing more for it ([`Origin::release`]), and its
-    /// iroh-blobs tags are dropped ([`Node::unseed`]), so the next garbage collection frees
-    /// what no other video holds. So is any other revision this node held at `a`. A revision
-    /// another live video holds (another address whose hash list is the same) stays served
-    /// and seeded. Its files stay in the store: deleting them is the caller's, which knows
+    /// gossip for it), the seeders learned for it and its state are forgotten, the browser
+    /// mesh, the tracker and the bridge leave its swarms (an admission under way first ends;
+    /// nothing is noted against it, so a later watch admits it again), the origin serves it no
+    /// more and pulls nothing more for it ([`Origin::release`]), and its iroh-blobs tags are
+    /// dropped ([`Node::unseed`]), so the next garbage collection frees what no other video
+    /// holds. So is any other revision this node held at `a`. A revision another live video
+    /// holds (another address whose hash list is the same) stays served and seeded. Its files stay in the store: deleting them is the caller's, which knows
     /// what else it keeps, once this returns. An error when the tags could not be dropped:
     /// calling again retries. Releasing a video this node never had is harmless.
     pub async fn release(&self, a: &str, root: &str) -> Result<()> {
@@ -2058,6 +2541,10 @@ impl Daemon {
                 .remove(a);
             life
         };
+        let _letting_go = self.letting_go.lock().await;
+        // Its tasks stop between admissions, never halfway through one (a registration left
+        // half made would stay), and what was admitted goes below.
+        let _admissions = self.shared.admissions.write().await;
         let mut roots = BTreeSet::from([root.to_owned()]);
         let mut manifests = Vec::new();
         if let Some(life) = life {
@@ -2074,6 +2561,19 @@ impl Daemon {
             }
             manifests.extend(life.watched);
         }
+        {
+            // Its seed, fetch or pull task checked its deletions; that check stopped with it,
+            // and the next watch's admission checks them again. A watch's own check ends by
+            // itself once nothing of it is served.
+            let mut checks = self
+                .shared
+                .deletion_checks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if checks.get(a) == Some(&Checker::Task) {
+                checks.remove(a);
+            }
+        }
         self.shared.pull.forget_video(a);
         manifests.extend(
             self.shared
@@ -2087,36 +2587,50 @@ impl Daemon {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(a);
         roots.extend(manifests.iter().map(|m| m.root_hex()));
-        let _letting_go = self.letting_go.lock().await;
         let mut failed = None;
         for root in &roots {
-            let manifest = manifests.iter().find(|m| m.root_hex() == *root);
-            if let Err(e) = self.let_go(root, manifest).await {
+            if let Err(e) = self.let_go(a, root).await {
                 failed = failed.or(Some(e));
             }
+        }
+        // Every revision of it the browsers were offered, the roots above or not: unless a
+        // watch that began since holds it again.
+        let relived = self
+            .lives
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .videos
+            .contains_key(a);
+        if !relived {
+            self.shared.release_swarms(a, None).await;
         }
         failed.map_or(Ok(()), Err)
     }
 
-    /// Stop serving and seeding the revision whose hash list is `root` (its swarms too, when
-    /// its `manifest` is known), unless a live video holds it ([`Lives::hold`]). Only with
-    /// `letting_go` held: a watch or keep that takes the root up meanwhile waits for it, and
-    /// one that took it up before is seen holding it.
-    async fn let_go(&self, root: &str, manifest: Option<&Verified<Manifest>>) -> Result<()> {
-        let held = {
+    /// Stop serving and seeding the revision of `a` whose hash list is `root`, unless a live
+    /// video holds it: `a`'s browser swarms of it, unless `a`'s own life holds it
+    /// ([`Shared::release_swarms`]), and the origin's entry and the iroh-blobs tags, unless any
+    /// live video does ([`Lives::hold`]). Only with `letting_go` and [`Shared::admissions`]
+    /// held: a watch or keep that takes the root up meanwhile waits for it, one that took it up
+    /// before is seen holding it, and no admission is under way.
+    async fn let_go(&self, a: &str, root: &str) -> Result<()> {
+        let (own, any) = {
             let lives = self.lives.lock().unwrap_or_else(PoisonError::into_inner);
             let manifests = self
                 .shared
                 .manifests
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            lives.hold(root, &manifests)
+            (
+                lives.holds_for(a, root, &manifests),
+                lives.hold(root, &manifests),
+            )
         };
-        if held {
-            return Ok(());
+        if !own {
+            self.shared.release_swarms(a, Some(root)).await;
         }
-        if let Some(manifest) = manifest {
-            self.shared.forget_swarms(manifest).await;
+        if any {
+            return Ok(());
         }
         if let Some(origin) = &self.shared.origin {
             origin.release(root).await;
@@ -2140,6 +2654,20 @@ impl Daemon {
         self.shared.tracker.as_ref()
     }
 
+    /// The bridge, when there is one.
+    #[must_use]
+    pub fn bridge(&self) -> Option<&Arc<Bridge>> {
+        self.shared.bridge.as_ref()
+    }
+
+    /// The date up to which a deletion withdrew the revisions of manifest address `a` from the
+    /// embedded tracker and the bridge (NFX-02 §6), once a deletion check has found one: `None`
+    /// before that, and with no tracker.
+    #[must_use]
+    pub fn deleted_up_to(&self, a: &str) -> Option<u64> {
+        self.shared.web.withdrawn_up_to(a)
+    }
+
     #[must_use]
     pub fn node(&self) -> &Node {
         &self.node
@@ -2155,8 +2683,13 @@ impl Daemon {
     /// blobs store is released even while a pending call still holds this daemon, so a
     /// new daemon can open the same store at once.
     pub async fn shutdown(&self) {
-        let mut tasks =
-            std::mem::take(&mut *self.tasks.lock().unwrap_or_else(PoisonError::into_inner));
+        // Taken under the lock `spawn` holds: from here on, nothing more is spawned.
+        let mut tasks = self
+            .tasks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .unwrap_or_default();
         {
             // From here on no life begins and no task is added to one.
             let mut lives = self.lives.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2434,5 +2967,451 @@ async fn rate_seeders(
             };
             due.insert(namespace, tokio::time::Instant::now() + wait);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nfx_node::nostr::{sign_deletion, sign_manifest};
+
+    use super::*;
+    use crate::web_swarms::tests::revision;
+
+    async fn until(what: &str, ok: impl Fn() -> bool) {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !ok() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("never: {what}"));
+    }
+
+    /// A watch whose caller's deadline passes while it admits a revision (in production a full
+    /// mesh queue; here another admission or withdrawal holding the turn) leaves nothing served
+    /// unchecked (NFX-02 §6): the admission goes on, and a check of its own withdraws what it
+    /// admitted once the creator deletes the video. No seed, fetch or pull task checks it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_watch_whose_caller_gave_up_while_it_admitted_has_its_deletions_checked() {
+        let dir = std::env::temp_dir().join(format!("nutflixd-gave-up-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let creator = Keys::generate();
+        let now = unix_now();
+        let store = FsStore::open(dir.join("store")).unwrap();
+        let (m, _) = revision(
+            &store,
+            &creator.public_key().to_hex(),
+            now - 40,
+            &["720p", "360p"],
+            "a",
+        );
+        let daemon = Daemon::start(Config {
+            store: dir.join("store"),
+            namespaces: vec![m.addr.namespace().clone()],
+            internal_origin: true,
+            embed_relay: Some("127.0.0.1:0".parse().unwrap()),
+            embed_tracker: Some("127.0.0.1:0".parse().unwrap()),
+            deletion_check_every: Some(Duration::from_millis(500)),
+            ..Config::default()
+        })
+        .await
+        .unwrap();
+        let relays = Relays::connect(
+            std::slice::from_ref(daemon.relay_url.as_ref().unwrap()),
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+        let (ev, m) = sign_manifest(&creator, &m, now - 40).await.unwrap();
+        relays.publish(&ev).await.unwrap();
+        let a = m.a_tag();
+        let tracker = daemon.tracker().unwrap().clone();
+        let open = |id: &str| tracker.admits(&m.addr.web_tracker_infohash(id));
+
+        let turn = daemon.shared.web.hold_turn().await;
+        let gave_up = daemon.watch(&a, Duration::from_secs(5)).await;
+        assert!(gave_up.is_err(), "{gave_up:?}");
+        assert!(!open("720p") && !open("360p"), "not admitted yet");
+        assert_eq!(daemon.state().get(&a), Some(&VideoState::Fetching));
+        drop(turn);
+        until("the admission went on", || open("720p") && open("360p")).await;
+        // A plain watch's video is served once admitted, though its caller gave up: it is not
+        // left showing `Fetching`.
+        until("served, not fetching", || {
+            daemon.state().get(&a) == Some(&VideoState::Serving)
+        })
+        .await;
+
+        let del = sign_deletion(&creator, std::slice::from_ref(&a), now - 30)
+            .await
+            .unwrap();
+        relays.publish(&del).await.unwrap();
+        until("its check withdrew it", || !open("720p") && !open("360p")).await;
+        relays.shutdown().await;
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A daemon with an embedded relay and tracker, no key and no task, and a client of its relay;
+    /// on the relay, a revision of two renditions (720p and 360p) by `creator` dated `at`, its
+    /// files in the daemon's store.
+    struct Served {
+        dir: PathBuf,
+        store: FsStore,
+        creator: Keys,
+        daemon: Daemon,
+        relays: Relays,
+        m: Verified<Manifest>,
+    }
+
+    impl Served {
+        async fn start(name: &str, at: u64) -> Self {
+            Self::start_keyed(name, at, None).await
+        }
+
+        /// The same, the daemon's own key `keys` (to seed with).
+        async fn start_keyed(name: &str, at: u64, keys: Option<Keys>) -> Self {
+            let dir = std::env::temp_dir().join(format!("nutflixd-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let creator = Keys::generate();
+            let store = FsStore::open(dir.join("store")).unwrap();
+            let author = creator.public_key().to_hex();
+            let (m, _) = revision(&store, &author, at, &["720p", "360p"], "a");
+            let daemon = Daemon::start(Config {
+                keys,
+                store: dir.join("store"),
+                namespaces: vec![m.addr.namespace().clone()],
+                internal_origin: true,
+                embed_relay: Some("127.0.0.1:0".parse().unwrap()),
+                embed_tracker: Some("127.0.0.1:0".parse().unwrap()),
+                deletion_check_every: Some(Duration::from_millis(500)),
+                ..Config::default()
+            })
+            .await
+            .unwrap();
+            let relays = Relays::connect(
+                std::slice::from_ref(daemon.relay_url.as_ref().unwrap()),
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+            let (ev, m) = sign_manifest(&creator, &m, at).await.unwrap();
+            relays.publish(&ev).await.unwrap();
+            Self {
+                dir,
+                store,
+                creator,
+                daemon,
+                relays,
+                m,
+            }
+        }
+
+        /// Whether the tracker admits rendition `id`'s swarm.
+        fn open(&self, id: &str) -> bool {
+            let tracker = self.daemon.tracker().unwrap();
+            tracker.admits(&self.m.addr.web_tracker_infohash(id))
+        }
+
+        async fn delete(&self, at: u64) {
+            let a = self.m.a_tag();
+            let del = sign_deletion(&self.creator, std::slice::from_ref(&a), at)
+                .await
+                .unwrap();
+            self.relays.publish(&del).await.unwrap();
+        }
+    }
+
+    /// A deletion withdraws the revisions up to its own `created_at` (NFX-02 §6), so one dated 0
+    /// withdraws a revision dated 0: a check that has applied no deletion yet takes the first,
+    /// whatever its date.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_deletion_dated_zero_withdraws_a_revision_dated_zero() {
+        let s = Served::start("dated-zero", 0).await;
+        let watched = s.daemon.watch(&s.m.a_tag(), Duration::from_secs(30)).await;
+        assert_eq!(watched.unwrap().created_at, 0);
+        assert!(s.open("720p") && s.open("360p"), "admitted");
+        s.delete(0).await;
+        until("its check withdrew it", || {
+            !s.open("720p") && !s.open("360p")
+        })
+        .await;
+        s.relays.shutdown().await;
+        s.daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&s.dir);
+    }
+
+    /// A watch that holds its revision once shutdown has started admits nothing, and leaves no
+    /// task behind to admit it: shutdown took the tasks it stops under the lock a task is spawned
+    /// under, and none is spawned after that. The watch is not polled while shutdown runs.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_watch_that_holds_its_revision_after_shutdown_started_admits_nothing() {
+        let s = Served::start("after-shutdown", unix_now() - 40).await;
+        let a = s.m.a_tag();
+        // Its hash list is not in the store yet: the watch finds the manifest, then waits.
+        let root = s.m.root_hex();
+        let list = s.store.get(&root).unwrap();
+        s.store.remove(&root).unwrap();
+        let watch = s.daemon.watch(&a, Duration::from_secs(30));
+        tokio::pin!(watch);
+        let fetching = || s.daemon.state().get(&a) == Some(&VideoState::Fetching);
+        tokio::select! {
+            r = &mut watch => panic!("held with no hash list: {r:?}"),
+            () = until("the watch waits for the hash list", fetching) => {}
+        }
+        s.daemon.shutdown().await;
+        s.store.put(&list).unwrap();
+        let after = watch.await;
+        // Refused at the spawn, not late: the hold completed, and shutdown turned the admission
+        // away.
+        let err = after
+            .expect_err("nothing admitted after shutdown")
+            .to_string();
+        assert!(err.contains("nutflixd is shutting down"), "{err}");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!s.open("720p") && !s.open("360p"), "nothing admitted");
+        s.relays.shutdown().await;
+        let _ = std::fs::remove_dir_all(&s.dir);
+    }
+
+    /// A watch resolves revision A, and a deletion that covers A is recorded before A's hash list
+    /// is there to admit (NFX-02 §6): the watch reports the deletion, admits nothing, and leaves
+    /// the video shown deleted, not fetching. A later revision at the same address is watched as
+    /// before: served.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_watch_of_a_revision_a_deletion_withdrew_meanwhile_reports_the_deletion() {
+        let s = Served::start("withdrawn-meanwhile", unix_now() - 40).await;
+        let a = s.m.a_tag();
+        let root = s.m.root_hex();
+        let list = s.store.get(&root).unwrap();
+        s.store.remove(&root).unwrap();
+        let watch = s.daemon.watch(&a, Duration::from_secs(60));
+        tokio::pin!(watch);
+        let fetching = || s.daemon.state().get(&a) == Some(&VideoState::Fetching);
+        tokio::select! {
+            r = &mut watch => panic!("held with no hash list: {r:?}"),
+            () = until("the watch waits for the hash list", fetching) => {}
+        }
+        // The deletion, published and found by a check (here, applied as one would).
+        let deleted_at = unix_now() - 30;
+        s.delete(deleted_at).await;
+        s.daemon.shared.forget_swarms(&a, deleted_at).await;
+        s.store.put(&list).unwrap();
+        let err = watch.await.expect_err("withdrawn").to_string();
+        assert!(err.contains("deleted by its creator"), "{err}");
+        assert_eq!(s.daemon.state().get(&a), Some(&VideoState::Deleted));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!s.open("720p") && !s.open("360p"), "nothing admitted");
+
+        // B, published after the deletion: served.
+        let author = s.creator.public_key().to_hex();
+        let at = unix_now() - 20;
+        let (b, _) = revision(&s.store, &author, at, &["720p", "360p"], "b");
+        let (ev, _) = sign_manifest(&s.creator, &b, at).await.unwrap();
+        s.relays.publish(&ev).await.unwrap();
+        let watched = s.daemon.watch(&a, Duration::from_secs(60)).await.unwrap();
+        assert_eq!((watched.created_at, watched.root), (at, b.root));
+        assert!(s.open("720p") && s.open("360p"), "B admitted");
+        assert_eq!(s.daemon.state().get(&a), Some(&VideoState::Serving));
+        s.relays.shutdown().await;
+        s.daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&s.dir);
+    }
+
+    /// A pull and a seed of revisions a deletion withdrew while they fetched or held them (NFX-02
+    /// §6; applied here as a check would apply it, and not on the relay, so nothing later finds
+    /// it) are refused at their admission and stop there: `Deleted`, never `Serving` or
+    /// `Seeding`, and the seed publishes no beacon. Each task checks the address's deletions on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_task_whose_revision_a_deletion_withdrew_meanwhile_stops_at_its_admission() {
+        let s =
+            Served::start_keyed("task-withdrawn", unix_now() - 40, Some(Keys::generate())).await;
+        let a = s.m.a_tag();
+        let mut beacons = s
+            .relays
+            .watch_beacons(s.m.addr.namespace(), std::slice::from_ref(&a))
+            .await
+            .unwrap();
+        s.daemon.shared.forget_swarms(&a, unix_now() - 30).await;
+        let deleted = || s.daemon.state().get(&a) == Some(&VideoState::Deleted);
+
+        let pull = tokio::spawn(s.daemon.shared.clone().run_pull(a.clone()));
+        until("the pull stopped at its admission", deleted).await;
+        assert!(!pull.is_finished(), "its deletions are checked on");
+
+        // A seed imports each rendition's init and segments, and the fixture's playlists name no
+        // init: it seeds a revision of the same video between the two, every file of it stored.
+        let seeded = {
+            use nfx_proto::hashlist::{FileEntry, Rendition, Role};
+            let sha = |b: &str| hex::encode(nfx_proto::sha256(b.as_bytes()));
+            let entry = |name: String, role: Role, b: &str| FileEntry {
+                name,
+                role,
+                sha256: sha(b),
+                size: b.len() as u64,
+                dur_ms: None,
+            };
+            let (mut files, mut renditions) = (Vec::new(), Vec::new());
+            for id in ["720p", "360p"] {
+                let (init, seg) = (format!("{id} init"), format!("{id} segment, seeded"));
+                let text = format!(
+                    "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"{}.mp4\"\n#EXTINF:2.000,\n{}.m4s\n#EXT-X-ENDLIST\n",
+                    sha(&init),
+                    sha(&seg)
+                );
+                for b in [&init, &seg, &text] {
+                    s.store.put(b.as_bytes()).unwrap();
+                }
+                files.push(entry(format!("{id}.m3u8"), Role::Playlist, &text));
+                files.push(entry(format!("init-{id}.mp4"), Role::Init, &init));
+                files.push(entry(format!("{id}-seg0.m4s"), Role::Segment, &seg));
+                renditions.push(Rendition {
+                    id: id.into(),
+                    playlist: format!("{id}.m3u8"),
+                    bandwidth: 1_000_000,
+                    codecs: None,
+                    resolution: None,
+                });
+            }
+            let list = HashList {
+                v: 1,
+                video: s.m.addr.to_string(),
+                files,
+                renditions,
+            };
+            let bytes = list.render();
+            s.store.put(&bytes).unwrap();
+            let at = unix_now() - 35;
+            let m = Manifest {
+                created_at: at,
+                published_at: at,
+                root: nfx_proto::sha256(&bytes),
+                segs: list.files.len() as u64,
+                ..(*s.m).clone()
+            };
+            sign_manifest(&s.creator, &m, at).await.unwrap().1
+        };
+        s.daemon.shared.set(&a, VideoState::Fetching);
+        let (shared, m, at) = (s.daemon.shared.clone(), seeded, a.clone());
+        let seed = tokio::spawn(async move { shared.seed_and_announce(&at, &m, None).await });
+        until("the seed stopped at its admission", || {
+            deleted() || seed.is_finished()
+        })
+        .await;
+        if seed.is_finished() {
+            panic!("the seed ended: {:?}", seed.await);
+        }
+        let beacon = tokio::time::timeout(Duration::from_secs(2), beacons.next()).await;
+        assert!(beacon.is_err(), "no beacon names it");
+        assert!(!seed.is_finished(), "its deletions are checked on");
+        pull.abort();
+        seed.abort();
+        s.relays.shutdown().await;
+        s.daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&s.dir);
+    }
+
+    /// A start that fails after it spawned tasks (here at its last fallible step, the rating
+    /// relays) leaves none of them running: they held what it made, and a dropped `JoinHandle`
+    /// stops nothing. Seen at the embedded tracker's port, which one of them serves: let go.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_start_that_fails_late_leaves_no_task_running() {
+        let dir = std::env::temp_dir().join(format!("nutflixd-late-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let tracker = free.local_addr().unwrap();
+        drop(free);
+        let err = Daemon::start(Config {
+            store: dir.join("store"),
+            embed_tracker: Some(tracker),
+            rating_root: Some("a".repeat(64)),
+            general_relays: vec!["not a relay".into()],
+            ..Config::default()
+        })
+        .await
+        .err()
+        .expect("refused")
+        .to_string();
+        assert!(err.starts_with("relay: "), "{err}");
+        until("nothing serves the tracker's port", || {
+            std::net::TcpStream::connect(tracker).is_err()
+        })
+        .await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The tracker is full when a watch admits A (720p, 360p): nothing of A is on it, and with
+    /// no bridge or mesh A is not served, so its watch's check ends. A slot freed, another
+    /// creator's B (720p, the same video-id) is watched, and 720p's swarm opens for B. B's deletion
+    /// leaves that swarm open, as A's hash list names it (NFX-10 §1), and held for A; so A's
+    /// deletions are checked again, and A's deletion closes it (NFX-02 §6).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_swarm_kept_open_for_a_revision_left_closes_with_its_deletion() {
+        use nfx_proto::hashlist::Rendition;
+        let s = Served::start("kept-open", unix_now() - 40).await;
+        let tracker = s.daemon.tracker().unwrap().clone();
+        let filler = HashList {
+            v: 1,
+            video: "nfx:testnet:1:filler-video".into(),
+            files: vec![],
+            renditions: (0..nfx_node::tracker::MAX_ADMITTED)
+                .map(|i| Rendition {
+                    id: format!("r{i}"),
+                    playlist: format!("r{i}.m3u8"),
+                    bandwidth: 1,
+                    codecs: None,
+                    resolution: None,
+                })
+                .collect(),
+        };
+        tracker.admit(&filler).unwrap();
+        let a = s.m.a_tag();
+        s.daemon.watch(&a, Duration::from_secs(60)).await.unwrap();
+        assert!(!s.open("720p") && !s.open("360p"), "a full tracker");
+        // A's checks started and ended, by count: the watch returns before its admission has
+        // started the first, so that it is not noted may only mean it has not started yet.
+        let runs = |addr: &str| {
+            let runs = s.daemon.shared.check_runs.lock().unwrap();
+            runs.get(addr).copied().unwrap_or_default()
+        };
+        until("A's check started and ended: nothing of A served", || {
+            runs(&a) == (1, 1)
+        })
+        .await;
+
+        let first = nfx_proto::namespace::VideoAddr::parse("nfx:testnet:1:filler-video")
+            .unwrap()
+            .web_tracker_infohash("r0");
+        tracker.withdraw(&[first]);
+        let other = Keys::generate();
+        let at = unix_now() - 30;
+        let (b, _) = revision(&s.store, &other.public_key().to_hex(), at, &["720p"], "b");
+        let (ev, b) = sign_manifest(&other, &b, at).await.unwrap();
+        s.relays.publish(&ev).await.unwrap();
+        let b_a = b.a_tag();
+        s.daemon.watch(&b_a, Duration::from_secs(60)).await.unwrap();
+        assert!(s.open("720p"), "opened for B");
+
+        let del = sign_deletion(&other, std::slice::from_ref(&b_a), unix_now() - 25)
+            .await
+            .unwrap();
+        s.relays.publish(&del).await.unwrap();
+        until("B's check withdrew B", || {
+            s.daemon.deleted_up_to(&b_a).is_some()
+        })
+        .await;
+        // The withdrawal is done once its turn is free.
+        drop(s.daemon.shared.web.hold_turn().await);
+        assert!(s.open("720p"), "A's hash list names it");
+        // A check of A's started after B's withdrawal: nothing else starts one (A is not watched
+        // again), so it is the one the withdrawal asked for.
+        until("A's deletions checked again", || runs(&a).0 == 2).await;
+        assert_eq!(runs(&a), (2, 1), "and it goes on");
+
+        s.delete(unix_now() - 10).await;
+        until("A's deletion closed 720p", || !s.open("720p")).await;
+        s.relays.shutdown().await;
+        s.daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&s.dir);
     }
 }

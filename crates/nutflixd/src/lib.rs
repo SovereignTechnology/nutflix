@@ -22,6 +22,7 @@ pub mod package;
 pub mod publish;
 pub mod stun;
 pub mod stun_server;
+mod web_swarms;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
