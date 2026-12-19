@@ -18,25 +18,30 @@ use crate::{Error, Result};
 /// With `group` (a gid), the members of that group may pass through it to a name they
 /// already know, and nothing more: the directory is made mode 0710 in that group, and a
 /// directory that is not yet in it but grants its own group nothing is moved into it. This
-/// user must be in the group.
+/// user must be in the group (or be root).
 ///
 /// Refused, with or without `group`: a symlink (it is not followed, however the path
 /// spells it), anything that is not a directory, another user's directory, and a path that
 /// does not end in the directory's own name (`/`, `..`). `.` alone is the working directory,
 /// checked like any other. Without `group`: a directory open to group or others. With it:
-/// one open to others, writable by its group, or open to a group other than `group`; and a
-/// `group` of -1, which `chown` reads as "no change".
+/// one open to others, writable by its group, or open to a group other than `group`; one
+/// in a group this user could not put it back in, were a start to fail part way; one with
+/// an access ACL beyond its mode bits (0710 would open its mask to the entries it names);
+/// and a `group` of -1, which `chown` reads as "no change".
 ///
 /// The directory is returned open, as it was checked: work relative to it, and a directory
 /// put at the same path afterwards is never used.
 pub fn dir(dir: &Path, what: &str, group: Option<u32>) -> Result<OwnedFd> {
-    open(dir, what, group)?.grant()
+    let private = open(dir, what, group)?;
+    private.grant()?;
+    Ok(private.into())
 }
 
 /// [`dir`] in two steps: this one creates the directory if it is not there, opens it and
 /// checks it, and changes nothing of one that is there. [`Private::grant`] then gives it to
 /// the group. A caller that serializes the users of a directory (the control socket's lock)
-/// takes its lock in between, so a start that is refused changes nothing.
+/// takes its lock in between, and does all its own work in the directory before it grants
+/// it, so a start that is refused, or stopped part way, leaves the directory as it was.
 pub fn open(dir: &Path, what: &str, group: Option<u32>) -> Result<Private> {
     open_at(rustix::fs::CWD, dir, what, group)
 }
@@ -95,7 +100,8 @@ fn open_at(base: impl AsFd, dir: &Path, what: &str, group: Option<u32>) -> Resul
     Ok(private)
 }
 
-/// A directory [`open`] checked, held open, and not yet given to its group.
+/// A directory that [`open`] checked and holds open. With a group named, it is given to
+/// that group only by [`Private::grant`].
 #[derive(Debug)]
 pub struct Private {
     file: File,
@@ -111,13 +117,20 @@ impl AsFd for Private {
     }
 }
 
+impl From<Private> for OwnedFd {
+    fn from(private: Private) -> Self {
+        private.file.into()
+    }
+}
+
 impl Private {
     /// Check the directory again, as it is now, and with a group named, move it into that
-    /// group and make it 0710. Returned open, as [`dir`] returns it.
-    pub fn grant(self) -> Result<OwnedFd> {
+    /// group and make it 0710. If the mode cannot be set once the group has moved, the
+    /// group is put back; if that fails too, the error says so.
+    pub fn grant(&self) -> Result<()> {
         let meta = self.check()?;
         let Some(gid) = self.group else {
-            return Ok(self.file.into());
+            return Ok(());
         };
         if meta.gid() != gid {
             // Its group is let in to nothing yet (see `check`), so moving it lets in no one
@@ -137,12 +150,19 @@ impl Private {
             && let Err(e) = self.file.set_permissions(Permissions::from_mode(0o710))
         {
             // Back to the group it had, so a refused start leaves the directory as it was.
-            if meta.gid() != gid {
-                let _ = std::os::unix::fs::fchown(&self.file, None, Some(meta.gid()));
+            // `check` made sure this user may give it that group.
+            let was = meta.gid();
+            if was != gid
+                && let Err(back) = std::os::unix::fs::fchown(&self.file, None, Some(was))
+            {
+                return Err(self.refuse(&format!(
+                    "could not be made 0710 ({e}), and was left in group {gid}: putting it \
+                     back in group {was} failed ({back}); chgrp {was} it"
+                )));
             }
             return Err(e.into());
         }
-        Ok(self.file.into())
+        Ok(())
     }
 
     fn refuse(&self, why: &str) -> Error {
@@ -179,8 +199,78 @@ impl Private {
                 meta.gid()
             )));
         }
+        // Told here, before anything is made in it, rather than by `chown` part way through
+        // a start.
+        if !may_give(gid)? {
+            return Err(self.refuse(&format!(
+                "cannot be put in group {gid}: the node's user must be in it"
+            )));
+        }
+        // Moved into `gid`, it must be able to go back, or a start that failed part way
+        // would leave it in the wrong group. The owner may give it only a group they are in.
+        if meta.gid() != gid && !may_give(meta.gid())? {
+            return Err(self.refuse(&format!(
+                "is in group {}, which the node's user is not in, so it could not be put back \
+                 if the start failed; chgrp {gid} it",
+                meta.gid()
+            )));
+        }
+        if extended_acl(&self.file)? {
+            return Err(self.refuse(
+                "has an access ACL beyond its mode, which mode 0710 would open to the users \
+                 and groups it names; remove it (setfacl -b) or name no group",
+            ));
+        }
         Ok(meta)
     }
+}
+
+/// Whether this process may give a file it owns the group `gid`: root may give any, anyone
+/// else only their effective group or one of their groups (chown(2)).
+fn may_give(gid: u32) -> Result<bool> {
+    if rustix::process::geteuid().is_root() || rustix::process::getegid().as_raw() == gid {
+        return Ok(true);
+    }
+    let groups = rustix::process::getgroups().map_err(io)?;
+    Ok(groups.iter().any(|g| g.as_raw() == gid))
+}
+
+/// Whether the directory held has an access ACL with more in it than its mode bits show.
+/// Most have none: a filesystem without ACLs, or a directory no one ran `setfacl` on.
+fn extended_acl(dir: impl AsFd) -> Result<bool> {
+    // The header and up to 31 entries: a longer ACL is extended whatever it holds.
+    let mut acl = [0u8; 4 + 8 * 31];
+    match rustix::fs::fgetxattr(dir, "system.posix_acl_access", &mut acl[..]) {
+        Ok(len) => Ok(acl_is_extended(&acl[..len])),
+        Err(rustix::io::Errno::NODATA | rustix::io::Errno::NOTSUP) => Ok(false),
+        Err(rustix::io::Errno::RANGE) => Ok(true),
+        Err(e) => Err(io(e)),
+    }
+}
+
+/// Whether a `system.posix_acl_access` value holds anything beyond the owner, group and
+/// others entries that the mode bits stand for: a named user or group, or a mask. Linux
+/// writes it as a version (2) in four bytes, then one entry per eight bytes: a tag in two,
+/// permissions in two and an id in four, all little-endian. Only those three entries and
+/// nothing else is not extended; anything else, one not read among it, is.
+fn acl_is_extended(xattr: &[u8]) -> bool {
+    const VERSION: u32 = 2;
+    const USER_OBJ: u16 = 0x01;
+    const GROUP_OBJ: u16 = 0x04;
+    const OTHER: u16 = 0x20;
+    let Some((version, entries)) = xattr.split_first_chunk::<4>() else {
+        return true;
+    };
+    if u32::from_le_bytes(*version) != VERSION || entries.len() != 3 * 8 {
+        return true;
+    }
+    let (entries, _) = entries.as_chunks::<8>();
+    entries.iter().any(|e| {
+        !matches!(
+            u16::from_le_bytes([e[0], e[1]]),
+            USER_OBJ | GROUP_OBJ | OTHER
+        )
+    })
 }
 
 fn io(e: rustix::io::Errno) -> Error {
@@ -188,8 +278,99 @@ fn io(e: rustix::io::Errno) -> Error {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use std::ffi::OsStr;
+    use std::os::unix::process::CommandExt as _;
+
     use super::*;
+
+    /// The uid and gid a test runs as when root would pass a check it is about.
+    pub(crate) const TEST_USER: u32 = 4242;
+
+    /// Whether [`TEST_USER`] may pass through `dir` and every directory above it.
+    fn reachable(dir: &Path) -> bool {
+        std::fs::canonicalize(dir).is_ok_and(|dir| {
+            dir.ancestors()
+                .all(|d| std::fs::metadata(d).is_ok_and(|m| m.is_dir() && m.mode() & 0o001 != 0))
+        })
+    }
+
+    /// A directory of [`TEST_USER`]'s own, made by root, for a test run as that user: in the
+    /// first temporary directory that user can reach. None, with the reason on stderr, where
+    /// there is none.
+    pub(crate) fn test_user_dir(name: &str) -> Option<PathBuf> {
+        let bases = [
+            std::env::temp_dir(),
+            PathBuf::from("/tmp"),
+            PathBuf::from("/var/tmp"),
+            PathBuf::from("/dev/shm"),
+        ];
+        let Some(base) = bases.into_iter().find(|b| reachable(b)) else {
+            eprintln!("skipped: no temporary directory here that uid {TEST_USER} can reach");
+            return None;
+        };
+        let dir = base.join(format!(
+            "nutflixd-{TEST_USER}-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        std::os::unix::fs::chown(&dir, Some(TEST_USER), Some(TEST_USER)).unwrap();
+        chmod(&dir, 0o700);
+        Some(dir)
+    }
+
+    /// Run test `name` (its path in this crate) again, alone, in a child process of uid and
+    /// gid [`TEST_USER`] with no other groups, its temporary directory `tmp` (one of
+    /// [`test_user_dir`]'s) and `env` set, and check that it ran and passed. Called as root.
+    /// Skipped, with the reason on stderr, when that user cannot run the test binary here.
+    pub(crate) fn rerun_as_test_user(name: &str, tmp: &Path, env: &[(&str, &OsStr)]) {
+        let exe = std::env::current_exe().unwrap();
+        let runs = exe.parent().is_some_and(reachable)
+            && std::fs::metadata(&exe).is_ok_and(|m| m.mode() & 0o001 != 0);
+        if !runs {
+            eprintln!(
+                "skipped: uid {TEST_USER} cannot run the test binary here ({})",
+                exe.display()
+            );
+            return;
+        }
+        let mut child = std::process::Command::new(&exe);
+        child
+            .args(["--exact", name, "--test-threads=1"])
+            .env("TMPDIR", tmp)
+            .envs(env.iter().copied())
+            .current_dir(tmp)
+            .uid(TEST_USER)
+            .gid(TEST_USER);
+        let run = match child.output() {
+            Ok(run) => run,
+            Err(e) => {
+                eprintln!("skipped: the test cannot run as uid {TEST_USER} here: {e}");
+                return;
+            }
+        };
+        let (out, err) = (
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr),
+        );
+        // Passed, and ran: a name that matched no test would pass too.
+        assert!(
+            run.status.success() && out.contains(" 1 passed"),
+            "{out}\n{err}"
+        );
+    }
+
+    /// The tags of ACL entries (acl.h), the id that every entry but a named user's or
+    /// group's carries, and the attribute an access ACL is kept in.
+    const USER_OBJ: u16 = 0x01;
+    const USER: u16 = 0x02;
+    const GROUP_OBJ: u16 = 0x04;
+    const GROUP: u16 = 0x08;
+    const MASK: u16 = 0x10;
+    const OTHER: u16 = 0x20;
+    const NONE: u32 = u32::MAX;
+    const ACCESS_ACL: &str = "system.posix_acl_access";
 
     fn scratch(name: &str) -> PathBuf {
         let d =
@@ -299,7 +480,8 @@ mod tests {
         let base = File::open(&d).unwrap();
         let dot = Path::new(".");
         let held = open_at(&base, dot, "test directory", None).unwrap();
-        let held = File::from(held.grant().unwrap()).metadata().unwrap();
+        held.grant().unwrap();
+        let held = File::from(OwnedFd::from(held)).metadata().unwrap();
         let real = std::fs::metadata(&d).unwrap();
         assert_eq!((held.dev(), held.ino()), (real.dev(), real.ino()));
         assert_eq!(mode_and_gid(&d).0, 0o700);
@@ -446,5 +628,165 @@ mod tests {
             // Nothing was opened to anyone.
             assert_eq!(mode_and_gid(&path), (0o700, egid()));
         }
+    }
+
+    /// A directory in a group its owner is not in: the owner may move it out of that group
+    /// but not back, so a start that failed part way could not put it back. Only root can
+    /// make one; it then runs the rest of this test as another user, with no groups but its
+    /// own. Anyone else skips it.
+    #[test]
+    fn a_directory_its_user_could_not_put_back_in_its_group_is_refused() {
+        const NAME: &str =
+            "private::tests::a_directory_its_user_could_not_put_back_in_its_group_is_refused";
+        const DIR: &str = "NUTFLIXD_TEST_DIR";
+        // A group the test user is not in.
+        const NOT_IN: u32 = TEST_USER + 101;
+        let Some(d) = std::env::var_os(DIR).map(PathBuf::from) else {
+            if !rustix::process::geteuid().is_root() {
+                eprintln!("skipped: only root can make a directory in a group its owner is not in");
+                return;
+            }
+            let Some(d) = test_user_dir("not-back") else {
+                return;
+            };
+            for name in ["refused", "moved"] {
+                let p = d.join(name);
+                std::fs::create_dir(&p).unwrap();
+                std::os::unix::fs::chown(&p, Some(TEST_USER), Some(NOT_IN)).unwrap();
+                chmod(&p, 0o700);
+            }
+            rerun_as_test_user(NAME, &d, &[(DIR, d.as_os_str())]);
+            return;
+        };
+        assert_eq!(rustix::process::geteuid().as_raw(), TEST_USER);
+        // What makes it so: its owner moves it into their own group, and cannot move it
+        // back.
+        let moved = File::open(d.join("moved")).unwrap();
+        std::os::unix::fs::fchown(&moved, None, Some(TEST_USER)).unwrap();
+        let back = std::os::unix::fs::fchown(&moved, None, Some(NOT_IN)).unwrap_err();
+        assert_eq!(back.kind(), std::io::ErrorKind::PermissionDenied);
+        // So a grouped start is refused before anything is changed.
+        let path = d.join("refused");
+        let e = dir(&path, "test directory", Some(TEST_USER))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("could not be put back"), "{e}");
+        assert_eq!(mode_and_gid(&path), (0o700, NOT_IN));
+        // Without a group it is private as it is: its group is let in to nothing.
+        dir(&path, "test directory", None).unwrap();
+        assert_eq!(mode_and_gid(&path), (0o700, NOT_IN));
+    }
+
+    /// `system.posix_acl_access` as Linux writes it, from (tag, permissions, id) entries.
+    fn acl(entries: &[(u16, u16, u32)]) -> Vec<u8> {
+        let mut xattr = 2u32.to_le_bytes().to_vec();
+        for (tag, perm, id) in entries {
+            xattr.extend(tag.to_le_bytes());
+            xattr.extend(perm.to_le_bytes());
+            xattr.extend(id.to_le_bytes());
+        }
+        xattr
+    }
+
+    #[test]
+    fn an_acl_is_extended_by_anything_its_mode_does_not_show() {
+        let base = [(USER_OBJ, 7, NONE), (GROUP_OBJ, 0, NONE), (OTHER, 0, NONE)];
+        assert!(!acl_is_extended(&acl(&base)));
+        // A named user or group, kept shut by a mask of nothing; a mask alone.
+        let named_user = [
+            (USER_OBJ, 7, NONE),
+            (USER, 1, TEST_USER),
+            (GROUP_OBJ, 0, NONE),
+            (MASK, 0, NONE),
+            (OTHER, 0, NONE),
+        ];
+        let named_group = [
+            (USER_OBJ, 7, NONE),
+            (GROUP_OBJ, 0, NONE),
+            (GROUP, 1, TEST_USER),
+            (MASK, 0, NONE),
+            (OTHER, 0, NONE),
+        ];
+        let mask = [
+            (USER_OBJ, 7, NONE),
+            (GROUP_OBJ, 0, NONE),
+            (MASK, 0, NONE),
+            (OTHER, 0, NONE),
+        ];
+        for entries in [&named_user[..], &named_group[..], &mask[..]] {
+            assert!(acl_is_extended(&acl(entries)), "{entries:?}");
+        }
+        // Three entries, one of them not a base entry.
+        let three = [(USER_OBJ, 7, NONE), (USER, 1, TEST_USER), (OTHER, 0, NONE)];
+        assert!(acl_is_extended(&acl(&three)));
+        // What is not read counts as extended: another version, a cut entry, too few
+        // entries, nothing at all.
+        let mut version = acl(&base);
+        version[0] = 1;
+        let whole = acl(&base);
+        let (two, none) = (acl(&base[..2]), acl(&[]));
+        let unread: [&[u8]; 5] = [&version, &whole[..27], &two, &none, &[]];
+        for xattr in unread {
+            assert!(acl_is_extended(xattr), "{xattr:?}");
+        }
+    }
+
+    #[test]
+    fn a_directory_with_an_acl_beyond_its_mode_is_not_given_to_a_group() {
+        // A user named in its ACL, as `setfacl -m u:4242:x` leaves one, with the mask that
+        // mode 0700 shows: nothing, so the entry lets that user in to nothing for now. Set
+        // as setfacl sets it, in the kernel's own format.
+        let named = acl(&[
+            (USER_OBJ, 7, NONE),
+            (USER, 1, TEST_USER),
+            (GROUP_OBJ, 0, NONE),
+            (MASK, 0, NONE),
+            (OTHER, 0, NONE),
+        ]);
+        let flags = rustix::fs::XattrFlags::empty();
+        // In the temporary directory, or else in shared memory: a filesystem that keeps ACLs.
+        let bases = [std::env::temp_dir(), PathBuf::from("/dev/shm")];
+        let mut set = None;
+        for base in bases {
+            let d = base.join(format!("nutflixd-private-{}-acl", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            if std::fs::create_dir_all(&d).is_err() {
+                continue;
+            }
+            let path = d.join("private");
+            dir(&path, "test directory", None).unwrap();
+            let held = File::open(&path).unwrap();
+            match rustix::fs::fsetxattr(&held, ACCESS_ACL, &named, flags) {
+                Ok(()) => {
+                    set = Some((path, held));
+                    break;
+                }
+                Err(rustix::io::Errno::NOTSUP) => {
+                    let _ = std::fs::remove_dir_all(&d);
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+        let Some((path, held)) = set else {
+            eprintln!("skipped: no filesystem with ACLs here to make a directory in");
+            return;
+        };
+        assert_eq!(mode_and_gid(&path), (0o700, egid()));
+        // Without a group it is private as it is.
+        dir(&path, "test directory", None).unwrap();
+        // With one, 0710 would let the named user pass through too: refused, and left as it
+        // was.
+        let e = dir(&path, "test directory", Some(egid()))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("has an access ACL beyond its mode"), "{e}");
+        assert_eq!(mode_and_gid(&path), (0o700, egid()));
+        // Once the ACL is gone (`setfacl -b`), it is given to the group as any other.
+        rustix::fs::fremovexattr(&held, ACCESS_ACL).unwrap();
+        dir(&path, "test directory", Some(egid())).unwrap();
+        assert_eq!(mode_and_gid(&path), (0o710, egid()));
+        // Shared memory is not cleared between runs.
+        drop(held);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

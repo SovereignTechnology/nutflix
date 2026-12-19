@@ -722,9 +722,30 @@ impl Call {
         params_of::<NoParams>(params).map(|_| call)
     }
 
-    /// The length limits of [`limit`], and no key in a `hello`'s client name. A client may
-    /// run this before it sends.
+    /// The length limits of [`limit`], no nsec in any field, and no key in a `hello`'s
+    /// client name. A client may run this before it sends.
+    ///
+    /// ADR 0113: an nsec in any field is refused, and the refusal never repeats it. So a
+    /// string anywhere in the parameters (in a list, or a setting) that holds `nsec1`, in
+    /// any case, is `invalid`, with `field` the parameter it is in. Only `client` is also
+    /// refused for 64 hex digits: elsewhere hex names things (a creator, an attempt).
     pub fn check(&self) -> Result<(), ErrorBody> {
+        self.check_limits()?;
+        if let Value::Object(params) = self.params()
+            && let Some((name, _)) = params.iter().find(|(_, value)| holds_nsec(value))
+        {
+            return Err(
+                match FIELDS.iter().copied().find(|field| *field == name.as_str()) {
+                    Some(field) => ErrorBody::about(ErrorCode::Invalid, field),
+                    None => ErrorBody::new(ErrorCode::Invalid),
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// [`Call::check`] but for an nsec outside `client`.
+    fn check_limits(&self) -> Result<(), ErrorBody> {
         match self {
             Self::Hello(p) => {
                 chars("client", &p.client, 0, limit::CLIENT)?;
@@ -769,7 +790,26 @@ pub fn holds_key(s: &str) -> bool {
         let now = if b.is_ascii_hexdigit() { now + 1 } else { 0 };
         (longest.max(now), now)
     });
-    s.to_ascii_lowercase().contains("nsec1") || run.0 >= 64
+    holds_nsec_text(s) || run.0 >= 64
+}
+
+/// Whether a parameter's value holds an nsec: a string that does, or one in a list or an
+/// object inside it.
+fn holds_nsec(value: &Value) -> bool {
+    match value {
+        Value::String(s) => holds_nsec_text(s),
+        Value::Array(items) => items.iter().any(holds_nsec),
+        Value::Object(members) => members.values().any(holds_nsec),
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+    }
+}
+
+/// Whether `s` holds the text `nsec1`, in any case: how a secret key in bech32 begins. An
+/// npub never does: past its own `npub1`, the bech32 alphabet has no `1`.
+fn holds_nsec_text(s: &str) -> bool {
+    s.as_bytes()
+        .windows(5)
+        .any(|w| w.eq_ignore_ascii_case(b"nsec1"))
 }
 
 /// A `publish` attempt: 16 bytes in lowercase hex, one spelling of each.
@@ -1711,6 +1751,131 @@ mod tests {
                 ErrorCode::Invalid.text()
             )
         );
+    }
+
+    #[test]
+    fn an_nsec_in_any_field_is_refused_by_its_field_and_never_repeated() {
+        // An nsec as a user could paste one: `nsec1` and 58 characters of the bech32
+        // alphabet. Made here, so that no key-shaped text is in this file.
+        let nsec = format!("nsec1{}", "q".repeat(58));
+        let upper = nsec.to_ascii_uppercase();
+        let publish = |change: &dyn Fn(&mut Publish)| {
+            let mut p = Publish {
+                attempt: "0".repeat(ATTEMPT_HEX),
+                package: "/home/me/videos/bunny.pkg".into(),
+                key: NPUB.into(),
+                title: "Big Buck Bunny".into(),
+                description: None,
+                alt: None,
+                tags: vec![],
+            };
+            change(&mut p);
+            Call::Publish(p)
+        };
+        let set = |relays: Vec<String>, iroh_relays: Option<Vec<String>>| {
+            Call::SettingsSet(SettingsSet {
+                settings: SettingsPatch {
+                    relays: Some(relays),
+                    iroh_relays,
+                    ..SettingsPatch::default()
+                },
+            })
+        };
+        let refused = [
+            (publish(&|p| p.title = format!("my key: {nsec}")), "title"),
+            (
+                publish(&|p| p.description = Some(format!("{upper} is mine"))),
+                "description",
+            ),
+            (publish(&|p| p.alt = Some(nsec.clone())), "alt"),
+            (
+                publish(&|p| p.tags = vec!["film".into(), nsec.clone()]),
+                "tags",
+            ),
+            (
+                publish(&|p| p.package = format!("/home/me/{nsec}")),
+                "package",
+            ),
+            (Call::Add(VideoRef { a: nsec.clone() }), "a"),
+            (
+                Call::Remove(Remove {
+                    a: format!("38504:{upper}"),
+                    delete_files: false,
+                }),
+                "a",
+            ),
+            (
+                Call::List(List {
+                    rev: None,
+                    cursor: Some(nsec.clone()),
+                }),
+                "cursor",
+            ),
+            (
+                Call::Lookup(Lookup {
+                    npub: NPUB.into(),
+                    namespace: "nfx:testnet:1".into(),
+                    cursor: Some(upper.clone()),
+                }),
+                "cursor",
+            ),
+            // A relay inside the settings is named by the parameter it is in.
+            (
+                set(
+                    vec![
+                        "wss://relay.example.org".into(),
+                        format!("wss://{nsec}.example.org"),
+                    ],
+                    None,
+                ),
+                "settings",
+            ),
+            (
+                set(
+                    vec!["wss://relay.example.org".into()],
+                    Some(vec![format!("https://iroh.example.org/{upper}")]),
+                ),
+                "settings",
+            ),
+            (
+                Call::Hello(Hello {
+                    proto: PROTO,
+                    client: nsec.clone(),
+                }),
+                "client",
+            ),
+        ];
+        for (call, field) in refused {
+            let e = call.check().expect_err(field);
+            assert_eq!(
+                (e.code, e.field.as_deref(), e.message.as_str()),
+                (ErrorCode::Invalid, Some(field), ErrorCode::Invalid.text())
+            );
+            // The node reads it the same way from the request as it travels, and its reply
+            // never repeats it.
+            let sent = serde_json::to_value(Request::new(1, &call)).unwrap();
+            let request: Request = serde_json::from_value(sent).unwrap();
+            let read = Call::parse(request).unwrap_err();
+            assert_eq!(read, e, "{field}");
+            let reply = serde_json::to_string(&Reply::err_with(1, read)).unwrap();
+            assert!(!reply.to_ascii_lowercase().contains("nsec1"), "{reply}");
+        }
+        // What is not one still passes: the word alone, an npub, and hex where the protocol
+        // has it (a creator, an attempt).
+        let creator = "7f".repeat(32);
+        for call in [
+            publish(&|p| p.title = "nsec 1, nsec-1, nsec".into()),
+            Call::Add(VideoRef {
+                a: format!("38504:{creator}:nfx:testnet:1:big-buck-bunny"),
+            }),
+            Call::Lookup(Lookup {
+                npub: NPUB.into(),
+                namespace: "nfx:testnet:1".into(),
+                cursor: None,
+            }),
+        ] {
+            assert_eq!(call.check(), Ok(()), "{call:?}");
+        }
     }
 
     #[test]

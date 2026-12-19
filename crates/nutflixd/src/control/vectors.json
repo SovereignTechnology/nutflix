@@ -2601,6 +2601,38 @@
       }
     },
     {
+      "name": "a title that holds the nsec prefix",
+      "code": "invalid",
+      "field": "title",
+      "json": {
+        "id": 1,
+        "method": "publish",
+        "params": {
+          "attempt": "00112233445566778899aabbccddeeff",
+          "package": "/home/me/videos/bunny.pkg",
+          "key": "npub14w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w4scf6zts",
+          "title": "my nsec1 is cccccccccccccccccccc"
+        }
+      }
+    },
+    {
+      "name": "a relay that holds the nsec prefix in capitals",
+      "code": "invalid",
+      "field": "settings",
+      "json": {
+        "id": 1,
+        "method": "settings.set",
+        "params": {
+          "settings": {
+            "relays": [
+              "wss://relay.example.org",
+              "wss://NSEC1-is-not-a-relay.example.org"
+            ]
+          }
+        }
+      }
+    },
+    {
       "name": "no relays",
       "code": "invalid",
       "field": "relays",

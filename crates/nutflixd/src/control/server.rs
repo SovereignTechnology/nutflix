@@ -8,7 +8,8 @@
 //! - **One node.** A lock file in that directory is held for the listener's life. A second
 //!   node fails to take it and stops; it never removes the first one's socket, nor changes
 //!   the directory. A socket file left there is removed only when nothing is bound to it.
-//!   A start that fails once it holds the lock leaves the directory as it found it.
+//!   The directory is given to the group last, once the socket is ready: a start that
+//!   fails, or is killed, before then leaves the directory as it found it.
 //! - **Who.** The peer's uid, read from the kernel on each connection, must be the node's
 //!   own or one the operator allowed. Anyone else, a member of the group among them, is
 //!   closed without a reply.
@@ -26,20 +27,22 @@ use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, TryLockError};
 use std::future::Future;
-use std::os::fd::{AsFd, AsRawFd as _, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd as _};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rustix::fs::{AtFlags, FileType, Gid, Mode, OFlags, Stat};
+use rustix::fs::{AtFlags, FileType, Gid, Mode, OFlags};
 use serde::Serialize;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Semaphore, watch};
 use tokio::time::{timeout, timeout_at};
 
-use super::proto::{self, Call, Class, Done, ErrorBody, ErrorCode, HelloOk, Reply, Request, cap};
+use super::proto::{
+    self, Call, Class, Done, ErrorBody, ErrorCode, HelloOk, PublishStatusOk, Reply, Request, cap,
+};
 use crate::{Error, Result};
 
 /// The lock file's name, beside the socket.
@@ -134,9 +137,9 @@ pub struct Listener {
     listener: UnixListener,
     path: PathBuf,
     /// The directory checked at bind, held open: the lock, the bind (through `/proc`), the
-    /// socket's mode and group, and its removal all work in it, never by the path, which
-    /// may lead elsewhere since.
-    dir: OwnedFd,
+    /// socket's mode and group, the directory's grant to the group, and the socket's removal
+    /// all work in it, never by the path, which may lead elsewhere since.
+    dir: crate::private::Private,
     /// The socket's name in `dir`.
     name: OsString,
     /// Held for the listener's life: one node for a control directory.
@@ -149,8 +152,8 @@ pub struct Listener {
 }
 
 impl Listener {
-    /// Check the options and the directory, take the lock, clear a dead node's socket and
-    /// bind. Call it inside a tokio runtime.
+    /// Check the options and the directory, take the lock, clear a dead node's socket, bind,
+    /// and only then give the directory to the group. Call it inside a tokio runtime.
     pub fn bind(options: Options) -> Result<Self> {
         let Options {
             path,
@@ -222,8 +225,6 @@ impl Listener {
         // The lock is ours, so no node is listening on a socket file left here. Something
         // that takes no lock still may: the file is removed only when it is this user's
         // and nothing is bound to it. Anything that is not a socket is not ours to remove.
-        // Checked before the directory is given to the group, so a start refused here
-        // leaves it as it was.
         match rustix::fs::statat(&dir, &name, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(st) if FileType::from_raw_mode(st.st_mode).is_socket() => {
                 if st.st_uid != own_uid {
@@ -241,19 +242,12 @@ impl Listener {
             Err(rustix::io::Errno::NOENT) => {}
             Err(e) => return Err(io(e)),
         }
-        // Only with the lock held, and nothing in the way, is the directory given to the
-        // group. As it was is kept: a start that fails after this puts it back.
-        let was = rustix::fs::fstat(&dir).map_err(io)?;
-        let dir = dir.grant()?;
-        let socket = match UnixListener::bind(&at) {
-            Ok(socket) => socket,
-            Err(e) => {
-                put_back(&dir, &was);
-                return Err(e.into());
-            }
-        };
+        // Bound in the directory as it was checked. It is given to the group last, once the
+        // socket is ready: a start that fails, or is killed, before then leaves it as it was.
+        let socket = UnixListener::bind(&at)?;
         let (quit, _) = watch::channel(false);
-        // Built at once, so a failure below removes the socket (see `Drop`).
+        // Built at once, so a failure below removes the socket (see `Drop`), while the lock
+        // is still held.
         let listener = Self {
             listener: socket,
             path,
@@ -266,11 +260,10 @@ impl Listener {
             quit,
             limits: Limits::default(),
         };
-        if let Err(e) = listener.finish(group) {
-            // Put back while the lock is still held; the socket goes as the listener drops.
-            put_back(&listener.dir, &was);
-            return Err(e);
-        }
+        listener.finish(group)?;
+        // Last. It checks the directory again, and if it fails part way it puts the group
+        // back, or says that it could not.
+        listener.dir.grant()?;
         Ok(listener)
     }
 
@@ -394,26 +387,9 @@ fn io(e: rustix::io::Errno) -> Error {
     Error::Io(e.into())
 }
 
-/// Put the directory held back to the mode and group it had (`was`), for a start that gave it
-/// to the group and then failed. The mode first, so that no group is ever let in to more
-/// than it had; then the group. Nothing else can be done about a failure here: the start is
-/// refused either way.
-fn put_back(dir: impl AsFd, was: &Stat) {
-    let Ok(now) = rustix::fs::fstat(&dir) else {
-        return;
-    };
-    let mode = was.st_mode & 0o7777;
-    if now.st_mode & 0o7777 != mode {
-        let _ = rustix::fs::fchmod(&dir, Mode::from_raw_mode(mode));
-    }
-    if now.st_gid != was.st_gid {
-        let _ = rustix::fs::fchown(&dir, None, Some(Gid::from_raw(was.st_gid)));
-    }
-}
-
 /// `name` in `dir`, by a path that leads to the directory held whatever is at its own path
 /// now: the directory's descriptor in `/proc`. Or why there is none.
-fn held_path(dir: &impl std::os::fd::AsFd, name: &OsStr) -> core::result::Result<PathBuf, String> {
+fn held_path(dir: &impl AsFd, name: &OsStr) -> core::result::Result<PathBuf, String> {
     let fd = PathBuf::from(format!("/proc/self/fd/{}", dir.as_fd().as_raw_fd()));
     let held = rustix::fs::fstat(dir).map_err(|e| e.to_string())?;
     // It leads to the directory held only where /proc is procfs.
@@ -454,6 +430,12 @@ fn permitted(uid: u32, own: u32, allowed: &[u32]) -> bool {
 async fn stopped(stop: &mut watch::Receiver<bool>) {
     // An error is the sender gone: nobody can stop the server any more, so it stops.
     let _ = stop.wait_for(|stop| *stop).await;
+}
+
+/// Whether [`stopped`] would return now.
+fn is_stopped(stop: &watch::Receiver<bool>) -> bool {
+    let stopped = *stop.borrow();
+    stopped || stop.has_changed().is_err()
 }
 
 struct Shared {
@@ -517,8 +499,10 @@ async fn connection<H: Handler>(
     let mut rate = Rate::new(limits.per_sec);
     loop {
         // Waiting: the only time the idle limit runs, and the only time a stop cuts in.
-        // Biased, so a stop always wins over a request already waiting to be read: one
-        // that came after it is never begun.
+        // Biased, so a stop is looked at before the socket each time this is polled: a stop
+        // already made when a request could be read wins over it. A stop is ordered at that
+        // poll, not when it is sent: one sent while the frame is read is caught by the look
+        // below, and one sent after that comes after the request, which is then finished.
         let incoming = tokio::select! {
             biased;
             () = stopped(stop) => Incoming::Closed,
@@ -534,6 +518,10 @@ async fn connection<H: Handler>(
             }
             Incoming::Closed => return,
         };
+        // A stop made while the frame was read: closed, and the request never begun.
+        if is_stopped(stop) {
+            return;
+        }
         // Answering: no limit runs and nothing cuts in, so a request begun is finished.
         let (reply, quit) = if rate.admit(Instant::now()) {
             respond(&body, &mut greeted, handler, shared).await
@@ -555,13 +543,12 @@ async fn connection<H: Handler>(
 }
 
 /// The next frame. The idle limit runs until its first byte comes; from then the whole
-/// frame, header and body, must come within the frame limit.
+/// frame, header and body, must come within the frame limit. Each is a deadline that a
+/// read past it misses, however soon the read found its bytes ([`read_by`]).
 async fn next_frame(stream: &mut UnixStream, limits: Limits) -> Incoming {
     let mut header = [0u8; 4];
-    if !matches!(
-        timeout(limits.idle, stream.read_exact(&mut header[..1])).await,
-        Ok(Ok(_))
-    ) {
+    let idle_by = tokio::time::Instant::now() + limits.idle;
+    if !read_by(stream, &mut header[..1], idle_by).await {
         return Incoming::Closed;
     }
     let by = tokio::time::Instant::now() + limits.frame;
@@ -660,7 +647,7 @@ async fn respond<H: Handler>(
             let handler = Arc::clone(handler);
             let task = tokio::spawn(async move {
                 let about = change.then(|| subject(&call));
-                let reply = reply_to(id, handler.call(call).await);
+                let reply = reply_to(id, method, handler.call(call).await);
                 // Here, so it is written even when the client has gone.
                 if let Some(about) = about {
                     crate::status!("{}", change_line(method, about, &reply));
@@ -677,11 +664,15 @@ async fn respond<H: Handler>(
     }
 }
 
-/// A handler's answer as the client is told it: a result that is an object as it is, a
-/// refusal as [`refusal`] rebuilds it, and any other result `internal` (§3: a result is an
-/// object).
-fn reply_to(id: u32, answer: Answer) -> Reply {
+/// A handler's answer to `method` as the client is told it: a result that is an object as
+/// it is, a refusal as [`refusal`] rebuilds it, and any other result `internal` (§3: a result
+/// is an object). A `publish.status` that reports a refused `publish` carries that refusal
+/// again, and is rebuilt the same way ([`replayed`]).
+fn reply_to(id: u32, method: &str, answer: Answer) -> Reply {
     match answer {
+        Ok(value @ serde_json::Value::Object(_)) if method == "publish.status" => {
+            replayed(id, value)
+        }
         Ok(value @ serde_json::Value::Object(_)) => Reply {
             id,
             result: Some(value),
@@ -690,6 +681,41 @@ fn reply_to(id: u32, answer: Answer) -> Reply {
         Ok(_) => Reply::err(id, ErrorCode::Internal),
         Err(e) => Reply::err_with(id, refusal(e)),
     }
+}
+
+/// A `publish.status` result as it is sent. Running, or the `publish`'s result: as the
+/// handler wrote it. The `publish`'s refusal: rebuilt as [`refusal`] rebuilds one sent
+/// directly, so it says no more than that refusal did: its code (`internal` for one only the
+/// server gives), its `field` only by a name of the protocol, and nothing else. A refusal in
+/// none of the three forms (§4.9) is `internal`.
+fn replayed(id: u32, status: serde_json::Value) -> Reply {
+    if status.get("error").is_none() {
+        return Reply {
+            id,
+            result: Some(status),
+            error: None,
+        };
+    }
+    let Ok(PublishStatusOk {
+        error: Some(code),
+        field,
+        ..
+    }) = serde_json::from_value::<PublishStatusOk>(status)
+    else {
+        return Reply::err(id, ErrorCode::Internal);
+    };
+    let e = refusal(ErrorBody {
+        field,
+        ..ErrorBody::new(code)
+    });
+    let status = PublishStatusOk {
+        running: false,
+        a: None,
+        relays: None,
+        error: Some(e.code),
+        field: e.field,
+    };
+    Reply::ok(id, &status)
 }
 
 /// A change's log line: the method, what it was about, and its outcome as the client is
@@ -755,20 +781,21 @@ fn made(reply: &Reply) -> String {
     }
 }
 
-/// ` <a>` for a log line when `a` is a video's address, and nothing when it is not. A
-/// client's `a` is only a string up to here: what a user pasted by mistake (a secret key in
-/// hex, as a key file holds it, or an nsec) is never written to the log.
+/// ` <namespace>:<video-id>` for a log line when `a` is a video's address, and nothing when
+/// it is not. A client's `a` is only a string up to here: what a user pasted by mistake (a
+/// secret key in hex, as a key file holds it, or an nsec) is never written to the log.
 ///
-/// Nor is an address that holds one: a video id may be a whole nsec, and a network may
-/// begin one. Both are checked as a `hello`'s client name is ([`proto::holds_key`]). The
-/// creator is 64 hex digits by the protocol, and public.
+/// Nor is the creator: it is checked only to be 64 hex digits, which a secret key in hex
+/// is too, and a handler's address is no better known. Nor is an address that holds a key
+/// where the rest of it is: a video id may be a whole nsec, and a network may begin one.
+/// Both are checked as a `hello`'s client name is ([`proto::holds_key`]).
 fn address(a: &str) -> String {
     match nfx_proto::beacon::parse_a_tag(a) {
-        Ok((_, video))
+        Ok((_creator, video))
             if !proto::holds_key(video.namespace().network())
                 && !proto::holds_key(video.video_id()) =>
         {
-            format!(" {a}")
+            format!(" {video}")
         }
         _ => String::new(),
     }
@@ -826,6 +853,8 @@ mod tests {
         "38504:abababababababababababababababababababababababababababababababab",
         ":nfx:testnet:1:big-buck-bunny",
     );
+    /// [`A`] as a log line writes it: without its creator.
+    const LOGGED: &str = "nfx:testnet:1:big-buck-bunny";
 
     #[derive(Default)]
     struct Fake {
@@ -1335,6 +1364,21 @@ mod tests {
         ] {
             assert_eq!(c.raw(&body).await.unwrap().error.unwrap().code, code);
         }
+        // An nsec in any field, a title here, is refused by its field and never repeated.
+        let publish = Call::Publish(proto::Publish {
+            attempt: "0".repeat(proto::ATTEMPT_HEX),
+            package: "/p".to_owned(),
+            key: format!("npub1{}", "q".repeat(58)),
+            title: format!("my NSEC1{}", "q".repeat(58)),
+            description: None,
+            alt: None,
+            tags: vec![],
+        });
+        let reply = c.call(4, &publish).await.unwrap();
+        assert_eq!(
+            reply.error,
+            Some(ErrorBody::about(ErrorCode::Invalid, "title"))
+        );
         // None of them reached the node, and the connection still works.
         assert!(node.handler.calls.lock().unwrap().is_empty());
         assert!(c.call(5, &Call::Status).await.unwrap().error.is_none());
@@ -1797,14 +1841,21 @@ mod tests {
             assert_eq!(client_name(name), None, "{name:?}");
         }
 
-        assert_eq!(subject(&Call::Pause(video())), format!(" {A}"));
+        // A video's address, without its creator: checked only to be 64 hex digits, it
+        // may be a secret key in hex as well as a public one.
+        assert_eq!(subject(&Call::Pause(video())), format!(" {LOGGED}"));
         assert_eq!(
             subject(&Call::Remove(Remove {
                 a: A.to_owned(),
                 delete_files: true,
             })),
-            format!(" {A} and its files")
+            format!(" {LOGGED} and its files")
         );
+        let secret = "7f".repeat(32);
+        let pasted = A.replace(&"ab".repeat(32), &secret);
+        let about = subject(&Call::Add(VideoRef { a: pasted.clone() }));
+        assert_eq!(about, format!(" {LOGGED}"));
+        assert!(!about.contains(&secret));
         // What is not an address is not logged at all: a line of its own, or a secret key
         // pasted into the address field, in hex as a key file holds it or as an nsec.
         let hex = "7f".repeat(32);
@@ -1830,9 +1881,12 @@ mod tests {
 
         // A publish names the address it made, checked the same way; nothing else a
         // result carries is logged, a key least of all.
-        let made = |answer| made(&reply_to(1, answer));
+        let made = |answer| made(&reply_to(1, "publish", answer));
         let published = Ok(serde_json::json!({"a": A, "relays": 3}));
-        assert_eq!(made(published), format!(" {A}"));
+        assert_eq!(made(published), format!(" {LOGGED}"));
+        // Nor is the creator of the address a result names.
+        let named = made(Ok(serde_json::json!({"a": pasted, "relays": 3})));
+        assert_eq!(named, format!(" {LOGGED}"));
         let odd = Ok(serde_json::json!({"a": format!("{A}\nx"), "relays": 3}));
         assert_eq!(made(odd), "");
         let key = Ok(serde_json::json!({"npub": "npub1qqqq"}));
@@ -1855,7 +1909,7 @@ mod tests {
             assert!(nfx_proto::beacon::parse_a_tag(&a).is_ok(), "{a}");
             let about = subject(&Call::Add(VideoRef { a: a.clone() }));
             assert_eq!(about, "");
-            let refused = reply_to(1, Err(ErrorBody::new(ErrorCode::Invalid)));
+            let refused = reply_to(1, "add", Err(ErrorBody::new(ErrorCode::Invalid)));
             assert_eq!(
                 change_line("add", about, &refused),
                 format!("control: add: {}", ErrorCode::Invalid.text())
@@ -1866,20 +1920,21 @@ mod tests {
 
     #[test]
     fn a_change_is_logged_as_the_client_is_told_it() {
-        let line =
-            |about: &str, answer| change_line("pause", about.to_owned(), &reply_to(9, answer));
-        let about = format!(" {A}");
+        let line = |about: &str, answer| {
+            change_line("pause", about.to_owned(), &reply_to(9, "pause", answer))
+        };
+        let about = format!(" {LOGGED}");
         assert_eq!(
             line(&about, Ok(serde_json::json!({}))),
-            format!("control: pause {A}: ok")
+            format!("control: pause {LOGGED}: ok")
         );
         assert_eq!(
             line(&about, Err(ErrorBody::new(ErrorCode::OverCap))),
-            format!("control: pause {A}: over the storage cap")
+            format!("control: pause {LOGGED}: over the storage cap")
         );
         // Told `internal`, and logged so: a result that is not an object, a refusal only the
         // server may give, and a result too large for a frame.
-        let failed = format!("control: pause {A}: the node failed");
+        let failed = format!("control: pause {LOGGED}: the node failed");
         assert_eq!(line(&about, Ok(serde_json::Value::from(5))), failed);
         assert_eq!(
             line(&about, Err(ErrorBody::new(ErrorCode::Unknown))),
@@ -1895,14 +1950,18 @@ mod tests {
         // A publish names what it made only when it is told so.
         let published = || Ok(serde_json::json!({"a": A, "relays": 3}));
         assert_eq!(
-            change_line("publish", String::new(), &reply_to(9, published())),
-            format!("control: publish {A}: ok")
+            change_line(
+                "publish",
+                String::new(),
+                &reply_to(9, "publish", published())
+            ),
+            format!("control: publish {LOGGED}: ok")
         );
         assert_eq!(
             change_line(
                 "publish",
                 String::new(),
-                &reply_to(9, Err(ErrorBody::new(ErrorCode::Unavailable)))
+                &reply_to(9, "publish", Err(ErrorBody::new(ErrorCode::Unavailable)))
             ),
             "control: publish: not available now"
         );
@@ -1968,24 +2027,97 @@ mod tests {
         assert_eq!((mode(&dir), gid(&dir)), before);
     }
 
-    #[test]
-    fn a_directory_given_to_the_group_is_put_back_as_it_was() {
-        // What `bind` does when it fails after the grant: its bind, or the socket's mode or
-        // group. None of those can be made to fail here, so the putting back is run alone.
-        let dir = scratch("put-back").join("ctl");
-        crate::private::dir(&dir, "test directory", None).unwrap();
-        let g = rustix::process::getegid().as_raw();
-        let checked = crate::private::open(&dir, "test directory", Some(g)).unwrap();
-        let was = rustix::fs::fstat(&checked).unwrap();
+    /// A directory its owner may not write to (0500): the bind fails there. Given to the
+    /// group first, it would have been made 0710, and the bind would have gone through. Root
+    /// may write to any directory, so as root this test runs itself again as another user.
+    #[tokio::test]
+    async fn a_grouped_start_whose_bind_fails_leaves_the_directory_as_it_was() {
+        const NAME: &str = concat!(
+            "control::server::tests::",
+            "a_grouped_start_whose_bind_fails_leaves_the_directory_as_it_was",
+        );
+        if rustix::process::geteuid().is_root() {
+            use crate::private::tests::{rerun_as_test_user, test_user_dir};
+            if let Some(tmp) = test_user_dir("bind-fails") {
+                rerun_as_test_user(NAME, &tmp, &[]);
+            }
+            return;
+        }
+        let dir = scratch("bind-fails").join("ctl");
+        let path = dir.join("control.sock");
+        // A lock file from an earlier start, so this one opens it rather than makes it.
+        drop(Listener::bind(options(&path)).unwrap());
+        std::fs::set_permissions(&dir, Permissions::from_mode(0o500)).unwrap();
+        // Another of this user's groups where it has one, so that a move would show too.
+        let egid = rustix::process::getegid().as_raw();
+        let target = rustix::process::getgroups()
+            .unwrap()
+            .into_iter()
+            .map(|g| g.as_raw())
+            .find(|g| *g != egid)
+            .unwrap_or(egid);
         let before = (mode(&dir), gid(&dir));
-        let held = checked.grant().unwrap();
-        assert_eq!((mode(&dir), gid(&dir)), (0o710, g));
-        put_back(&held, &was);
-        assert_eq!((mode(&dir), gid(&dir)), before);
-        assert_eq!(before.0, 0o700);
-        // Put back as it is, it is changed no further.
-        put_back(&held, &was);
-        assert_eq!((mode(&dir), gid(&dir)), before);
+        assert_eq!(before, (0o500, egid));
+        let mut grouped = options(&path);
+        grouped.group = Some(target);
+        let e = Listener::bind(grouped.clone()).unwrap_err().to_string();
+        // Refused at the bind, with the directory as it was and no socket left.
+        assert_eq!((mode(&dir), gid(&dir)), before, "{e}");
+        assert!(std::fs::symlink_metadata(&path).is_err());
+        // Writable again, the same start binds, and gives the directory to the group.
+        std::fs::set_permissions(&dir, Permissions::from_mode(0o700)).unwrap();
+        drop(Listener::bind(grouped).unwrap());
+        assert_eq!((mode(&dir), gid(&dir)), (0o710, target));
+    }
+
+    #[test]
+    fn a_replayed_publish_refusal_says_no_more_than_the_refusal_did() {
+        use serde_json::json;
+        let status = |result| reply_to(1, "publish.status", Ok(result));
+        // Running, and what a publish made: as the handler wrote them.
+        for kept in [
+            json!({"running": true}),
+            json!({"running": false, "a": A, "relays": 3}),
+        ] {
+            assert_eq!(status(kept.clone()).result, Some(kept));
+        }
+        // A refusal: its code, and its field only by a name the protocol has, as a refusal
+        // sent directly ([`refusal`]).
+        let refused = |result| status(result).result.expect("a status");
+        let package = json!({"running": false, "error": "invalid", "field": "package"});
+        assert_eq!(refused(package.clone()), package);
+        for field in ["/home/me/bunny.pkg", "bunny", A] {
+            assert_eq!(
+                refused(json!({"running": false, "error": "invalid", "field": field})),
+                json!({"running": false, "error": "invalid"}),
+                "{field}"
+            );
+        }
+        // Whatever else a handler put in it is dropped; a code only the server gives, or one
+        // no node sends, is `internal`.
+        assert_eq!(
+            refused(json!({"running": false, "error": "not_found", "why": "/home/me/bunny.pkg"})),
+            json!({"running": false, "error": "not_found"})
+        );
+        for code in ["unsupported_version", "unknown", "wallet_locked"] {
+            assert_eq!(
+                refused(json!({"running": false, "error": code})),
+                json!({"running": false, "error": "internal"}),
+                "{code}"
+            );
+        }
+        // A refusal in none of the three forms: the node failed.
+        for bad in [
+            json!({"running": false, "error": 5}),
+            json!({"running": true, "error": "invalid"}),
+            json!({"running": false, "a": A, "relays": 3, "error": "invalid"}),
+        ] {
+            assert_eq!(
+                status(bad.clone()).error,
+                Some(ErrorBody::new(ErrorCode::Internal)),
+                "{bad}"
+            );
+        }
     }
 
     /// The umask is the whole process's, and the tests beside this one make files and check
