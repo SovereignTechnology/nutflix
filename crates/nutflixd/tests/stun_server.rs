@@ -4,6 +4,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod common;
+
 use std::io::{BufRead as _, BufReader};
 use std::net::SocketAddr;
 use std::process::{Command, Stdio};
@@ -66,8 +68,7 @@ async fn a_binding_round_trip_and_nothing_announced_without_announce() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_announcement_is_signed_tagged_and_expires_in_24_hours() {
-    let relay = ns::LocalRelay::builder().build();
-    relay.run().await.unwrap();
+    let relay = common::run_local_relay(ns::LocalRelay::builder()).await;
     let url = relay.url().await.to_string();
     let keys = ns::Keys::generate();
     let testnet = Namespace::parse("nfx:testnet:1").unwrap();

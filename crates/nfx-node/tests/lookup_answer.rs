@@ -2,6 +2,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod common;
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -248,13 +250,11 @@ async fn a_refused_tell_pauses_the_relay_for_beacons_too() {
         .unwrap();
 
     // It refuses every event a client sends; the asks are handed to its subscribers directly.
-    let relay = ns::LocalRelay::builder()
-        .rate_limit(ns::RateLimit {
-            max_reqs: 500,
-            notes_per_minute: 0,
-        })
-        .build();
-    relay.run().await.unwrap();
+    let relay = common::run_local_relay(ns::LocalRelay::builder().rate_limit(ns::RateLimit {
+        max_reqs: 500,
+        notes_per_minute: 0,
+    }))
+    .await;
     let url = relay.url().await.to_string();
     let share = Arc::new(RelayShare::new(Duration::from_secs(30), []));
     let answerer = Answerer::start(

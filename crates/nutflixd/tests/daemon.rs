@@ -4,6 +4,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod common;
+
 use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::unix::fs::PermissionsExt as _;
@@ -2913,8 +2915,7 @@ async fn a_seeder_with_the_mesh_is_present_in_its_room_and_leaves_it_on_shutdown
     use nostr_sdk::prelude as ns;
     // A general relay for the signaling: the embedded scoped relay refuses kind 25050 without
     // --embed-relay-mesh.
-    let general = ns::LocalRelay::builder().build();
-    general.run().await.unwrap();
+    let general = common::run_local_relay(ns::LocalRelay::builder()).await;
     let general_url = general.url().await.to_string();
 
     let seed_dir = tmp("mesh-seeder");
@@ -3011,8 +3012,7 @@ enum Reach {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_deletion_withdraws_a_later_revision_a_watch_served_when_it_covers_it() {
     use nostr_sdk::prelude as ns;
-    let general = ns::LocalRelay::builder().build();
-    general.run().await.unwrap();
+    let general = common::run_local_relay(ns::LocalRelay::builder()).await;
     let general_url = general.url().await.to_string();
     let m: Value =
         serde_json::from_str(include_str!("../../../spec/test-vectors/manifest.json")).unwrap();
@@ -3104,8 +3104,7 @@ async fn a_deletion_withdraws_a_later_revision_a_watch_served_when_it_covers_it(
 #[tokio::test(flavor = "multi_thread")]
 async fn a_deletion_withdraws_what_a_watch_alone_served() {
     use nostr_sdk::prelude as ns;
-    let general = ns::LocalRelay::builder().build();
-    general.run().await.unwrap();
+    let general = common::run_local_relay(ns::LocalRelay::builder()).await;
     let general_url = general.url().await.to_string();
     let m: Value =
         serde_json::from_str(include_str!("../../../spec/test-vectors/manifest.json")).unwrap();
@@ -3407,8 +3406,7 @@ async fn a_deletion_withdraws_tracker_and_bridge_swarms_by_revision() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_check_started_with_a_later_revision_withdraws_an_earlier_one_served_after_it() {
     use nostr_sdk::prelude as ns;
-    let general = ns::LocalRelay::builder().build();
-    general.run().await.unwrap();
+    let general = common::run_local_relay(ns::LocalRelay::builder()).await;
     let general_url = general.url().await.to_string();
     let creator = Keys::generate();
     let dir = tmp("deletion-earlier-served-later");
@@ -3556,8 +3554,7 @@ async fn a_check_started_with_a_later_revision_withdraws_an_earlier_one_served_a
 #[tokio::test(flavor = "multi_thread")]
 async fn with_mesh_public_the_mesh_offers_that_address_and_not_the_bound_one() {
     use nostr_sdk::prelude as ns;
-    let general = ns::LocalRelay::builder().build();
-    general.run().await.unwrap();
+    let general = common::run_local_relay(ns::LocalRelay::builder()).await;
     let general_url = general.url().await.to_string();
     // A fixed port, as a DNAT forwards one. (Free a moment ago; the bind proves it.) The
     // public address must be one the daemon takes as public; nothing is ever sent to it.
@@ -3669,8 +3666,7 @@ async fn a_relay_reached_at_a_public_address_never_hears_a_private_address() {
     use nostr_sdk::prelude as ns;
     // The seeder's own embedded relay (loopback: on this host) and a general relay the
     // seeder takes for one reached at a public address.
-    let general = ns::LocalRelay::builder().build();
-    general.run().await.unwrap();
+    let general = common::run_local_relay(ns::LocalRelay::builder()).await;
     let general_url = general.url().await.to_string();
 
     let seed_dir = tmp("public-beacons");
@@ -3819,16 +3815,13 @@ async fn each_relay_that_refuses_its_beacon_is_paused_whichever_beacon_it_was() 
     // own beacon, and each refusal pauses its relay: by the next beacon period every relay has
     // asked the node to slow down. The manifest is stored on them directly.
     let limited = || {
-        ns::LocalRelay::builder()
-            .rate_limit(ns::RateLimit {
-                max_reqs: 500,
-                notes_per_minute: 0,
-            })
-            .build()
+        ns::LocalRelay::builder().rate_limit(ns::RateLimit {
+            max_reqs: 500,
+            notes_per_minute: 0,
+        })
     };
-    let (on_host, world) = (limited(), limited());
-    on_host.run().await.unwrap();
-    world.run().await.unwrap();
+    let on_host = common::run_local_relay(limited()).await;
+    let world = common::run_local_relay(limited()).await;
     let seed_dir = tmp("refused-beacons");
     let (event, manifest, _) = vector_package(&seed_dir);
     let a = manifest.a_tag();

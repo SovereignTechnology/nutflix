@@ -4,6 +4,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -95,8 +97,7 @@ async fn ratings_come_only_from_the_users_circle() {
         })
         .collect();
 
-    let relay = nostr_sdk::prelude::LocalRelay::builder().build();
-    relay.run().await.unwrap();
+    let relay = common::run_local_relay(nostr_sdk::prelude::LocalRelay::builder()).await;
     let url = relay.url().await.to_string();
     let relays = Relays::connect(std::slice::from_ref(&url), WAIT)
         .await

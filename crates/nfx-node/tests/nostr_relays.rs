@@ -2,6 +2,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod common;
+
 use std::time::Duration;
 
 use nfx_node::nostr::{ManifestQuery, Relays, sign_beacon, sign_deletion, sign_manifest};
@@ -270,10 +272,8 @@ async fn readers_honour_deletions_even_on_a_relay_that_keeps_the_manifest() {
     let db = nostr_memory::MemoryDatabase::builder()
         .process_nip09(false)
         .build();
-    let relay = nostr_sdk::prelude::LocalRelay::builder()
-        .database(db)
-        .build();
-    relay.run().await.unwrap();
+    let relay =
+        common::run_local_relay(nostr_sdk::prelude::LocalRelay::builder().database(db)).await;
     let url = relay.url().await.to_string();
     let (vector, creator, seeder) = vector();
     let client = Relays::connect(std::slice::from_ref(&url), WAIT)
