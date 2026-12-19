@@ -3174,8 +3174,7 @@ async fn a_deletion_withdraws_what_a_watch_alone_served() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_release_leaves_the_mesh_and_a_later_watch_serves_it_again() {
     use nostr_sdk::prelude as ns;
-    let general = ns::LocalRelay::builder().build();
-    general.run().await.unwrap();
+    let general = common::run_local_relay(ns::LocalRelay::builder()).await;
     let general_url = general.url().await.to_string();
     let m: Value =
         serde_json::from_str(include_str!("../../../spec/test-vectors/manifest.json")).unwrap();
