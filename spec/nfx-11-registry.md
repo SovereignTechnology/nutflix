@@ -92,18 +92,27 @@ The 2026-12-20 bump (iroh 1.5, iroh-blobs 0.103.x → 0.105.x, iroh-gossip 0.101
 (`docs/nfx/reviews/2026-12-19-iroh-1-5-pre-push.md`):
 
 - The ALPNs are unchanged: `/iroh-bytes/4` for blobs, `nfx/gossip/1` for gossip.
-- iroh-blobs' protocol module is byte-identical between the two series. 0.105.x rejects,
-  on decoding, only range specs that are not in canonical form, and 0.103.x never encodes
-  one, so a request from either series is read by the other.
+- iroh-blobs' protocol module is byte-identical between the two series, and both encode
+  range specs the same way. 0.105.x adds one check on decoding: it rejects range specs that
+  are not in canonical form, which 0.103.x accepts. Every request NFX builds
+  (`GetRequest::blob_ranges`) is canonical, so either series reads the other's. One form
+  is not: a `GetManyRequest` with no hashes is encoded non-canonically, by 0.105.x's
+  encoder as by 0.103.x's, and 0.105.x rejects it. NFX sends no `GetManyRequest`.
 - iroh-gossip keeps its framing and its message types. Its stream header gains a flag
   byte, and each series reads the other's header.
 - The `BlobTicket` string form is unchanged: `tickets.json` decodes and re-encodes byte for
   byte under 0.105.x.
 
-So the previous series is not a mismatched one in NFX-06 §5's sense. Nodes on it are
-expected to interoperate with the pinned series, although they are no longer the pinned
-series. This rests on the source comparison alone: no node of one series has yet been run
-against a node of the other. The pear helper moves to the same series.
+So this entry declares the previous series (iroh 1.x with iroh-blobs 0.103.x and
+iroh-gossip 0.101.x) wire-compatible with the pinned one, as NFX-06 §5 allows: the ALPNs
+are the same, and each series reads every request and message NFX sends from the other
+(the `GetManyRequest` form above is not one of them). Nodes on it are expected to
+interoperate with the pinned series, although they are no longer the pinned series. This
+rests on the source comparison alone: no node of one series has yet been run against a
+node of the other.
+
+Pear's iroh helper moves to iroh 1.5.0 but keeps iroh-blobs 0.103.1 (pear #179); it uses
+no iroh-gossip. Its iroh-blobs is the previous series, which the declaration above covers.
 
 **Every network runs its own `iroh-relay`** from the pinned series (NFX-06 §1). The
 public relays run by iroh's developers stop serving pre-1.0 clients on 2026-09-30.
@@ -358,4 +367,4 @@ UTF-16 code units. `test-vectors/canon.json` pins the edge cases.
 - 2026-12-20 (nutflix #101) — §4: the iroh series moves together. iroh and iroh-relay stay
   1.x (1.5.0 now), iroh-blobs goes from 0.103.x to 0.105.x and iroh-gossip from 0.101.x to
   0.103.x. The wire is unchanged (§4 says why), and so are the ALPNs, kinds, constants,
-  schemas and vectors.
+  schemas and vectors. §4 declares the previous series wire-compatible under NFX-06 §5.

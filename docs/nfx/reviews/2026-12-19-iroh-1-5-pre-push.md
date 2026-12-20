@@ -49,15 +49,20 @@ Each crate's sources were taken from crates.io, checked against the index checks
   iroh-gossip's own default stays `/iroh-gossip/1` (the constant was renamed `GOSSIP_ALPN` →
   `ALPN`; nfx uses neither). QUIC address discovery stays `/iroh-qad/0` (iroh-relay).
 - **iroh-blobs.** `src/protocol.rs` is byte-identical between 0.103.1 and 0.105.0. The one wire
-  change is in `src/protocol/range_spec.rs`: the 0.105 decoder rejects range specs the encoder
-  never produces (a zero width or offset delta after the first, an overflowing boundary, a
-  repeated spec). The 0.103 encoder emits only canonical forms (`from_ranges_inner` skips
+  change is in `src/protocol/range_spec.rs`: the 0.105 decoder rejects range specs that are not
+  in canonical form (a zero width or offset delta after the first, an overflowing boundary, a
+  repeated spec). The encoder is the same in both versions. For the requests nfx and pear's
+  helper build, `GetRequest::blob_ranges` (`nfx-node/src/fetch.rs`, pear's
+  `crates/iroh-helper/src/node.rs`), it emits only canonical forms (`from_ranges_inner` skips
   repeats; `RangeSpec::new` takes normalised ranges), so a released node's or pear's helper's
-  requests still decode; nfx builds requests only through iroh-blobs' own constructors. A 0.105
-  request decodes in 0.103 as before. Provider-side changes (hash sequences read lazily, a failed
-  request stops the stream with an error code) change no message format. All 77 serde types
-  were diffed: the rest of the changes are the local RPC (`api/proto.rs`) and the store's own
-  metadata (`store/fs/meta/run.rs`), neither on the peer wire.
+  requests still decode. One encoder output is not canonical: `GetManyRequest`'s
+  `FromIterator` with no hashes builds `[(0, all), (0, empty)]`, a zero offset delta after the
+  first, which 0.105 rejects whichever version encoded it. Neither nfx nor pear's helper sends
+  a `GetManyRequest`. A 0.105 request decodes in 0.103 as before. Provider-side changes (hash
+  sequences read lazily, a failed request stops the stream with an error code) change no
+  message format. All 77 serde types were diffed: the rest of the changes are the local RPC
+  (`api/proto.rs`) and the store's own metadata (`store/fs/meta/run.rs`), neither on the peer
+  wire.
 - **iroh-gossip.** The framing is the same in 0.101 (`net/util.rs`) and 0.103 (`net/wire.rs`): a
   big-endian u32 length, then postcard. The stream header gains a flag byte,
   `(topic, HANDLES_CLOSE)`; the old reader ignores the trailing byte and the new one reads the old
@@ -87,5 +92,7 @@ Each crate's sources were taken from crates.io, checked against the index checks
 - NFX-11 §4 pinned iroh-blobs to 0.103.x and iroh-gossip to 0.101.x, and moves the three
   iroh crates together as one NFX-11 edit. The maintainer decided (2026-12-20) that this branch
   makes that edit: §4 now names 0.105.x and 0.103.x, with the comparison above as its reason.
+  It also declares the previous series wire-compatible, which NFX-06 §5 now allows (the
+  maintainer's pick, 2026-12-20).
 - An existing `blobs.db` (nfxd's `--state`) written by 0.103 opening under 0.105, which adds a
   run record to the store's metadata, is not tested: every test here starts from an empty store.
