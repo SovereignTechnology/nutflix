@@ -1,20 +1,49 @@
 # gitleaks config: the default rules plus named exceptions (repo-scan 2026-12, R-15).
-# Each allowlist names its rule AND its exact files, so a real secret anywhere else still fails the scan.
+# Each allowlist needs all three: its rule, its exact files (anchored at the repo root), and one of
+# the exact fixture values listed (condition AND). A new value in these files, a real secret
+# anywhere else, or another rule's hit still fails the scan. The values are public test vectors.
 # Build output (crates/target/, node_modules/) is untracked and never allowlisted here.
+
 [extend]
 useDefault = true
 
 [[allowlists]]
 description = "NFX-10 mesh-signal vectors: keys under secret_keys_DO_NOT_USE, room secrets derived from them, NIP-44 reference conversation keys"
 targetRules = ["generic-api-key"]
+condition = "AND"
 paths = ['''^spec/test-vectors/(mesh-signal\.json|meshsig\.py)$''']
+regexes = [
+  '''^027c1db445f05e2eee864a0975b0ddef5b7110583c8c192de3732571ca5838c4$''',
+  '''^09fcbb912f33de3360a957876230f553715e1d63e487170ca0a096bbe36b08ad$''',
+  '''^11100681993d2bf963db97bc93d7de79254ba71171fa1231cb322a1c27eba3f9$''',
+  '''^1444076490622b217a7655667ed1de5815b325cecfedb6cacc69b218949f6e24$''',
+  '''^32649a170f938ee77aa4e3e22ec9ac199ce1abc38d04dcaabb48a17b66e9d3cf$''',
+  '''^33d7b3dfaacabe499caaacb1c6073360b44d59de200955957f806bab4e115b59$''',
+  '''^36f04e558af246352dcf73b692fbd3646a2207bd8abd4b1cd26b234db84d9481$''',
+  '''^3dfef0ce2a4d80a25e7a328accf73448ef67096f65f79588e358d9a0eb9013f1$''',
+  '''^8b6392dbf2ec6a2b2d5b1477fc2be84d63ef254b667cadd31bd3f444c44ae6ba$''',
+  '''^8e635ff4f9769cdcdbb0ca73fe52abbc61f8eb5e2364f6b7fb48656aa050d03a$''',
+  '''^9117a1c289117e3bc0468b7217fb77a7e785e7b0491c8d6a7c21a77dce4dc2b6$''',
+  '''^a1a3d60f3470a8612633924e91febf96dc5366ce130f658b1f0fc652c20b3b54$''',
+  '''^c41c775356fd92eadc63ff5a0dc1da211b268cbea22316767095b2871ea1412d$''',
+  '''^ca2527a037347b91bea0c8a30fc8d9600ffd81ec00038671e3a0f0cb0fc9f642$''',
+  '''^f145f3bed47cb70dbeaac07f3a3fe683e822b3715edb7c4fe310829014ce7d76$''',
+]
 
 [[allowlists]]
 description = "NFX-08 licensed-mode vector: the video_key under secret_keys_DO_NOT_USE"
 targetRules = ["generic-api-key"]
+condition = "AND"
 paths = ['''^spec/test-vectors/licensed\.json$''']
+regexes = [
+  '''^114db50e85ae88162a8556b78aa0156460649c0a759c14065fddd3a352664b6d$''',
+]
 
 [[allowlists]]
 description = "NFX pay/1 wire vectors: a sample Cashu token for https://mint.example (and its generator)"
 targetRules = ["generic-api-key"]
+condition = "AND"
 paths = ['''^spec/test-vectors/(pay1\.json|pay1\.py|generate\.py)$''']
+regexes = [
+  '''^cashuBo2FteBtodHRwczovL21pbnQuZXhhbXBsZS5jb20=$''',
+]
