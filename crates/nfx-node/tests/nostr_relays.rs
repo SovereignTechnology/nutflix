@@ -184,6 +184,60 @@ async fn manifests_and_beacons_round_trip_through_a_relay() {
     reader.shutdown().await;
 }
 
+/// Two watches of one video's beacons on one client each hear its beacons: nostr-sdk
+/// notifies an event's first copy once, under whichever subscription it came on, so a
+/// watch begun while another is open (or not yet closed) must read its own copies. A
+/// watch dropped meanwhile changes nothing for the others.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_watch_on_one_client_hears_each_beacon() {
+    let relay = MockRelay::run().await.unwrap();
+    let url = relay.url().await.to_string();
+    let (manifest, _, seeder) = vector();
+    let publisher = Relays::connect(std::slice::from_ref(&url), WAIT)
+        .await
+        .unwrap();
+    let reader = Relays::connect(std::slice::from_ref(&url), WAIT)
+        .await
+        .unwrap();
+    let (namespace, a) = (manifest.addr.namespace(), [manifest.a_tag()]);
+    let dropped = reader.watch_beacons(namespace, &a).await.unwrap();
+    let mut first = reader.watch_beacons(namespace, &a).await.unwrap();
+    drop(dropped);
+    let mut second = reader.watch_beacons(namespace, &a).await.unwrap();
+
+    // Announced until both have heard one (a beacon sent before a REQ is gone).
+    let (mut heard_first, mut heard_second) = (None, None);
+    tokio::time::timeout(WAIT, async {
+        while heard_first.is_none() || heard_second.is_none() {
+            publisher
+                .announce(&seeder, &manifest, &content(&manifest))
+                .await
+                .unwrap();
+            let wait = Duration::from_millis(300);
+            for (watch, heard) in [
+                (&mut first, &mut heard_first),
+                (&mut second, &mut heard_second),
+            ] {
+                if heard.is_none()
+                    && let Ok(Some(beacon)) = tokio::time::timeout(wait, watch.next()).await
+                {
+                    *heard = Some(beacon);
+                }
+            }
+        }
+    })
+    .await
+    .expect("each watch hears a beacon");
+    for beacon in [heard_first.unwrap(), heard_second.unwrap()] {
+        assert!(beacon.serves(&manifest));
+        assert_eq!(beacon.seeder, seeder.public_key().to_hex());
+    }
+    assert_eq!((first.rejected, second.rejected), (0, 0));
+
+    publisher.shutdown().await;
+    reader.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn no_connected_relay_is_an_error_not_an_empty_answer() {
     // Nothing listens on port 1: the client never connects.

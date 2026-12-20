@@ -92,6 +92,45 @@ impl WebSwarms {
     ) -> Vec<Manifest> {
         let _turn = self.turn.lock().await;
         let w = self.registry().withdraw(a, cutoff);
+        Self::carry_out(&self.registry, tracker, bridge, store, w).await
+    }
+
+    /// The node let go of the revisions of manifest address `a` whose hash list is `root` (every
+    /// one of the address when `None`), for no deletion: they are unregistered, and the tracker and
+    /// the bridge leave what they alone held, as at a withdrawal ([`WebSwarms::withdraw`]). No date
+    /// is noted: one admitted again is registered again. Returns what a withdrawal does, once the
+    /// bridge has done what it was told: from then on it serves none of their segments.
+    pub(crate) async fn release(
+        &self,
+        tracker: &Tracker,
+        bridge: Option<&Bridge>,
+        store: &dyn ContentStore,
+        a: &str,
+        root: Option<&str>,
+    ) -> Vec<Manifest> {
+        let _turn = self.turn.lock().await;
+        let w = self
+            .registry()
+            .remove(|r| r.a == a && root.is_none_or(|x| r.manifest.root_hex() == x));
+        let kept_for = Self::carry_out(&self.registry, tracker, bridge, store, w).await;
+        if let Some(bridge) = bridge {
+            // The bridge answers this after everything it was told before (its leaves and
+            // joins above): an acknowledgement that they are done.
+            let _ = bridge.swarms().await;
+        }
+        kept_for
+    }
+
+    /// Have the tracker and the bridge do what withdrawing or releasing revisions left to do
+    /// ([`Withdrawal`]); with the turn held. The revisions left that the tracker holds a swarm
+    /// for now and did not before.
+    async fn carry_out(
+        registry: &Mutex<Registry>,
+        tracker: &Tracker,
+        bridge: Option<&Bridge>,
+        store: &dyn ContentStore,
+        w: Withdrawal,
+    ) -> Vec<Manifest> {
         tracker.withdraw(&w.refuse);
         let Some(bridge) = bridge else {
             return w.kept_for;
@@ -137,7 +176,10 @@ impl WebSwarms {
         }
         if !lost.is_empty() {
             let _ = bridge.leave(lost.clone()).await;
-            self.registry().unbridge(&lost);
+            registry
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .unbridge(&lost);
         }
         w.kept_for
     }
@@ -315,7 +357,12 @@ impl Registry {
         let c = self.withdrawn.entry(a.to_owned()).or_insert(cutoff);
         *c = (*c).max(cutoff);
         let cutoff = *c;
-        let gone = |r: &Registered| r.a == a && r.manifest.created_at <= cutoff;
+        self.remove(|r: &Registered| r.a == a && r.manifest.created_at <= cutoff)
+    }
+
+    /// Unregister the revisions `gone` names (withdrawn, or let go of), and say what that leaves
+    /// to do, as [`Registry::withdraw`] does; with no date noted.
+    fn remove(&mut self, gone: impl Fn(&Registered) -> bool) -> Withdrawal {
         let mut named_left: HashSet<&str> = HashSet::new();
         // By swarm, the latest join on the bridge and its revision (by place in the registry): of
         // every revision (the owner), and of those left (the heir).
@@ -441,6 +488,22 @@ pub(crate) mod tests {
         let dir = std::env::temp_dir().join(format!("nutflixd-web-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         (dir.clone(), Arc::new(FsStore::open(&dir).unwrap()))
+    }
+
+    /// A test's own directory, removed when it is dropped: at the end of the test, or as a
+    /// failing one unwinds.
+    struct Scratch(std::path::PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// [`store`] in a [`Scratch`] directory.
+    fn scratch_store(name: &str) -> (Scratch, Arc<FsStore>) {
+        let (dir, store) = store(name);
+        (Scratch(dir), store)
     }
 
     /// `author`'s revision dated `at` of a video in renditions `ids`, its hash list and every
@@ -577,6 +640,46 @@ pub(crate) mod tests {
             ..b.clone()
         }));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Letting go of a revision unregisters it as a deletion would, but notes nothing: the other
+    /// revision keeps the swarm they shared and its own, and the one let go of is admitted again.
+    /// With no root named, every revision of the address goes.
+    #[test]
+    fn a_revision_let_go_of_goes_alone_and_may_come_back() {
+        let (_dir, store) = scratch_store("release");
+        let (a, la) = revision(&store, &creator('a'), 100, &["720p", "360p"], "a");
+        let (b, lb) = revision(&store, &creator('a'), 200, &["720p", "1080p"], "b");
+        let addr = a.a_tag();
+        let mut r = Registry::default();
+        register(&mut r, &a, &la);
+        register(&mut r, &b, &lb);
+
+        let root_a = a.root_hex();
+        let w = r.remove(|x| x.a == addr && x.manifest.root_hex() == root_a);
+        let own_a = vec![ih("360p")];
+        assert_eq!(
+            w,
+            Withdrawal {
+                refuse: own_a.clone(),
+                leave: own_a,
+                rejoin: vec![],
+                kept_for: vec![],
+            }
+        );
+        assert!(r.withdrawn.is_empty(), "no date noted");
+        assert!(r.admits(&a), "A may be admitted again");
+        assert_eq!(r.revisions.len(), 1);
+        assert!(r.revisions[0].is(&b));
+
+        register(&mut r, &a, &la);
+        let w = r.remove(|x| x.a == addr);
+        assert!(r.revisions.is_empty() && r.withdrawn.is_empty());
+        let mut refused = w.refuse.clone();
+        refused.sort();
+        let mut all = vec![ih("720p"), ih("360p"), ih("1080p")];
+        all.sort();
+        assert_eq!(refused, all);
     }
 
     /// The same two revisions, A admitted last (a watch resolved it before B was published): the

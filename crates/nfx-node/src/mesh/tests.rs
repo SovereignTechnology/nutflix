@@ -2145,6 +2145,69 @@ async fn forgetting_a_revision_never_withdraws_a_later_one() {
     assert!(s.files.is_empty() && s.file_revisions.is_empty() && s.holdings.is_empty());
 }
 
+/// A revision the node let go of ([`Control::Release`]) goes as one a deletion withdrew, and alone:
+/// another revision of the address stays served, in the rooms the two shared. Nothing is noted
+/// against it: admitted again, it is served again. With no root named, every revision goes.
+#[tokio::test]
+async fn a_released_revision_goes_alone_and_is_served_again_when_admitted_again() {
+    let mut s = state(16).await;
+    s.rooms.clear();
+    let store = s.uploader.store.clone();
+    let video = Room::video(&owner()).unwrap().pubkey().to_owned();
+    let (root_a, list_a) = stored_renditions(&*store, "A", &["720p", "1080p"]);
+    let (root_b, list_b) = stored_renditions(&*store, "B", &["720p", "480p"]);
+    let (ra, rb) = (rev(&owner(), 100, &root_a), rev(&owner(), 200, &root_b));
+    let serve = |r: &Revision, list: &Arc<nfx_proto::hashlist::HashList>, ids: &[&str]| {
+        [
+            Control::Serve(ids.iter().map(|id| stream_spec(id, r)).collect()),
+            Control::ServeFiles {
+                revision: r.clone(),
+                list: list.clone(),
+            },
+        ]
+    };
+    for c in serve(&ra, &list_a, &["720p", "1080p"])
+        .into_iter()
+        .chain(serve(&rb, &list_b, &["720p", "480p"]))
+    {
+        s.control(c).await;
+    }
+    let release = |root: Option<&str>| Control::Release {
+        manifest_a: owner(),
+        root: root.map(str::to_owned),
+        applied: None,
+    };
+
+    // A, the earlier one, let go of: B stays, alone, in the room they shared.
+    s.control(release(Some(&root_a))).await;
+    assert!(!s.has_stream_room(&ra));
+    assert!(!s.rooms.contains_key(&stream_key("1080p")), "A's alone");
+    let owners: Vec<Revision> = s.rooms[&stream_key("720p")]
+        .owners
+        .iter()
+        .map(|(o, _)| o.clone())
+        .collect();
+    assert_eq!(owners, std::slice::from_ref(&rb));
+    assert!(s.rooms[&video].files.has_list(&root_b) && !s.rooms[&video].files.has_list(&root_a));
+    assert_eq!(s.file_revisions, std::slice::from_ref(&rb));
+
+    // A admitted again: served again, nothing held against it.
+    for c in serve(&ra, &list_a, &["1080p"]) {
+        s.control(c).await;
+    }
+    assert!(s.has_stream_room(&ra));
+    assert!(s.file_revisions.contains(&ra));
+
+    // Every revision let go of: nothing is left, and B could come back too.
+    s.control(release(None)).await;
+    assert!(s.rooms.is_empty() && s.waiting.is_empty());
+    assert!(s.files.is_empty() && s.file_revisions.is_empty() && s.holdings.is_empty());
+    for c in serve(&rb, &list_b, &["480p"]) {
+        s.control(c).await;
+    }
+    assert!(s.has_stream_room(&rb) && s.file_revisions == [rb]);
+}
+
 /// A deletion withdraws every revision at its address up to its own `created_at` (NFX-02 §6),
 /// whichever task served it. Revision A (100) is the seed task's and B (200) a watch's: the seed
 /// task's check of A forgets up to the deletion's date, so one dated 250 withdraws B too, and
