@@ -283,6 +283,10 @@ pub struct Config {
     /// General Nostr relays to read follow lists, mute lists and ratings from (NFX-16 §2);
     /// scoped relays (NFX-04) carry neither kind. Needed with `rating_root`.
     pub general_relays: Vec<String>,
+    /// Those of `relays` reached at public addresses only
+    /// (`nfx_node::relay_class::RelayClasses::require_public`): the ones set over the control
+    /// socket (`docs/nfx/control.md` §4.5). The command line's are not checked.
+    pub public_relays: Vec<String>,
 }
 
 /// Where each video stands, by `a` tag.
@@ -2166,14 +2170,27 @@ impl Daemon {
             )));
         }
         let share = Arc::new(RelayShare::new(Duration::from_secs(BEACON_TTL / 2), []));
+        // A relay set over the control socket is reached at public addresses only, by every
+        // client of the node's own.
+        let public_only = || {
+            let classes = RelayClasses::new(cfg.relay_classifier.clone());
+            for url in &cfg.public_relays {
+                classes.require_public(url);
+            }
+            classes
+        };
         let lookup = match &cfg.keys {
-            Some(keys) if !cfg.no_lookup && !relays.is_empty() => Some(
-                Answerer::start(&relays, keys.secret_key().to_secret_bytes(), share.clone())
-                    .await?,
-            ),
+            Some(keys) if !cfg.no_lookup && !relays.is_empty() => {
+                let secret = keys.secret_key().to_secret_bytes();
+                Some(if cfg.public_relays.is_empty() {
+                    Answerer::start(&relays, secret, share.clone()).await?
+                } else {
+                    Answerer::start_with(&relays, secret, share.clone(), &public_only()).await?
+                })
+            }
             _ => None,
         };
-        let classes = RelayClasses::new(cfg.relay_classifier.clone());
+        let classes = public_only();
         // An embedded relay on every interface is reached here at loopback, but anyone who can
         // reach the host reads it: it hears what a public relay hears.
         if let (Some(url), Some(bind)) = (&relay_url, cfg.embed_relay)

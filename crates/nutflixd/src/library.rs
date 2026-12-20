@@ -19,11 +19,12 @@
 //! - **Lookup** ([`Library::lookup`]): one creator's current videos on a network, newest first,
 //!   a page at a time.
 //!
-//! What a node publishes is recorded apart from this list (control.md §4.8) by the publish code,
-//! which is not in this build. Here the rule is in the type ([`KeptVideo::files_deletable`]):
-//! nothing in this module deletes a published video's files, or writes or removes such a record.
-//! Removing an entry whose reasons include `published` takes the reason with it; the record,
-//! once it exists, keeps the refusal.
+//! What a node publishes is recorded apart from this list (control.md §4.8) by the control
+//! socket's handler ([`crate::control::handler`]), which also keeps it here with the reason
+//! `published` ([`Library::keep_published`]). Here the rule is in the type
+//! ([`KeptVideo::files_deletable`]): nothing in this module deletes a published video's files,
+//! or writes or removes such a record. Removing an entry whose reasons include `published`
+//! takes the reason with it; the record keeps the refusal.
 //!
 //! One change runs at a time (add, pause, resume, remove), held across the daemon's work for it,
 //! so a slow add holds up a pause by as long as its timeout at most. A list or a lookup waits
@@ -36,8 +37,11 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use nfx_node::nostr::ManifestQuery;
+use nfx_node::store::ContentStore as _;
 use nfx_node::unix_now;
+use nfx_proto::Verified;
 use nfx_proto::beacon::parse_a_tag;
+use nfx_proto::manifest::Manifest;
 use nfx_proto::namespace::Namespace;
 use nostr_sdk::prelude::{FromBech32 as _, PublicKey};
 
@@ -283,6 +287,78 @@ impl Library {
                 cfg.renditions.insert(v.a.clone(), ids.clone());
             }
         }
+    }
+
+    /// The revision (hash-list root) the library keeps of `a`, if it holds it.
+    #[must_use]
+    pub fn root(&self, a: &str) -> Option<String> {
+        self.lock().kept.get(a).map(|v| v.root.clone())
+    }
+
+    /// Whether [`Library::keep_published`] may keep `a`: it is held already, or the library
+    /// holds fewer than [`MAX_KEPT`] videos.
+    #[must_use]
+    pub fn has_room_for(&self, a: &str) -> bool {
+        let inner = self.lock();
+        inner.kept.contains(a) || inner.kept.videos().len() < MAX_KEPT
+    }
+
+    /// Keep the video this node has just published, at the revision `manifest` names, whose
+    /// files are in the store already, for the reason `published` (NFX-18 §1), and seed it
+    /// ([`Daemon::seed`]). Held already at that revision, it gains the reason; at another, it
+    /// moves to this one with its reasons, and the node lets go of the other. Either way it is
+    /// no longer paused, and it keeps the place it had in the list. A creator's own video is
+    /// not checked against the cap. Not held, in a library of [`MAX_KEPT`] videos:
+    /// [`LibraryError::Full`] ([`Library::has_room_for`] tells first). Whose files are not all
+    /// in the store: [`LibraryError::Invalid`]. Once it is recorded this succeeds: a seed that
+    /// cannot start now is written to stderr, and the next start seeds it.
+    pub async fn keep_published(
+        &self,
+        daemon: &Daemon,
+        manifest: &Verified<Manifest>,
+    ) -> Result<(), LibraryError> {
+        let (a, root) = (manifest.a_tag(), manifest.root_hex());
+        let _ops = self.ops.lock().await;
+        let Some((files, size)) = keep::kept_files(daemon.store(), &root, None) else {
+            return Err(LibraryError::Invalid("package"));
+        };
+        if !files.iter().all(|f| daemon.store().has(f)) {
+            return Err(LibraryError::Invalid("package"));
+        }
+        let before = {
+            let mut inner = self.lock();
+            let before = inner.kept.get(&a).cloned();
+            if before.is_none() && inner.kept.videos().len() >= MAX_KEPT {
+                return Err(LibraryError::Full);
+            }
+            let now = unix_now();
+            let entry = KeptVideo {
+                a: a.clone(),
+                root: root.clone(),
+                title: manifest.title.clone(),
+                size,
+                kept_at: before.as_ref().map_or(now, |b| b.kept_at),
+                last_watched: now,
+                renditions: None,
+                partial: false,
+                // `insert` keeps the reasons it had beside this one.
+                reasons: Reasons::of(Reason::Published),
+                paused: false,
+            };
+            self.commit(&mut inner, |k| k.insert(entry))?;
+            inner.held.remove(&a);
+            inner.paused_in.remove(&a);
+            before
+        };
+        if let Some(old) = before.filter(|old| old.root != root)
+            && daemon.release(&a, &old.root).await.is_err()
+        {
+            crate::status!("nutflixd: publish: the node has not let go of the revision before yet");
+        }
+        if let Err(e) = daemon.seed(&a, &root, None).await {
+            crate::status!("nutflixd: publish: kept, but not seeded until the next start: {e}");
+        }
+        Ok(())
     }
 
     /// Change the list and save it. When it cannot be saved nothing changed: an error. Saved

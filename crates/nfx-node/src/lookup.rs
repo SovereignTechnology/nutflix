@@ -320,7 +320,30 @@ impl Answerer {
         secret: [u8; 32],
         share: Arc<RelayShare>,
     ) -> crate::Result<Self> {
-        let client = ns::Client::default();
+        Self::start_on(ns::Client::default(), relays, secret, share).await
+    }
+
+    /// [`Answerer::start`], connecting through `classes`' transport, so that a relay it
+    /// requires public ([`crate::relay_class::RelayClasses::require_public`]) is reached only
+    /// at a public address.
+    pub async fn start_with(
+        relays: &[String],
+        secret: [u8; 32],
+        share: Arc<RelayShare>,
+        classes: &crate::relay_class::RelayClasses,
+    ) -> crate::Result<Self> {
+        let client = ns::Client::builder()
+            .websocket_transport(classes.transport())
+            .build();
+        Self::start_on(client, relays, secret, share).await
+    }
+
+    async fn start_on(
+        client: ns::Client,
+        relays: &[String],
+        secret: [u8; 32],
+        share: Arc<RelayShare>,
+    ) -> crate::Result<Self> {
         for url in relays {
             client
                 .add_relay(url.as_str())

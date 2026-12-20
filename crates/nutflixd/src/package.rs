@@ -1,16 +1,34 @@
 //! A packaged video (`nutflix-package` output: `<dir>/nfx.json` and `<dir>/store`) and the
 //! open-mode manifest that announces it (NFX-02).
+//!
+//! [`Package::open`] reads a package an operator named on a terminal. [`import`] takes one a
+//! program named over the control socket (`docs/nfx/control.md` §4.9), into the node's own
+//! store, and trusts nothing about it.
 
+use std::collections::BTreeSet;
+use std::fs::File;
+use std::io::Read as _;
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 
-use nfx_node::store::{ContentStore, FsStore};
+use nfx_node::NodeError;
+use nfx_node::store::{ContentStore, FsStore, is_sha256_name};
 use nfx_node::video::rendition_members;
-use nfx_proto::hashlist::{HashList, Role};
+use nfx_proto::hashlist::{self, HashList, Role};
 use nfx_proto::manifest::{License, Manifest, Thumb};
 use nfx_proto::namespace::VideoAddr;
+use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use serde_json::Value;
 
 use crate::{Error, Result};
+
+/// The largest `nfx.json` [`import`] reads.
+const MAX_META: u64 = 64 * 1024;
+/// The largest file of a package [`import`] copies: it is read whole to be hashed.
+pub const MAX_IMPORT_FILE: u64 = 256 * 1024 * 1024;
+/// The most entries [`import`] looks at in a package directory or its store.
+const MAX_ENTRIES: usize = 1 << 18;
 
 /// A verified package.
 pub struct Package {
@@ -21,31 +39,37 @@ pub struct Package {
     pub list: HashList,
 }
 
+/// What `nfx.json` says: the hash list's root, the video's address and its segment count.
+fn read_meta(bytes: &[u8]) -> Result<([u8; 32], VideoAddr, u64)> {
+    let meta: Value =
+        serde_json::from_slice(bytes).map_err(|e| Error::Config(format!("nfx.json: {e}")))?;
+    let field = |k: &str| {
+        meta.get(k)
+            .ok_or_else(|| Error::Config(format!("nfx.json: missing {k}")))
+    };
+    let root_hex = field("root")?
+        .as_str()
+        .ok_or_else(|| Error::Config("nfx.json: root".into()))?;
+    let mut root = [0u8; 32];
+    hex::decode_to_slice(root_hex, &mut root)
+        .map_err(|_| Error::Config("nfx.json: root is not 64 hex".into()))?;
+    let video = VideoAddr::parse(
+        field("video")?
+            .as_str()
+            .ok_or_else(|| Error::Config("nfx.json: video".into()))?,
+    )?;
+    let segs = field("segs")?
+        .as_u64()
+        .ok_or_else(|| Error::Config("nfx.json: segs".into()))?;
+    Ok((root, video, segs))
+}
+
 impl Package {
     /// Read `<dir>/nfx.json` and verify the hash list in `<dir>/store` against it.
     pub fn open(dir: &Path) -> Result<Self> {
-        let meta: Value = serde_json::from_slice(&std::fs::read(dir.join("nfx.json"))?)
-            .map_err(|e| Error::Config(format!("nfx.json: {e}")))?;
-        let field = |k: &str| {
-            meta.get(k)
-                .ok_or_else(|| Error::Config(format!("nfx.json: missing {k}")))
-        };
-        let root_hex = field("root")?
-            .as_str()
-            .ok_or_else(|| Error::Config("nfx.json: root".into()))?;
-        let mut root = [0u8; 32];
-        hex::decode_to_slice(root_hex, &mut root)
-            .map_err(|_| Error::Config("nfx.json: root is not 64 hex".into()))?;
-        let video = VideoAddr::parse(
-            field("video")?
-                .as_str()
-                .ok_or_else(|| Error::Config("nfx.json: video".into()))?,
-        )?;
-        let segs = field("segs")?
-            .as_u64()
-            .ok_or_else(|| Error::Config("nfx.json: segs".into()))?;
+        let (root, video, segs) = read_meta(&std::fs::read(dir.join("nfx.json"))?)?;
         let store = FsStore::open(dir.join("store"))?;
-        let list = HashList::verify(&store.get(root_hex)?, &root, &video, segs)?;
+        let list = HashList::verify(&store.get(&hex::encode(root))?, &root, &video, segs)?;
         Ok(Self {
             store,
             root,
@@ -116,4 +140,192 @@ impl Package {
             description: description.to_owned(),
         })
     }
+}
+
+/// Why [`import`] took nothing.
+#[derive(Debug, thiserror::Error)]
+pub enum ImportError {
+    /// The package is refused: what about it, for stderr. Never a path or a file's content.
+    #[error("the package is refused: {0}")]
+    Refused(&'static str),
+    /// The node's store could not take a file.
+    #[error("the store: {0}")]
+    Store(NodeError),
+}
+
+/// A package [`import`] took into the node's store.
+pub struct Imported {
+    /// The package, read from the node's store.
+    pub package: Package,
+    /// The files the store did not hold before: what to take back out when the publish
+    /// goes no further ([`forget`]).
+    pub added: Vec<String>,
+}
+
+/// Copy the package at `dir` into `store`, checking everything about it, as `publish` over the
+/// control socket does (`docs/nfx/control.md` §4.9). Refused: a path that is not absolute; a
+/// directory reached through a symlink at its last component, not this user's, or writable by
+/// group or others; in it or in its `store`, any entry that is a symlink, is neither a regular
+/// file nor a directory, or is not this user's; a file over [`MAX_IMPORT_FILE`], or not of the
+/// size the hash list declares; and any file that does not hash to its name. Every file is
+/// opened by name in the directory held, following no symlink, and hashed as it is copied, so
+/// what is kept is what the hash list names whatever the package directory holds. Refused, the
+/// store keeps nothing of it. Blocking: run it off the runtime.
+pub fn import(dir: &Path, store: &FsStore) -> core::result::Result<Imported, ImportError> {
+    use ImportError::Refused;
+    if !dir.is_absolute() {
+        return Err(Refused("not an absolute path"));
+    }
+    let own = rustix::process::geteuid().as_raw();
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let pkg = rustix::fs::openat(rustix::fs::CWD, dir, flags, Mode::empty())
+        .map_err(|_| Refused("not a directory that can be opened (a symlink is refused)"))?;
+    let st = rustix::fs::fstat(&pkg).map_err(|_| Refused("cannot be read"))?;
+    if st.st_uid != own {
+        return Err(Refused("belongs to another user"));
+    }
+    if st.st_mode & 0o022 != 0 {
+        return Err(Refused("is writable by group or others"));
+    }
+    entries_are_plain(&pkg, own)?;
+    let (root, video, segs) = read_meta(&read_in(&pkg, "nfx.json", MAX_META, own)?)
+        .map_err(|_| Refused("nfx.json is not a package's"))?;
+    let files = rustix::fs::openat(&pkg, "store", flags, Mode::empty())
+        .map_err(|_| Refused("has no store directory"))?;
+    entries_are_plain(&files, own)?;
+    let root_hex = hex::encode(root);
+    let list_bytes = read_in(&files, &root_hex, hashlist::MAX_BYTES as u64, own)?;
+    let list = HashList::verify(&list_bytes, &root, &video, segs)
+        .map_err(|_| Refused("its hash list is not valid"))?;
+    let mut added = Vec::new();
+    let copied = (|| {
+        put(store, &root_hex, &list_bytes, &mut added)?;
+        let mut seen = BTreeSet::new();
+        for f in &list.files {
+            if !seen.insert(f.sha256.as_str()) {
+                continue;
+            }
+            if f.size > MAX_IMPORT_FILE {
+                return Err(Refused("a file is too large to publish over the socket"));
+            }
+            let bytes = read_in(&files, &f.sha256, f.size, own)?;
+            if bytes.len() as u64 != f.size {
+                return Err(Refused("a file is not the size its hash list declares"));
+            }
+            put(store, &f.sha256, &bytes, &mut added)?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = copied {
+        forget(store, &added);
+        return Err(e);
+    }
+    Ok(Imported {
+        package: Package {
+            store: store.clone(),
+            root,
+            video,
+            segs,
+            list,
+        },
+        added,
+    })
+}
+
+/// Take the files `added` back out of `store`: an import that went no further.
+pub fn forget(store: &FsStore, added: &[String]) {
+    for sha in added {
+        let _ = store.remove(sha);
+    }
+}
+
+/// Store `bytes` as `sha`, only if they hash to it; note it in `added` when it is new.
+fn put(
+    store: &FsStore,
+    sha: &str,
+    bytes: &[u8],
+    added: &mut Vec<String>,
+) -> core::result::Result<(), ImportError> {
+    let had = store.has(sha);
+    store.put_verified(sha, bytes).map_err(|e| match e {
+        NodeError::Poisoned { .. } => ImportError::Refused("a file is not what its hash list says"),
+        e => ImportError::Store(e),
+    })?;
+    if !had {
+        added.push(sha.to_owned());
+    }
+    Ok(())
+}
+
+/// Whether every entry of the directory `dir` is a regular file or a directory of the user
+/// `own`, none a symlink. Refused at [`MAX_ENTRIES`] entries.
+fn entries_are_plain(dir: &OwnedFd, own: u32) -> core::result::Result<(), ImportError> {
+    use ImportError::Refused;
+    let list = rustix::fs::Dir::read_from(dir).map_err(|_| Refused("cannot be listed"))?;
+    for (n, entry) in list.enumerate() {
+        if n > MAX_ENTRIES {
+            return Err(Refused("holds too many entries"));
+        }
+        let entry = entry.map_err(|_| Refused("cannot be listed"))?;
+        let name = entry.file_name();
+        if name.to_bytes() == b"." || name.to_bytes() == b".." {
+            continue;
+        }
+        let st = rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|_| Refused("an entry cannot be read"))?;
+        let kind = FileType::from_raw_mode(st.st_mode);
+        if kind.is_symlink() {
+            return Err(Refused("holds a symlink"));
+        }
+        if !kind.is_file() && !kind.is_dir() {
+            return Err(Refused(
+                "holds an entry that is neither a file nor a directory",
+            ));
+        }
+        if st.st_uid != own {
+            return Err(Refused("holds an entry of another user"));
+        }
+    }
+    Ok(())
+}
+
+/// The file `name` in the directory `dir`, read whole: opened following no symlink, a regular
+/// file of the user `own`, of at most `max` bytes. `name` is one this module chose, or a
+/// sha256 in hex.
+fn read_in(
+    dir: &OwnedFd,
+    name: &str,
+    max: u64,
+    own: u32,
+) -> core::result::Result<Vec<u8>, ImportError> {
+    use ImportError::Refused;
+    if name != "nfx.json" && !is_sha256_name(name) {
+        return Err(Refused("names a file that is not a sha256"));
+    }
+    // NONBLOCK: a FIFO at the name opens at once instead of waiting, and is refused below.
+    let fd = rustix::fs::openat(
+        dir,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|_| Refused("a file it names is missing or cannot be opened"))?;
+    let file = File::from(fd);
+    let meta = file
+        .metadata()
+        .map_err(|_| Refused("a file cannot be read"))?;
+    if !meta.is_file() || meta.uid() != own {
+        return Err(Refused("a file is not a regular file of the node's user"));
+    }
+    if meta.len() > max {
+        return Err(Refused("a file is larger than it may be"));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.take(max.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|_| Refused("a file cannot be read"))?;
+    if bytes.len() as u64 > max {
+        return Err(Refused("a file is larger than it may be"));
+    }
+    Ok(bytes)
 }
