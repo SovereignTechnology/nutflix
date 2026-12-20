@@ -202,6 +202,16 @@ pub struct ManifestQuery {
     pub videos: Vec<VideoAddr>,
 }
 
+/// What [`Relays::manifests_at_most`] read.
+#[derive(Debug, Clone, Default)]
+pub struct ManifestsRead {
+    /// The current revision of each manifest read that no deletion read withdrew.
+    pub manifests: Vec<Verified<Manifest>>,
+    /// The read of manifests stopped at its cap: the relays hold more of them than were read,
+    /// and the current revision of a video may be among those left unread.
+    pub incomplete: bool,
+}
+
 impl ManifestQuery {
     fn admits(&self, m: &Manifest) -> bool {
         m.addr.namespace() == &self.namespace
@@ -388,11 +398,17 @@ impl Relays {
             .collect())
     }
 
-    /// [`Relays::manifests`], read through the bounded reader ([`Relays::matching`]): at most
-    /// `cap` distinct manifest events that pass NFX-02 and the query are read, whatever a relay
-    /// sends, so at most `cap` revisions come back; and at most `cap` deletions for every
-    /// [`DELETION_ADDRS_PER_REQ`] of them, asked for that many addresses at a time. For a query
-    /// whose answer has no bound of its own: every video of one creator (`authors` alone). The
+    /// [`Relays::manifests`], read through the bounded reader ([`Relays::matching`]), for a
+    /// query whose answer has no bound of its own: every video of one creator (`authors`
+    /// alone). At most `cap` manifest events that pass NFX-02 and the query are read, whatever
+    /// a relay sends, so at most `cap` revisions come back. A revision no newer than one read
+    /// before at its address is not counted, so a relay that keeps every revision of a video
+    /// does not use up the read with them; when the read still stops at `cap`, the answer says
+    /// so ([`ManifestsRead::incomplete`]). Then the deletions of what was read, asked for
+    /// [`DELETION_ADDRS_PER_REQ`] addresses at a time: a deletion is read only when it
+    /// withdraws an address of its request that none read before did, so at most one is read
+    /// per address, and a relay that sends many deletions of one address never leaves
+    /// another's unread. That check never stops at a cap before every address is settled. The
     /// whole call takes about `timeout` at most, and a second more for each deletion request
     /// past the first that `timeout` left no time for.
     pub async fn manifests_at_most(
@@ -400,18 +416,37 @@ impl Relays {
         query: &ManifestQuery,
         timeout: Duration,
         cap: usize,
-    ) -> Result<Vec<Verified<Manifest>>> {
+    ) -> Result<ManifestsRead> {
         self.require_connected().await?;
         let deadline = tokio::time::Instant::now() + timeout;
         let horizon = unix_now().saturating_add(nfx_proto::MAX_CLOCK_SKEW);
-        let filter = manifest_filter(query)?.limit(cap);
-        let events = self
-            .matching(filter, timeout, cap, |e| {
-                Manifest::from_event(e).is_ok_and(|m| query.admits(&m) && m.created_at <= horizon)
+        // One more than `cap` is asked for and read: whether there is more is then known.
+        let over = cap.saturating_add(1);
+        let filter = manifest_filter(query)?.limit(over);
+        // The newest revision read at each address, ranked as `newest_admitted` ranks them.
+        let mut read: BTreeMap<String, (u64, String)> = BTreeMap::new();
+        let mut events = self
+            .matching(filter, timeout, over, |e| {
+                let Ok(m) = Manifest::from_event(e) else {
+                    return false;
+                };
+                if !query.admits(&m) || m.created_at > horizon {
+                    return false;
+                }
+                let a = m.a_tag();
+                let newer = read.get(&a).is_none_or(|(at, id)| {
+                    (m.created_at, std::cmp::Reverse(&e.id)) > (*at, std::cmp::Reverse(id))
+                });
+                if newer {
+                    read.insert(a, (m.created_at, e.id.clone()));
+                }
+                newer
             })
             .await?;
+        let incomplete = events.len() > cap;
+        events.truncate(cap);
         let current = newest_admitted(events, query, horizon);
-        let mut withdrawn = Vec::new();
+        let mut manifests = Vec::with_capacity(current.len());
         for chunk in current.chunks(DELETION_ADDRS_PER_REQ) {
             let named: Vec<&Manifest> = chunk.iter().map(|m| &**m).collect();
             // Each request waits a moment at least: one left no time would take every
@@ -420,17 +455,35 @@ impl Relays {
                 .saturating_duration_since(tokio::time::Instant::now())
                 .max(DELETION_WAIT_MIN);
             let filter = deletion_filter(&named)?;
-            let events = self
-                .matching(filter, left, cap, |e| {
-                    Deletion::from_event(e).is_ok_and(|d| named.iter().any(|m| d.deletes(m)))
-                })
-                .await?;
-            withdrawn.extend(events.iter().filter_map(|e| Deletion::from_event(e).ok()));
+            // Whether each address is still unwithdrawn. Every deletion read withdraws one more,
+            // so the read stops at `named.len()` only once none is left.
+            let mut open = vec![true; named.len()];
+            self.matching(filter, left, named.len(), |e| {
+                let Ok(d) = Deletion::from_event(e) else {
+                    return false;
+                };
+                let mut withdrew = false;
+                for (open, m) in open.iter_mut().zip(&named) {
+                    if *open && d.deletes(m) {
+                        *open = false;
+                        withdrew = true;
+                    }
+                }
+                withdrew
+            })
+            .await?;
+            manifests.extend(
+                chunk
+                    .iter()
+                    .zip(&open)
+                    .filter(|(_, open)| **open)
+                    .map(|(m, _)| m.clone()),
+            );
         }
-        Ok(current
-            .into_iter()
-            .filter(|m| !withdrawn.iter().any(|d| d.deletes(m)))
-            .collect())
+        Ok(ManifestsRead {
+            manifests,
+            incomplete,
+        })
     }
 
     /// When `manifest` was withdrawn by a valid deletion from its author: the `created_at` of
@@ -544,7 +597,7 @@ impl Relays {
         filter: ns::Filter,
         timeout: Duration,
         cap: usize,
-        keep: impl Fn(&Event) -> bool,
+        mut keep: impl FnMut(&Event) -> bool,
     ) -> Result<Vec<Event>> {
         let mut stream = self
             .client

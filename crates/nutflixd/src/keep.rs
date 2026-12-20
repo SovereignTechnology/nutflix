@@ -617,21 +617,49 @@ fn files_of(store: &FsStore, roots: &[&str]) -> io::Result<BTreeSet<String>> {
 /// of a video in `keep` is here but cannot be read or is no hash list: which files are whose is
 /// not known.
 pub fn delete_video(store: &FsStore, root: &str, keep: &[&str]) -> io::Result<usize> {
+    delete_video_sparing(store, root, keep, &BTreeSet::new()).map(|d| d.files)
+}
+
+/// What [`delete_video_sparing`] deleted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Deleted {
+    pub files: usize,
+    /// What they took on disk, each measured as it went: a file that stayed (shared, or already
+    /// gone) counts nothing.
+    pub bytes: u64,
+}
+
+/// [`delete_video`], sparing the files named in `spare` as well, whatever video they are
+/// of: what a node published (docs/nfx/control.md §4.8), whose hash list may be gone. What
+/// went: as many files and bytes as were deleted (an error when one could not be, after the
+/// others were tried).
+pub fn delete_video_sparing(
+    store: &FsStore,
+    root: &str,
+    keep: &[&str],
+    spare: &BTreeSet<String>,
+) -> io::Result<Deleted> {
     let Some(files) = owned_files(store, root)? else {
-        return Ok(0);
+        return Ok(Deleted::default());
     };
-    let kept = files_of(store, keep)?;
+    let mut kept = files_of(store, keep)?;
+    kept.extend(spare.iter().cloned());
     let members: Vec<&str> = files
         .difference(&kept)
         .map(String::as_str)
         .filter(|f| *f != root)
         .collect();
-    let mut deleted = 0;
+    let mut deleted = Deleted::default();
+    let mut went = |bytes: Option<u64>| {
+        if let Some(bytes) = bytes {
+            deleted.files += 1;
+            deleted.bytes = deleted.bytes.saturating_add(bytes);
+        }
+    };
     let mut failed = None;
     for f in members {
         match remove_file_of(store, f) {
-            Ok(true) => deleted += 1,
-            Ok(false) => {}
+            Ok(bytes) => went(bytes),
             Err(e) => failed = failed.or(Some(e)),
         }
     }
@@ -641,17 +669,24 @@ pub fn delete_video(store: &FsStore, root: &str, keep: &[&str]) -> io::Result<us
             format!("deleting a file of {root}: {e}"),
         ));
     }
-    if !kept.contains(root) && remove_file_of(store, root)? {
-        deleted += 1;
+    if !kept.contains(root) {
+        went(remove_file_of(store, root)?);
     }
     Ok(deleted)
 }
 
-/// Delete the store's file `sha`: whether it was there. One already gone is no error.
-fn remove_file_of(store: &FsStore, sha: &str) -> io::Result<bool> {
-    match fs::remove_file(store.dir().join(sha)) {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+/// Delete the store's file `sha`: the bytes it took, or `None` when it was not there. One
+/// already gone is no error.
+fn remove_file_of(store: &FsStore, sha: &str) -> io::Result<Option<u64>> {
+    let path = store.dir().join(sha);
+    let bytes = match fs::symlink_metadata(&path) {
+        Ok(m) => m.len(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    match fs::remove_file(path) {
+        Ok(()) => Ok(Some(bytes)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
 }
@@ -1232,6 +1267,40 @@ mod tests {
         // A video that another kept one shares its root with loses nothing.
         assert_eq!(delete_video(&store, &y, &[&y]).unwrap(), 0);
         assert!(is_whole(&store, &y));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// What a deletion reports is what went: a file spared by name, or one another video
+    /// keeps, counts no byte, and the hash list counts its own.
+    #[test]
+    fn a_deletion_spares_named_files_and_counts_only_the_bytes_that_went() {
+        let dir = tmp("sparing");
+        let store = FsStore::open(dir.join("store")).unwrap();
+        let (shared, named, own): (&[u8], &[u8], &[u8]) =
+            (b"shared with y", b"named by a publication", b"x alone");
+        let x = put_video(&store, "x", &[shared, named, own], true);
+        let y = put_video(&store, "y", &[shared], true);
+        let sha = |b: &[u8]| hex::encode(nfx_proto::sha256(b));
+        let spare = BTreeSet::from([sha(named)]);
+        let list_bytes = fs::metadata(store.dir().join(&x)).unwrap().len();
+        let deleted = delete_video_sparing(&store, &x, &[&y], &spare).unwrap();
+        assert_eq!(
+            deleted,
+            Deleted {
+                files: 2,
+                bytes: own.len() as u64 + list_bytes,
+            }
+        );
+        assert!(store.has(&sha(shared)) && store.has(&sha(named)));
+        assert!(!store.has(&sha(own)) && !store.has(&x));
+        // A spared file keeps a hash list it names too, as a kept root does.
+        let z = put_video(&store, "z", &[b"z alone"], true);
+        let spare = BTreeSet::from([z.clone()]);
+        assert_eq!(
+            delete_video_sparing(&store, &z, &[], &spare).unwrap(),
+            Deleted { files: 1, bytes: 7 }
+        );
+        assert!(store.has(&z));
         let _ = fs::remove_dir_all(&dir);
     }
 

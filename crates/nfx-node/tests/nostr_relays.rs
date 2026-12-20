@@ -335,3 +335,68 @@ async fn readers_honour_deletions_even_on_a_relay_that_keeps_the_manifest() {
     client.shutdown().await;
     relay.shutdown();
 }
+
+/// A bounded read of a creator's videos reads a deletion per address: many deletions of one
+/// video, sent first, never leave another's unread (each counts only when it withdraws an
+/// address none before did). A read that stops at its cap says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bounded_read_settles_every_address_and_says_when_it_stopped_at_its_cap() {
+    let db = nostr_memory::MemoryDatabase::builder()
+        .process_nip09(false)
+        .build();
+    let relay =
+        common::run_local_relay(nostr_sdk::prelude::LocalRelay::builder().database(db)).await;
+    let url = relay.url().await.to_string();
+    let (vector, creator, _) = vector();
+    let client = Relays::connect(std::slice::from_ref(&url), WAIT)
+        .await
+        .unwrap();
+    let now = unix_now();
+    let at = |id: &str| Manifest {
+        addr: nfx_proto::namespace::VideoAddr::new(vector.addr.namespace().clone(), id).unwrap(),
+        ..vector.clone().into_inner()
+    };
+    let (x, y, z) = (
+        vector.clone().into_inner(),
+        at("salt-flats-y"),
+        at("salt-flats-z"),
+    );
+    for m in [&x, &y] {
+        let (ev, _) = sign_manifest(&creator, m, now - 100).await.unwrap();
+        client.publish(&ev).await.unwrap();
+    }
+    // Five deletions of X, newer than Y's, so a relay sends them first.
+    for i in 0..5 {
+        let del = sign_deletion(&creator, &[x.a_tag()], now - 50 + i)
+            .await
+            .unwrap();
+        client.publish(&del).await.unwrap();
+    }
+    let del = sign_deletion(&creator, &[y.a_tag()], now - 90)
+        .await
+        .unwrap();
+    client.publish(&del).await.unwrap();
+    let query = ManifestQuery {
+        namespace: vector.addr.namespace().clone(),
+        authors: vec![creator.public_key().to_hex()],
+        videos: vec![],
+    };
+    let read = client.manifests_at_most(&query, WAIT, 2).await.unwrap();
+    assert!(
+        read.manifests.is_empty(),
+        "both withdrawn: {:?}",
+        read.manifests
+    );
+    assert!(!read.incomplete);
+
+    // Three videos and a cap of two: the read stops there, and says so.
+    let (ev, z) = sign_manifest(&creator, &z, now - 100).await.unwrap();
+    client.publish(&ev).await.unwrap();
+    let read = client.manifests_at_most(&query, WAIT, 2).await.unwrap();
+    assert!(read.incomplete && read.manifests.len() <= 1, "{read:?}");
+    let read = client.manifests_at_most(&query, WAIT, 3).await.unwrap();
+    assert!(!read.incomplete);
+    assert_eq!(read.manifests, vec![z]);
+    client.shutdown().await;
+    relay.shutdown();
+}
