@@ -18,13 +18,39 @@ Status: **design**. Nothing here is built yet; the types will live in
 - A node that serves another user (a service account managed by a person's login) names
   that user with `--control-allow-uid <uid>` and a group the user is in with
   `--control-group <group>`. The directory is then 0710 and the socket 0660, both with
-  that group: members may reach the socket and list nothing in the directory. The node
-  then refuses a directory that grants anything to other, write to the group, or anything
-  to another group. A non-root uid allowed without `--control-group` could not reach the
-  socket at all, so the node refuses to start with that combination.
-- The node takes an exclusive lock on `control.lock` in that directory, then removes any
-  old socket file and binds. A second node on the same directory fails to take the lock
-  and stops; it never removes the first one's socket.
+  that group: members may reach the socket and list nothing in the directory. The node's
+  own user must be in that group too, unless the node runs as root. The node then refuses
+  a directory that grants anything to other, write to the group, or anything to another
+  group. A non-root uid allowed without `--control-group` could not reach the socket at
+  all, so the node refuses to start with that combination.
+- With `--control-group` the node also refuses, before it changes anything:
+  - a directory in a group that the node's user is not in (neither its effective group nor
+    one of its groups), unless the node runs as root. The node could move the directory
+    into the named group but never back, so a start that failed part way would leave it
+    in the wrong group.
+  - a directory with an extended POSIX access ACL: one that names a user or a group, or
+    has a mask. In a 0700 directory the mask lets those entries in to nothing; mode 0710
+    would open the mask, and let them pass through as the group does. A directory without
+    one, the usual case, is not affected, nor is any directory without `--control-group`.
+- The node checks the directory, then takes an exclusive lock on `control.lock` in it. The
+  lock file is mode 0600 whatever the node's umask, so the next start can open it. With
+  the lock held, the node checks the socket's name and removes an old socket file there
+  (below), binds, and sets the socket's mode and group. Only then, as its last step, does
+  it open the directory to the `--control-group` group (0710 in that group). A start that
+  fails or is killed before that step leaves the directory as it was. If the step itself
+  fails after the directory has moved into the group, the node puts the group back, and
+  if it cannot, its error says so. A second node on the same directory fails to take the
+  lock and stops; it never removes the first one's socket or changes the directory.
+- A start refused with `--control-group` leaves the directory as it was, so a start
+  without the group works only if the directory already passed the checks without one. A
+  directory left 0710 by an earlier start with the group is refused without it:
+  `chmod 700` it first.
+- An old socket file is removed only when it belongs to the node's user and nothing is
+  bound to it any more. One that a program still listens on (a program that takes no
+  lock) is left in place, and the node refuses to start.
+- The node binds in the directory it checked, through that directory's descriptor
+  (`/proc/self/fd`), so a directory put at the same path since is never used. Without
+  `/proc` mounted it refuses to start the socket.
 - On each connection the node reads the peer's credentials. The peer's uid must be the
   node's own, or one named by `--control-allow-uid <uid>` (for a node that runs as a
   service account). Any other peer, a member of the group among them, is closed without
@@ -32,7 +58,14 @@ Status: **design**. Nothing here is built yet; the types will live in
 - A client makes the same checks from its side before it sends anything: the directory's
   owner and mode, and that the peer's uid is the socket file's owner. `nutflix-manager`
   is stricter: it connects only to a node of its own user, in a 0700 directory.
-- The path must fit `sun_path` (107 bytes on Linux).
+- `<path>` is absolute and ends in the socket file's name. A path that ends in `/` or `/.`
+  is refused: the node would bind the name before it, and a client could not connect by
+  the path as given.
+- Two paths must fit `sun_path` (107 bytes on Linux): `<path>` itself, and the path the
+  node binds by, `/proc/self/fd/<fd>/<name>`, where `<fd>` is the directory's descriptor
+  and `<name>` the socket file's name. When the directory's own path is shorter than
+  `/proc/self/fd/<fd>`, the second is the longer, and the file name may have to be
+  shorter than the first alone allows.
 - At most 2 connections at once. A third is closed without a reply.
 - Root is not let in unless the node runs as root or `--control-allow-uid 0` says so.
 
@@ -74,12 +107,19 @@ OpenSSH sets the socket's mode, not the directory's.
 - **The node is strict:** an unknown method is `unknown_method`, and an unknown or
   missing field, or a value of the wrong type, is `bad_request`. `null` is never a value
   of a field: a field is given or left out.
+- **No nsec in any field** (ADR 0113). A request with a string anywhere in its `params`
+  (in a list, or inside `settings`) that holds the text `nsec1`, in any case, is refused:
+  `invalid`, with `field` the parameter it is in (`settings` for a setting). The refusal
+  never repeats it. A client makes the same check before it sends. An npub never holds
+  `nsec1`: past its own `npub1`, the bech32 alphabet has no `1`.
 - **A client is lenient:** it ignores reply fields it does not know, and shows a state it
   does not know as "unknown". This is what lets an older window manage a newer node.
 - The first request on a connection must be `hello`. Anything else: `bad_request`.
 - An error is `{"code": …, "message": …}`. `message` is fixed text chosen by the node.
-  `field`, when present, names the parameter or setting the error is about. Neither ever
-  repeats a value the client sent.
+  `field`, when present, names the parameter or setting the error is about: one of the
+  parameter names of §4 or a setting of §4.5, never any other text. Neither ever repeats a
+  value the client sent. A `publish.status` that reports a refused `publish` (§4.9) follows
+  the same rules: its `error` and `field` are what that refusal sent, and nothing else.
 
 ### Error codes
 
@@ -103,8 +143,13 @@ OpenSSH sets the socket's mode, not the directory's.
 
 Classes: **read** changes nothing; **change** alters what the node does; **destructive**
 can lose data or stop the node. Every change and destructive request writes one line to
-the node's stderr: the method, the outcome, and a video address or setting name where
-there is one. Never a key, never a peer's address, never a path.
+the node's stderr: the method, the outcome, and a video or setting name where there is
+one. Never a key, never a peer's address, never a path. A video is written as its
+namespace and video id (`nfx:testnet:1:big-buck-bunny`), and only when its address parses
+as a video's address; never its creator, which is checked only to be 64 hex digits, as a
+secret key in hex is too. Nor is it written when its network or its video id holds a key
+as §4.1 tells one (a video id can be a whole nsec): the line then has the method and the
+outcome only.
 
 ### 4.1 `hello` (read)
 
@@ -112,7 +157,14 @@ there is one. Never a key, never a peer's address, never a path.
 {"proto": 1, "client": "nutflix-manager/0.1.0"}
 ```
 
-`client` is at most 64 characters and is only written to the log.
+`client` is at most 64 characters and is only written to the log, and only when it has
+the form `name` or `name/version`: a name of 1 to 32 characters of `a-z`, `0-9` and `-`
+that starts with a letter, and a version of 1 to 24 characters of `a-z`, `0-9`, `.`, `+`
+and `-`. Any other name is not written. A `client` that holds an nsec (the text `nsec1`, in
+any case, as in every field: §3), or 64 hex digits in a row as a key file holds a secret
+key, is refused: `invalid`, field `client`. The 64 hex digits are refused here only:
+elsewhere hex names things (a creator, an `attempt`). The same test keeps an address that
+holds a key out of the log (§4).
 
 ```json
 {"proto": 1, "version": "0.2.0", "node": "<64 hex>", "caps": ["library", "lookup", "publish", "settings", "shutdown"],
@@ -129,6 +181,9 @@ there is one. Never a key, never a peer's address, never a path.
 - `pinned` names the settings the command line fixed.
 - `namespaces` are the namespaces of the videos the node holds, most used first; a client
   offers the first as the default for `lookup`.
+
+A `hello` the node fails to answer is `internal`, and greets nobody: what follows it is
+`bad_request` until a `hello` is answered.
 
 ### 4.2 `status` (read)
 
@@ -349,9 +404,9 @@ terminal can still delete them.)
 ```
 
   `a` and `relays` are what the `publish` replied; `error` and `field` are the error it
-  answered. A reply is exactly one of these three forms: running with nothing else, both
-  `a` and `relays` with no error, or `error` (with `field` where there is one) with
-  neither of the others. A client refuses any other mix, as it refuses a reply of the
+  answered, as it was sent (§3): the code, and `field` only as a parameter's name. A reply
+  is exactly one of these three forms: running with nothing else, both `a` and `relays`
+  with no error, or `error` (with `field` where there is one) with neither of the others. A client refuses any other mix, as it refuses a reply of the
   wrong shape. The node keeps the outcomes of its last 16 attempts until it stops. An attempt
   it does not hold (one it never started, one older than those 16, or one from before the
   node restarted): `not_found`. A client that lost a `publish` reply asks at most once a
