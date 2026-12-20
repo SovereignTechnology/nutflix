@@ -400,26 +400,60 @@ pub fn played_renditions(store: &FsStore, root: &str, served: &BTreeSet<String>)
         .collect()
 }
 
-/// Every file of the videos `roots`; a root whose hash list is not here stands for itself.
-fn files_of(store: &FsStore, roots: &[&str]) -> BTreeSet<String> {
-    roots
-        .iter()
-        .flat_map(|root| {
-            video_files(store, root).map_or_else(|| BTreeSet::from([(*root).to_owned()]), |f| f.0)
-        })
-        .collect()
+/// The files of the video `root` (its hash list and every file it names), for deleting:
+/// `None` when its hash list is not in the store. An error when it is there but cannot be read
+/// or is no hash list: which files the video has is not known then.
+fn owned_files(store: &FsStore, root: &str) -> io::Result<Option<BTreeSet<String>>> {
+    if !store.has(root) {
+        return Ok(None);
+    }
+    let bytes = store
+        .get(root)
+        .map_err(|e| io::Error::other(format!("the hash list {root} cannot be read: {e}")))?;
+    let list: HashList = serde_json::from_slice(&bytes).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{root} is no hash list: {e}"),
+        )
+    })?;
+    let mut files: BTreeSet<String> = list
+        .files
+        .into_iter()
+        .map(|f| f.sha256)
+        .filter(|sha| is_sha256_name(sha))
+        .collect();
+    files.insert(root.to_owned());
+    Ok(Some(files))
+}
+
+/// Every file of the videos `roots`; a root whose hash list is not here stands for itself. An
+/// error when the hash list of one is here but cannot be read ([`owned_files`]): what that
+/// video owns is not known, so nothing may be deleted on the strength of this.
+fn files_of(store: &FsStore, roots: &[&str]) -> io::Result<BTreeSet<String>> {
+    let mut all = BTreeSet::new();
+    for root in roots {
+        match owned_files(store, root)? {
+            Some(files) => all.extend(files),
+            None => {
+                all.insert((*root).to_owned());
+            }
+        }
+    }
+    Ok(all)
 }
 
 /// Delete the files of the video `root` that no video in `keep` (roots) uses, its hash list
 /// last and only once every other file is gone, so that a call after a failure finds what is
 /// left. Returns how many went; a file already gone is no failure. An error when a file could
 /// not be deleted: the copy is not gone, and calling again retries. A video whose hash list is
-/// not here has nothing to find.
+/// not here has nothing to find. An error too, with nothing deleted, when its hash list or that
+/// of a video in `keep` is here but cannot be read or is no hash list: which files are whose is
+/// not known.
 pub fn delete_video(store: &FsStore, root: &str, keep: &[&str]) -> io::Result<usize> {
-    let Some((files, _)) = video_files(store, root) else {
+    let Some(files) = owned_files(store, root)? else {
         return Ok(0);
     };
-    let kept = files_of(store, keep);
+    let kept = files_of(store, keep)?;
     let members: Vec<&str> = files
         .difference(&kept)
         .map(String::as_str)
@@ -459,10 +493,11 @@ fn remove_file_of(store: &FsStore, sha: &str) -> io::Result<bool> {
 /// behind when the app stopped before they ended. Only files named by a sha256 are touched,
 /// and temporary files another process left; directories (iroh-blobs' index) are not.
 /// Returns how many went; an error, once every other file was tried, when one could not be
-/// deleted (one already gone is no failure). Run it only while nothing else plays from the
-/// store.
+/// deleted (one already gone is no failure). An error, with nothing deleted, when the hash
+/// list of a video in `keep` is here but cannot be read ([`delete_video`]). Run it only while
+/// nothing else plays from the store.
 pub fn sweep(store: &FsStore, keep: &[&str]) -> io::Result<usize> {
-    let kept = files_of(store, keep);
+    let kept = files_of(store, keep)?;
     let ours = format!("-{}-", std::process::id());
     let mut deleted = 0;
     let mut failed = None;
@@ -501,11 +536,37 @@ pub fn sweep(store: &FsStore, keep: &[&str]) -> io::Result<usize> {
 /// Distinguishes the temporary files of writes one process makes at once.
 static WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// What [`write_atomic`] fails with once the new file is in place: its directory could not be
+/// synced, so the rename may not survive a crash. [`renamed`] tells it apart.
+#[derive(Debug)]
+struct NotDurable(io::Error);
+
+impl std::fmt::Display for NotDurable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "written, but it may not survive a crash: {}", self.0)
+    }
+}
+
+impl std::error::Error for NotDurable {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+/// Whether `e`, from [`write_atomic`] or a save through it, came after the rename: the new
+/// file is in place and every reader finds it, only whether it survives a crash is in doubt.
+/// A copy held in memory then stays the new one; any other error left the old file.
+#[must_use]
+pub fn renamed(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|inner| inner.is::<NotDurable>())
+}
+
 /// Write `bytes` to `path` so that a reader finds the old file or the whole new one: a
 /// temporary file of this write's own beside it (created exclusively, never shared with
 /// another write), synced, then renamed over it, and the directory synced so that the rename
-/// lasts. An error means the write may not last: where a directory cannot be synced, that it
-/// could not be (on Windows, where a directory cannot be opened, the rename is all there is).
+/// lasts. An error before the rename leaves the old file. One after it, when the directory
+/// cannot be synced, says so ([`renamed`]): the new file is in place, but may not last (on
+/// Windows, where a directory cannot be opened, the rename is all there is).
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(io::Error::other(format!(
@@ -531,7 +592,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let _ = fs::remove_file(&tmp);
     }
     written?;
-    sync_dir(dir)
+    sync_dir(dir).map_err(|e| io::Error::other(NotDurable(e)))
 }
 
 /// Make a rename in `dir` durable.
@@ -936,6 +997,44 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A hash list that is here but cannot be read leaves who owns what unknown: nothing is
+    /// deleted, by a removal or a sweep, and saying so; once it can be read, they go on.
+    #[test]
+    fn an_unreadable_hash_list_deletes_nothing() {
+        let dir = tmp("unreadable-list");
+        let store = FsStore::open(dir.join("store")).unwrap();
+        let shared: &[u8] = b"a file both videos have";
+        let x = put_video(&store, "x", &[shared, b"x only"], true);
+        let y = put_video(&store, "y", &[shared, b"y only"], true);
+        let path = store.dir().join(&y);
+        let good = fs::read(&path).unwrap();
+        let mut rotted = good.clone();
+        rotted[0] ^= 1;
+        fs::write(&path, &rotted).unwrap();
+        assert!(store.has(&y) && store.get(&y).is_err());
+
+        // y kept, its list unreadable: x's shared file may be y's, so nothing goes.
+        assert!(delete_video(&store, &x, &[&y]).is_err());
+        assert!(sweep(&store, &[&y]).is_err());
+        assert!(is_whole(&store, &x), "nothing deleted");
+        // y itself: its files are not known, so it stays, and saying so.
+        assert!(delete_video(&store, &y, &[&x]).is_err());
+        assert!(store.dir().join(&y).exists());
+        // Not a hash list at all, though it matches its name: the same.
+        let junk = store.put(b"not a hash list").unwrap();
+        assert_eq!(
+            delete_video(&store, &junk, &[]).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(store.has(&junk));
+
+        // Readable again: x goes but the shared file.
+        fs::write(&path, &good).unwrap();
+        assert_eq!(delete_video(&store, &x, &[&y]).unwrap(), 2);
+        assert!(is_whole(&store, &y));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_sweep_leaves_only_what_is_kept() {
         let dir = tmp("sweep");
@@ -977,8 +1076,15 @@ mod tests {
             "no temporary file left"
         );
         // Not a file path, or no directory to write in: an error, nothing written.
-        assert!(write_atomic(Path::new("/"), b"x").is_err());
-        assert!(write_atomic(&dir.join("absent").join("f.json"), b"x").is_err());
+        let refused = write_atomic(Path::new("/"), b"x").unwrap_err();
+        assert!(!renamed(&refused));
+        assert!(!renamed(
+            &write_atomic(&dir.join("absent").join("f.json"), b"x").unwrap_err()
+        ));
+        // A directory that cannot be synced comes after the rename: told apart.
+        assert!(renamed(&io::Error::other(NotDurable(io::Error::other(
+            "no sync"
+        )))));
         let _ = fs::remove_dir_all(&dir);
     }
 

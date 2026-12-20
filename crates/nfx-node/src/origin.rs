@@ -179,33 +179,42 @@ impl Origin {
     /// Serve the video whose hash list is `root` no more: it is answered `404` from now on, and
     /// nothing more is pulled for it. A pull for it already under way is waited for, so that
     /// when this returns nothing of it is written to the store any more and its files are the
-    /// caller's to delete. A file another held video lists is still served as that one's.
+    /// caller's to delete. A hold of it made while this waits is undone too: when this returns
+    /// the root is not held, whatever came in between (a caller that wants it held again holds
+    /// it after this returns). A file another held video lists is still served as that one's.
     /// Withdrawing a root not held here is harmless.
     pub async fn release(&self, root: &str) {
-        {
-            let mut index = self.index.write().unwrap_or_else(PoisonError::into_inner);
-            let index = &mut *index;
-            index.videos.remove(root);
-            let videos = &index.videos;
-            index.files.retain(|sha, owner| {
-                if owner != root {
-                    return true;
-                }
-                match videos.iter().find(|(_, v)| v.types.contains_key(sha)) {
-                    Some((other, _)) => {
-                        other.clone_into(owner);
-                        true
-                    }
-                    None => false,
-                }
-            });
-        }
-        let flight = self.flights.lock().await.remove(root);
-        if let Some(flight) = flight {
+        loop {
+            self.unindex(root);
+            let flight = self.flights.lock().await.remove(root);
+            let Some(flight) = flight else {
+                return;
+            };
             // A pull in flight ends before this returns; one waiting behind it finds the root
-            // no longer held and pulls nothing.
+            // no longer held and pulls nothing. A hold made meanwhile, and what it pulled, go
+            // at the next turn.
             drop(flight.lock().await);
         }
+    }
+
+    /// Take `root` out of the index: its files go with it, but those another held video lists.
+    fn unindex(&self, root: &str) {
+        let mut index = self.index.write().unwrap_or_else(PoisonError::into_inner);
+        let index = &mut *index;
+        index.videos.remove(root);
+        let videos = &index.videos;
+        index.files.retain(|sha, owner| {
+            if owner != root {
+                return true;
+            }
+            match videos.iter().find(|(_, v)| v.types.contains_key(sha)) {
+                Some((other, _)) => {
+                    other.clone_into(owner);
+                    true
+                }
+                None => false,
+            }
+        });
     }
 
     /// Whether the video whose hash list is `root` is served here.

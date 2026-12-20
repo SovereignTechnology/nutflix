@@ -434,10 +434,11 @@ enum Control {
     /// it when `None`), for no deletion: in one step, as [`Control::Forget`] does for those a
     /// deletion withdrew, stop serving their start-up files and leave each of their stream rooms
     /// that no other served revision needs. Nothing is noted against them: one admitted again is
-    /// served again.
+    /// served again. `applied`, when given, is told once that is done.
     Release {
         manifest_a: String,
         root: Option<String>,
+        applied: Option<oneshot::Sender<()>>,
     },
     /// Read this manifest's beacons for `stun` endpoints, unless a deletion withdrew it and no
     /// revision of it is served.
@@ -818,15 +819,20 @@ impl Mesh {
     /// the address when `None`), for no deletion: stop serving their start-up files and leave
     /// their stream rooms, in one step, as [`Mesh::forget`] does for the revisions a deletion
     /// withdrew. A stream room another served revision needs stays, serving that one's segments.
-    /// Nothing is noted against them: a later [`Mesh::admit`] of one serves it again.
+    /// Nothing is noted against them: a later [`Mesh::admit`] of one serves it again. Returns
+    /// once the mesh has done it: from then on no request is answered from them.
     pub async fn release(&self, manifest_a: &str, root: Option<&str>) -> Result<()> {
+        let stopped = || NodeError::Transport("the mesh stopped".into());
+        let (applied, done) = oneshot::channel();
         self.control
             .send(Control::Release {
                 manifest_a: manifest_a.to_owned(),
                 root: root.map(str::to_owned),
+                applied: Some(applied),
             })
             .await
-            .map_err(|_| NodeError::Transport("the mesh stopped".into()))
+            .map_err(|_| stopped())?;
+        done.await.map_err(|_| stopped())
     }
 
     /// Serve the start-up files of a verified hash list, its `manifest`'s (NFX-10 §6.10). The
@@ -1549,7 +1555,11 @@ impl State {
                 // What the manifest's beacons named counts no longer.
                 self.select_stun(Instant::now(), true);
             }
-            Control::Release { manifest_a, root } => {
+            Control::Release {
+                manifest_a,
+                root,
+                applied,
+            } => {
                 // As a deletion's withdrawal, but nothing is noted: none is refused later.
                 let gone = |r: &Revision| {
                     r.manifest_a == manifest_a && root.as_ref().is_none_or(|x| *x == r.root)
@@ -1560,6 +1570,9 @@ impl State {
                 self.after_leaving(left || changed).await;
                 self.resubscribe_stun().await;
                 self.select_stun(Instant::now(), true);
+                if let Some(applied) = applied {
+                    let _ = applied.send(());
+                }
             }
             Control::Serves(a, reply) => {
                 let _ = reply.send(self.serves_address(&a));

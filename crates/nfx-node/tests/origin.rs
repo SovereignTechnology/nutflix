@@ -259,6 +259,85 @@ async fn a_released_video_is_not_served_and_pulls_nothing_more() {
     );
 }
 
+/// A swarm whose every pull waits until the test lets it go on, then has nothing.
+struct Gated {
+    started: std::sync::atomic::AtomicUsize,
+    gate: tokio::sync::Semaphore,
+}
+
+impl nfx_node::origin::Pull for Gated {
+    fn pull<'a>(
+        &'a self,
+        _manifest: &'a Manifest,
+        _sha: &'a str,
+        _store: &'a dyn ContentStore,
+    ) -> nfx_node::origin::BoxFuture<'a, nfx_node::Result<()>> {
+        self.started
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async {
+            self.gate.acquire().await.unwrap().forget();
+            Err(nfx_node::NodeError::Collection("no seeder".into()))
+        })
+    }
+}
+
+/// A hold made while a release waits for a pull in flight does not outlive the release: when
+/// `release` returns the root is not held, so its files are the caller's to delete.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hold_made_while_a_release_waits_is_undone_by_it() {
+    use std::sync::atomic::Ordering;
+    let (store, v) = vector_store(&tmp("origin-release-race"));
+    let store = Arc::new(store);
+    let pull = Arc::new(Gated {
+        started: 0.into(),
+        gate: tokio::sync::Semaphore::new(0),
+    });
+    let origin = Arc::new(Origin::new(store.clone(), Some(pull.clone())));
+    origin.hold(&v.manifest).await.unwrap();
+    let root = v.manifest.root_hex();
+    let seg = v
+        .list
+        .files
+        .iter()
+        .find(|f| f.role == Role::Segment)
+        .unwrap();
+    store.remove(&seg.sha256).unwrap();
+
+    // A miss is pulled, and the pull waits at the gate.
+    let getting = {
+        let (origin, path) = (origin.clone(), format!("/{root}/{}.m4s", seg.sha256));
+        tokio::spawn(async move { call(&origin, Method::GET, &path).await.0 })
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while pull.started.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the pull started");
+
+    // The release waits for that pull; a hold comes in meanwhile.
+    let releasing = {
+        let (origin, root) = (origin.clone(), root.clone());
+        tokio::spawn(async move { origin.release(&root).await })
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while origin.holds(&root) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the release took it out of the index");
+    origin.hold(&v.manifest).await.unwrap();
+    assert!(origin.holds(&root), "held again meanwhile");
+    assert!(!releasing.is_finished(), "the release still waits");
+
+    pull.gate.add_permits(1);
+    releasing.await.unwrap();
+    assert_eq!(getting.await.unwrap(), StatusCode::BAD_GATEWAY);
+    assert!(!origin.holds(&root), "the release came last");
+}
+
 /// One request over a fresh HTTP/1.1 connection.
 async fn http(
     addr: std::net::SocketAddr,

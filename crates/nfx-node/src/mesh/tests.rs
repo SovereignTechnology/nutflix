@@ -2175,6 +2175,7 @@ async fn a_released_revision_goes_alone_and_is_served_again_when_admitted_again(
     let release = |root: Option<&str>| Control::Release {
         manifest_a: owner(),
         root: root.map(str::to_owned),
+        applied: None,
     };
 
     // A, the earlier one, let go of: B stays, alone, in the room they shared.

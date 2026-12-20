@@ -6,10 +6,13 @@ const $ = (id) => document.getElementById(id);
 const lines = (s) => s.split('\n').map((x) => x.trim()).filter(Boolean);
 let hls = null;
 let test = null;
-/** The video playing: { a, root, title } once watch() resolved it. */
+/** The video playing: { a, root, title, play } once watch() resolved it; `play` is the app's
+ * number for this play, which every report on it names. */
 let playing = null;
 /** Counts the watches asked for: a reply to one a later one replaced is dropped. */
 let watchSeq = 0;
+/** The video the last watch asked for, until its reply: removing it cancels that watch. */
+let watchingA = null;
 
 function say(text) {
   $('msg').textContent = text;
@@ -61,9 +64,12 @@ function stopPlayer() {
 
 async function watch(a) {
   const seq = ++watchSeq;
+  watchingA = a;
   // The last play ends here, its last count told first: the app deletes its files unless it
   // was kept.
   await sendProgress();
+  // Removed meanwhile, or another watch asked for: this one goes no further.
+  if (seq !== watchSeq) return;
   stopPlayer();
   say('Resolving the manifest and waiting for a seeder…');
   report('watching', { a });
@@ -71,15 +77,17 @@ async function watch(a) {
   try {
     w = await invoke('watch', { a });
   } catch (e) {
-    if (seq !== watchSeq) return; // a later watch replaced this one: it speaks for itself
+    if (seq !== watchSeq) return; // a later watch or a removal replaced this one
+    watchingA = null;
     throw e;
   }
-  // Another watch was asked for meanwhile: that one plays, not this one.
+  // Another watch was asked for meanwhile, or the video removed: this one does not play.
   if (seq !== watchSeq) return;
+  watchingA = null;
   $('title').textContent = w.title;
   say(`Playing ${w.video}. Every file is checked against its sha256 before it plays.`);
   report('resolved', { root: w.root, title: w.title });
-  playing = { a: w.a, root: w.root, title: w.title };
+  playing = { a: w.a, root: w.root, title: w.title, play: w.play };
   Object.assign(track, { played: 0, last: null, sent: 0 });
   refreshHistory().catch(() => {});
   const video = $('v');
@@ -127,8 +135,8 @@ function sendProgress() {
   track.sent = Date.now();
   // A video watched to its end starts from the beginning next time.
   const position = v.ended ? 0 : v.currentTime;
-  const { a, root } = playing;
-  return invoke('progress', { a, root, position, played: track.played }).catch(() => {});
+  const { a, root, play } = playing;
+  return invoke('progress', { play, a, root, position, played: track.played }).catch(() => {});
 }
 
 $('v').addEventListener('playing', () => {
@@ -206,6 +214,12 @@ async function refreshHistory() {
 }
 
 async function removeVideo(a) {
+  // A watch of it still under way (waiting for the last play's count, or for the app) is
+  // over: whatever its reply, nothing of it plays.
+  if (watchingA === a) {
+    watchSeq += 1;
+    watchingA = null;
+  }
   if (playing && playing.a === a) {
     stopPlayer();
     $('title').textContent = '';

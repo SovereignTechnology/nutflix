@@ -98,7 +98,8 @@ impl WebSwarms {
     /// The node let go of the revisions of manifest address `a` whose hash list is `root` (every
     /// one of the address when `None`), for no deletion: they are unregistered, and the tracker and
     /// the bridge leave what they alone held, as at a withdrawal ([`WebSwarms::withdraw`]). No date
-    /// is noted: one admitted again is registered again. Returns what a withdrawal does.
+    /// is noted: one admitted again is registered again. Returns what a withdrawal does, once the
+    /// bridge has done what it was told: from then on it serves none of their segments.
     pub(crate) async fn release(
         &self,
         tracker: &Tracker,
@@ -111,7 +112,13 @@ impl WebSwarms {
         let w = self
             .registry()
             .remove(|r| r.a == a && root.is_none_or(|x| r.manifest.root_hex() == x));
-        Self::carry_out(&self.registry, tracker, bridge, store, w).await
+        let kept_for = Self::carry_out(&self.registry, tracker, bridge, store, w).await;
+        if let Some(bridge) = bridge {
+            // The bridge answers this after everything it was told before (its leaves and
+            // joins above): an acknowledgement that they are done.
+            let _ = bridge.swarms().await;
+        }
+        kept_for
     }
 
     /// Have the tracker and the bridge do what withdrawing or releasing revisions left to do
@@ -483,6 +490,22 @@ pub(crate) mod tests {
         (dir.clone(), Arc::new(FsStore::open(&dir).unwrap()))
     }
 
+    /// A test's own directory, removed when it is dropped: at the end of the test, or as a
+    /// failing one unwinds.
+    struct Scratch(std::path::PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// [`store`] in a [`Scratch`] directory.
+    fn scratch_store(name: &str) -> (Scratch, Arc<FsStore>) {
+        let (dir, store) = store(name);
+        (Scratch(dir), store)
+    }
+
     /// `author`'s revision dated `at` of a video in renditions `ids`, its hash list and every
     /// playlist in `store`: segments that `salt` makes its own, a different hash list.
     pub(crate) fn revision(
@@ -624,7 +647,7 @@ pub(crate) mod tests {
     /// With no root named, every revision of the address goes.
     #[test]
     fn a_revision_let_go_of_goes_alone_and_may_come_back() {
-        let (dir, store) = store("release");
+        let (_dir, store) = scratch_store("release");
         let (a, la) = revision(&store, &creator('a'), 100, &["720p", "360p"], "a");
         let (b, lb) = revision(&store, &creator('a'), 200, &["720p", "1080p"], "b");
         let addr = a.a_tag();
@@ -657,7 +680,6 @@ pub(crate) mod tests {
         let mut all = vec![ih("720p"), ih("360p"), ih("1080p")];
         all.sort();
         assert_eq!(refused, all);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The same two revisions, A admitted last (a watch resolved it before B was published): the
