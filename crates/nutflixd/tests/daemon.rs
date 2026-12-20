@@ -4003,12 +4003,13 @@ fn received(daemon: &Daemon, root: &str) -> u64 {
 }
 
 /// A video added by address: refused whole when the cap has no room for it (its hash list and
-/// playlists fetched to size it, no segment, nothing recorded); then recorded, fetched and
-/// seeded; paused, its files kept; resumed with no fetch; and removed with its files. A video
-/// the node published keeps its files.
+/// playlists fetched to size it, no segment, nothing recorded); let go of when it cannot be
+/// recorded; then recorded, fetched and seeded; paused, its files kept; resumed with no fetch
+/// (and let go of again, still paused, when that cannot be recorded); and removed with its
+/// files, finishing a deletion cut short.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_added_video_is_fetched_seeded_paused_resumed_and_removed() {
-    use nutflixd::keep::{Kept, KeptVideo, Reason, Reasons, is_whole};
+    use nutflixd::keep::{Kept, Reason, is_whole};
     use nutflixd::library::{Library, LibraryError};
 
     let seed_dir = scratch("library-seed");
@@ -4041,13 +4042,26 @@ async fn an_added_video_is_fetched_seeded_paused_resumed_and_removed() {
     assert!(library.list(&viewer).videos.is_empty());
     assert!(!viewer.state().contains_key(&a), "nothing runs");
 
+    // Taken on by the node but not recorded (a directory stands where `kept.json` goes): let
+    // go of, and a second add starts afresh.
     library.set_cap(u64::MAX);
+    std::fs::create_dir(&path).unwrap();
+    let unrecorded = library.add(&viewer, &a, WAIT).await.unwrap_err();
+    assert!(matches!(unrecorded, LibraryError::Io(_)), "{unrecorded}");
+    assert!(!viewer.state().contains_key(&a), "let go of");
+    assert!(viewer.held_roots().is_empty());
+    assert!(library.list(&viewer).videos.is_empty());
+    std::fs::remove_dir(&path).unwrap();
+
     let added = library.add(&viewer, &a, WAIT).await.unwrap();
     assert_eq!(added.reasons, [Reason::Downloaded]);
     assert_eq!((added.a.as_str(), added.paused), (a.as_str(), false));
     assert_eq!(added.title, net.manifest.title);
     let size = added.size;
     assert!(size > 0);
+    // Its hash list and playlists are here: counted, as a list shows them.
+    assert!(added.held > 0 && added.held <= size, "{added:?}");
+    assert_eq!(library.list(&viewer).videos[0].held, added.held);
     let again = library.add(&viewer, &a, WAIT).await.unwrap_err();
     assert!(matches!(again, LibraryError::Conflict(_)), "{again}");
     until_state(&viewer, &a, &VideoState::Seeding).await;
@@ -4093,6 +4107,18 @@ async fn an_added_video_is_fetched_seeded_paused_resumed_and_removed() {
         assert!(matches!(e, LibraryError::NotFound), "{e}");
     }
 
+    // Started again but not recorded resumed: let go of again, and paused it stays.
+    let aside = viewer_dir.join("kept.json.aside");
+    std::fs::rename(&path, &aside).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let unrecorded = library.resume(&viewer, &a).await.unwrap_err();
+    assert!(matches!(unrecorded, LibraryError::Io(_)), "{unrecorded}");
+    assert!(!viewer.state().contains_key(&a), "let go of again");
+    assert!(library.list(&viewer).videos[0].paused);
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(&aside, &path).unwrap();
+    assert!(Kept::load(&path).unwrap().get(&a).unwrap().paused);
+
     library.resume(&viewer, &a).await.unwrap();
     until_state(&viewer, &a, &VideoState::Seeding).await;
     assert_eq!(
@@ -4102,31 +4128,32 @@ async fn an_added_video_is_fetched_seeded_paused_resumed_and_removed() {
     );
     let resumed = library.resume(&viewer, &a).await.unwrap_err();
     assert!(matches!(resumed, LibraryError::Conflict(_)), "{resumed}");
+    assert_eq!(library.list(&viewer).videos[0].held, size);
 
-    // A video this node published keeps its files, whatever else it is kept for.
-    let own_path = viewer_dir.join("published.json");
-    let mut own = Kept::default();
-    own.insert(KeptVideo {
-        a: a.clone(),
-        root: root.clone(),
-        title: String::new(),
-        size,
-        kept_at: 1,
-        last_watched: 1,
-        renditions: None,
-        partial: false,
-        reasons: Reasons::of(Reason::Published),
-        paused: true,
-    });
-    own.save(&own_path).unwrap();
-    let published = Library::open(&own_path, u64::MAX).unwrap();
-    let denied = published.remove(&viewer, &a, true).await.unwrap_err();
-    assert!(matches!(denied, LibraryError::Denied), "{denied}");
-    assert_eq!(published.list(&viewer).videos.len(), 1, "nothing changed");
-    assert_eq!(Kept::load(&own_path).unwrap(), own);
-    assert_eq!(viewer.state().get(&a), Some(&VideoState::Seeding));
-
-    assert_eq!(library.remove(&viewer, &a, true).await.unwrap(), size);
+    // A deletion cut short (a file that cannot be unlinked, whoever runs this) fails; the video
+    // stays, paused, and what it holds is counted again: what is left, not what was.
+    let stuck = net
+        .list
+        .files
+        .iter()
+        .find(|f| f.role == Role::Segment)
+        .unwrap()
+        .sha256
+        .clone();
+    let stuck = store.dir().join(stuck);
+    std::fs::remove_file(&stuck).unwrap();
+    std::fs::create_dir(&stuck).unwrap();
+    std::fs::write(stuck.join("in"), b"").unwrap();
+    let cut = library.remove(&viewer, &a, true).await.unwrap_err();
+    assert!(matches!(cut, LibraryError::Io(_)), "{cut}");
+    assert!(!viewer.state().contains_key(&a), "stopped");
+    let v = &library.list(&viewer).videos[0];
+    assert!(v.paused && v.held < size, "{v:?}");
+    assert!(Kept::load(&path).unwrap().get(&a).unwrap().paused);
+    // Removed again, the rest goes: what it reports is what went, the hash list.
+    std::fs::remove_dir_all(&stuck).unwrap();
+    let list_bytes = std::fs::metadata(store.dir().join(&root)).unwrap().len();
+    assert_eq!(library.remove(&viewer, &a, true).await.unwrap(), list_bytes);
     assert!(
         !store.has(&root) && !is_whole(&store, &root),
         "its files deleted"
@@ -4141,14 +4168,17 @@ async fn an_added_video_is_fetched_seeded_paused_resumed_and_removed() {
     net.shutdown().await;
 }
 
-/// A paused video stays paused across a restart: the node does not start it, and the list
-/// still shows it whole. A lookup by its creator's npub finds it, held. Resumed, it is seeded
-/// with nothing fetched; after the next restart the node starts it itself; and removed without
-/// its files, they stay.
+/// A pause the node cannot finish (here it is shutting down) says so and stays recorded; a
+/// pause again finishes it, over a node started again, which does not start the video, and the
+/// list still shows it whole. A lookup by its creator's npub finds it, held. Resumed, it is
+/// seeded with nothing fetched; after the next restart the node starts it itself. What this
+/// node published keeps its files, though it is removed and added again, and so does a file
+/// another video shares with it; a removal ends the revision the start bound the video to, so
+/// adding it again takes its creator's new one.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_paused_video_stays_paused_across_a_restart_and_a_lookup_finds_its_creators_videos() {
     use nostr_sdk::prelude::{PublicKey, ToBech32 as _};
-    use nutflixd::keep::is_whole;
+    use nutflixd::keep::{Kept, KeptVideo, Reason, Reasons, is_whole, video_files};
     use nutflixd::library::{Library, LibraryError};
 
     let seed_dir = scratch("library-restart-seed");
@@ -4166,14 +4196,28 @@ async fn a_paused_video_stays_paused_across_a_restart_and_a_lookup_finds_its_cre
     let library = Library::open(&path, u64::MAX).unwrap();
     let size = library.add(&viewer, &a, WAIT).await.unwrap().size;
     until_state(&viewer, &a, &VideoState::Seeding).await;
-    library.pause(&viewer, &a).await.unwrap();
-    viewer.shutdown().await;
+    // This node published it, as far as the record knows: its files and its address.
+    let (files, _) = video_files(&store, &root).unwrap();
+    library.record_published(&a, files).await.unwrap();
 
-    let library = Library::open(&path, u64::MAX).unwrap();
+    viewer.shutdown().await;
+    let cut = library.pause(&viewer, &a).await.unwrap_err();
+    assert!(matches!(cut, LibraryError::Node(_)), "{cut}");
+    assert!(Kept::load(&path).unwrap().get(&a).unwrap().paused);
+    let again = library.pause(&viewer, &a).await.unwrap_err();
+    assert!(
+        matches!(again, LibraryError::Node(_)),
+        "tried again, not paused already: {again}"
+    );
+
+    // The same library over a node started again.
     let mut cfg = net.viewer(&viewer_dir, &Keys::generate());
     library.configure(&mut cfg);
     assert!(cfg.fetch.is_empty(), "a paused video is not started");
     let viewer = Daemon::start(cfg).await.unwrap();
+    library.pause(&viewer, &a).await.unwrap();
+    let paused = library.pause(&viewer, &a).await.unwrap_err();
+    assert!(matches!(paused, LibraryError::Conflict(_)), "{paused}");
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(!viewer.state().contains_key(&a), "not started");
     let v = &library.list(&viewer).videos[0];
@@ -4191,7 +4235,7 @@ async fn a_paused_video_stays_paused_across_a_restart_and_a_lookup_finds_its_cre
         .lookup(&viewer, &npub, &ns, None, WAIT)
         .await
         .unwrap();
-    assert_eq!(page.next, None);
+    assert_eq!((page.next.as_deref(), page.incomplete), (None, false));
     assert_eq!(page.videos.len(), 1, "{page:?}");
     let found = &page.videos[0];
     assert_eq!(
@@ -4222,6 +4266,35 @@ async fn a_paused_video_stays_paused_across_a_restart_and_a_lookup_finds_its_cre
     assert_eq!(received(&viewer, &root), 0, "whole here: nothing fetched");
     viewer.shutdown().await;
 
+    // B: another address, kept in part (so never started), whose hash list names every file
+    // of the published one.
+    let b_video = nfx_proto::namespace::VideoAddr::new(
+        net.manifest.addr.namespace().clone(),
+        "shares-its-files",
+    )
+    .unwrap();
+    let b = format!("38504:{}:{b_video}", net.manifest.author);
+    let b_list = HashList {
+        video: b_video.to_string(),
+        ..net.list.clone()
+    };
+    let b_bytes = b_list.render();
+    let b_root = store.put(&b_bytes).unwrap();
+    let mut kept = Kept::load(&path).unwrap();
+    kept.insert(KeptVideo {
+        a: b.clone(),
+        root: b_root.clone(),
+        title: String::new(),
+        size: 1,
+        kept_at: 1,
+        last_watched: 1,
+        renditions: None,
+        partial: true,
+        reasons: Reasons::of(Reason::Downloaded),
+        paused: false,
+    });
+    kept.save(&path).unwrap();
+
     let library = Library::open(&path, u64::MAX).unwrap();
     let mut cfg = net.viewer(&viewer_dir, &Keys::generate());
     library.configure(&mut cfg);
@@ -4234,9 +4307,55 @@ async fn a_paused_video_stays_paused_across_a_restart_and_a_lookup_finds_its_cre
         0,
         "started whole: nothing fetched"
     );
+    // Recorded published, though it is kept only as added: its files stay.
+    let denied = library.remove(&viewer, &a, true).await.unwrap_err();
+    assert!(matches!(denied, LibraryError::Denied), "{denied}");
+    assert_eq!(
+        viewer.state().get(&a),
+        Some(&VideoState::Seeding),
+        "nothing changed"
+    );
     assert_eq!(library.remove(&viewer, &a, false).await.unwrap(), 0);
     assert!(!viewer.state().contains_key(&a));
     assert!(is_whole(&store, &root), "its files stay");
+    // B's files are the published video's: removing it deletes its own hash list, and reports
+    // that alone.
+    assert_eq!(
+        library.remove(&viewer, &b, true).await.unwrap(),
+        b_bytes.len() as u64
+    );
+    assert!(!store.has(&b_root));
+    assert!(is_whole(&store, &root), "the published video's files stay");
+    assert!(library.list(&viewer).videos.is_empty());
+
+    // Its creator has published a new revision meanwhile. The node was started bound to the old
+    // one, and the removal ended that: an add takes the new one.
+    let m: Value =
+        serde_json::from_str(include_str!("../../../spec/test-vectors/manifest.json")).unwrap();
+    let creator = Keys::parse(m["secret_keys_DO_NOT_USE"]["creator"].as_str().unwrap()).unwrap();
+    let mut new_list = net.list.clone();
+    new_list.renditions[0].bandwidth += 1;
+    let new_bytes = new_list.render();
+    store.put(&new_bytes).unwrap();
+    let now = unix_now();
+    let newer = Manifest {
+        root: nfx_proto::sha256(&new_bytes),
+        created_at: now,
+        published_at: now,
+        ..(*net.manifest).clone()
+    };
+    let (event, newer) = sign_manifest(&creator, &newer, now).await.unwrap();
+    net.client.publish(&event).await.unwrap();
+    let readded = library.add(&viewer, &a, WAIT).await.unwrap();
+    assert_eq!(readded.reasons, [Reason::Downloaded]);
+    assert_eq!(
+        Kept::load(&path).unwrap().get(&a).unwrap().root,
+        newer.root_hex()
+    );
+    // Added again, a video this node published still keeps its files.
+    let denied = library.remove(&viewer, &a, true).await.unwrap_err();
+    assert!(matches!(denied, LibraryError::Denied), "{denied}");
+    library.remove(&viewer, &a, false).await.unwrap();
     assert!(library.list(&viewer).videos.is_empty());
 
     viewer.shutdown().await;

@@ -6,8 +6,7 @@
 //! - **Add** ([`Library::add`]): a video never watched here, kept for the reason `downloaded`
 //!   (NFX-18 §2.2). Its hash list comes first, so that what it takes is known before any segment
 //!   is fetched: more than the cap leaves is refused ([`LibraryError::OverCap`]), and nothing
-//!   is fetched or evicted for it. It is recorded before its fetch begins, so that no keep runs
-//!   that `kept.json` does not record; it is seeded once whole, and again after a restart
+//!   is fetched or evicted for it. It is seeded once whole, and again after a restart
 //!   ([`Library::configure`]).
 //! - **Pause and resume**: a paused video is neither fetched, seeded nor served; its files stay,
 //!   and it stays paused across a restart. Resuming a video whole here seeds it with no fetch.
@@ -19,16 +18,24 @@
 //! - **Lookup** ([`Library::lookup`]): one creator's current videos on a network, newest first,
 //!   a page at a time.
 //!
-//! What a node publishes is recorded apart from this list (control.md §4.8) by the control
-//! socket's handler ([`crate::control::handler`]), which also keeps it here with the reason
-//! `published` ([`Library::keep_published`]). Here the rule is in the type
-//! ([`KeptVideo::files_deletable`]): nothing in this module deletes a published video's files,
-//! or writes or removes such a record. Removing an entry whose reasons include `published`
-//! takes the reason with it; the record keeps the refusal.
+//! What starts a video (an add, a resume) is recorded in `kept.json` only once the node has
+//! taken it on, and when it cannot be recorded the node lets go of it again: a start that
+//! failed is never found recorded at the next start. What stops one (a pause, a removal) is
+//! recorded first, then done: one cut short leaves the video recorded paused, and a pause
+//! again finishes it ([`Library::pause`]).
 //!
-//! One change runs at a time (add, pause, resume, remove), held across the daemon's work for it,
-//! so a slow add holds up a pause by as long as its timeout at most. A list or a lookup waits
-//! for none.
+//! What a node publishes is recorded apart from this list (control.md §4.8), in
+//! [`PUBLISHED_FILE`] beside `kept.json`: each address, and the files its hash lists name. The
+//! publish code records it ([`Library::record_published`]); nothing takes anything out of it.
+//! A removal refuses to delete the files of a recorded address, or of a video whose reasons
+//! include `published`, and never deletes a file the record names, whatever video it is of.
+//! Removing an entry and adding it again does not lift that. A video this node published is
+//! kept here with the reason `published` ([`Library::keep_published`]).
+//!
+//! One change runs at a time (add, pause, resume, remove, and a record of what was published),
+//! held across the daemon's work for it, so a slow add holds up a pause by as long as its
+//! timeout at most, and a removal never deletes a file recorded published while it ran. A list
+//! or a lookup waits for none.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -37,13 +44,14 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use nfx_node::nostr::ManifestQuery;
-use nfx_node::store::ContentStore as _;
+use nfx_node::store::{ContentStore as _, is_sha256_name};
 use nfx_node::unix_now;
 use nfx_proto::Verified;
 use nfx_proto::beacon::parse_a_tag;
 use nfx_proto::manifest::Manifest;
 use nfx_proto::namespace::Namespace;
 use nostr_sdk::prelude::{FromBech32 as _, PublicKey};
+use serde::{Deserialize, Serialize};
 
 use crate::control::proto::{ErrorCode, LOOKUP_PAGE};
 use crate::daemon::{Config, Daemon, StartError, VideoState};
@@ -58,6 +66,8 @@ pub const MAX_LOOKUP: usize = 10 * LOOKUP_PAGE;
 /// How old the count of what a video holds may be before a list counts again, while it is
 /// neither whole nor paused.
 pub const HELD_REFRESH: Duration = Duration::from_secs(5);
+/// The record of what this node published, beside the library's `kept.json`.
+pub const PUBLISHED_FILE: &str = "published.json";
 
 /// Why a library request did nothing. A text never repeats an address, a key or a path a
 /// caller gave; the handler sends [`LibraryError::code`], never this text.
@@ -200,11 +210,18 @@ pub struct LookupPage {
     pub videos: Vec<Found>,
     /// What to send for the next page; `None` on the last.
     pub next: Option<String>,
+    /// The relays had more of the creator's manifests than a lookup reads ([`MAX_LOOKUP`]):
+    /// the pages show the first read, which may leave out some of the creator's videos and
+    /// the current revision of others. Every page of such a lookup says so.
+    pub incomplete: bool,
 }
 
-/// The library: `kept.json` and what is known of each video while the node runs.
+/// The library: `kept.json`, the record of what this node published, and what is known of
+/// each video while the node runs.
 pub struct Library {
     path: PathBuf,
+    /// [`PUBLISHED_FILE`], beside `path`.
+    published_path: PathBuf,
     inner: Mutex<Inner>,
     /// Held by each change for as long as it runs ([`Library`]'s module docs).
     ops: tokio::sync::Mutex<()>,
@@ -217,6 +234,34 @@ struct Inner {
     held: BTreeMap<String, Held>,
     /// The state each paused video had when it was paused, while the node runs.
     paused_in: BTreeMap<String, VideoState>,
+    /// The lifecycle each video is in, which an add, a pause, a resume, a removal and a
+    /// deletion of its files renew ([`Inner::renew`]): a count a list took in an earlier one is
+    /// not recorded. None for a video none of them changed since the library was opened.
+    epochs: BTreeMap<String, u64>,
+    /// The last lifecycle given.
+    epoch: u64,
+    /// Videos recorded stopped (paused, or paused on their way out) whose release failed: a
+    /// pause, or a removal, tries it again.
+    unreleased: BTreeSet<String>,
+    published: Published,
+}
+
+impl Inner {
+    /// A new lifecycle for `a`: a count taken before it is not recorded, and the count held
+    /// goes, so that the next list counts again.
+    fn renew(&mut self, a: &str) {
+        self.epoch += 1;
+        self.epochs.insert(a.to_owned(), self.epoch);
+        self.held.remove(a);
+    }
+
+    /// Forget all that is known of `a` while the node runs: it left the library.
+    fn forget(&mut self, a: &str) {
+        self.held.remove(a);
+        self.paused_in.remove(a);
+        self.epochs.remove(a);
+        self.unreleased.remove(a);
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -225,20 +270,68 @@ struct Held {
     at: Instant,
 }
 
+/// A video whose count of held bytes a list takes, as it was when it was found due.
+struct Due {
+    a: String,
+    root: String,
+    renditions: Option<Vec<String>>,
+    epoch: Option<u64>,
+}
+
+/// What this node published (control.md §4.8): by address, the files its hash lists name, the
+/// hash lists included. Apart from `kept.json`: no removal takes anything out of it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Published {
+    videos: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl Published {
+    /// Read `path`; absent, nothing is published. A file that is not a record is an error:
+    /// taken for an empty one, it would let a published video's files be deleted.
+    fn load(path: &std::path::Path) -> io::Result<Self> {
+        match std::fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{PUBLISHED_FILE} is not a record of published videos: {e}"),
+                )
+            }),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Every file the record names.
+    fn files(&self) -> BTreeSet<String> {
+        self.videos.values().flatten().cloned().collect()
+    }
+}
+
 impl Library {
     /// The library in `path` (`kept.json`, absent: empty), whose videos may take `cap` bytes.
     /// An error when the file is there and is not a list of kept videos: no list is taken for
     /// an empty one, which would let go of what it names ([`Kept::load`]).
+    ///
+    /// The record of what this node published is read from [`PUBLISHED_FILE`] beside `path`
+    /// (absent: nothing published), and an error too when it is there and is not one.
     pub fn open(path: impl Into<PathBuf>, cap: u64) -> io::Result<Self> {
         let path = path.into();
+        let published_path = path.with_file_name(PUBLISHED_FILE);
         let kept = Kept::load(&path)?;
+        let published = Published::load(&published_path)?;
         Ok(Self {
             path,
+            published_path,
             inner: Mutex::new(Inner {
                 kept,
                 cap,
                 held: BTreeMap::new(),
                 paused_in: BTreeMap::new(),
+                epochs: BTreeMap::new(),
+                epoch: 0,
+                unreleased: BTreeSet::new(),
+                published,
             }),
             ops: tokio::sync::Mutex::new(()),
         })
@@ -384,11 +477,12 @@ impl Library {
     /// rendition, and seed it ([`Daemon::add`]). Before any segment is fetched, what it takes
     /// once whole is checked against what the cap leaves (the cap less what every kept video
     /// takes once whole, paused ones included): more is [`LibraryError::OverCap`], and nothing
-    /// is evicted for it. Then it is recorded, and only then fetched. A video in the library
-    /// already gains the reason (at the revision it is kept at, paused or not), and one that has
-    /// it already is [`LibraryError::Conflict`]. A library of [`MAX_KEPT`] videos is
-    /// [`LibraryError::Full`]. `timeout` bounds the wait for its manifest and hash list
-    /// ([`ADD_WAIT`]). What the video is now, as [`Library::list`] would show it.
+    /// is evicted for it. It is recorded once the node has taken it on; when it cannot be, the
+    /// node lets go of it again, and the error says why. A video in the library already gains
+    /// the reason (at the revision it is kept at, paused or not), and one that has it already
+    /// is [`LibraryError::Conflict`]. A library of [`MAX_KEPT`] videos is
+    /// [`LibraryError::Full`]. `timeout` bounds the node's work for it ([`ADD_WAIT`]). What the
+    /// video is now, as [`Library::list`] would show it, its held bytes counted.
     pub async fn add(
         &self,
         daemon: &Daemon,
@@ -408,17 +502,17 @@ impl Library {
                         v.reasons.insert(Reason::Downloaded);
                     }
                 })?;
-                return Ok(self.listed_now(daemon, &inner, a));
+                drop(inner);
+                return Ok(self.listed_counted(daemon, a));
             }
             if inner.kept.videos().len() >= MAX_KEPT {
                 return Err(LibraryError::Full);
             }
         }
         let mut refusal = None;
-        let mut recorded = false;
         let added = daemon
-            .add(a, timeout, |manifest, size| {
-                let mut inner = self.lock();
+            .add(a, timeout, |_, size| {
+                let inner = self.lock();
                 let room = room(&inner.kept, inner.cap);
                 if u128::from(size) > room {
                     refusal = Some(LibraryError::OverCap {
@@ -427,88 +521,104 @@ impl Library {
                     });
                     return false;
                 }
-                let now = unix_now();
-                let entry = KeptVideo {
-                    a: a.to_owned(),
-                    root: manifest.root_hex(),
-                    title: manifest.title.clone(),
-                    size,
-                    kept_at: now,
-                    last_watched: now,
-                    renditions: None,
-                    partial: false,
-                    reasons: Reasons::of(Reason::Downloaded),
-                    paused: false,
-                };
-                match self.commit(&mut inner, |k| k.insert(entry)) {
-                    Ok(()) => {
-                        recorded = true;
-                        true
-                    }
-                    Err(e) => {
-                        refusal = Some(LibraryError::Io(e));
-                        false
-                    }
-                }
+                true
             })
             .await;
-        let mut inner = self.lock();
-        match added {
-            Ok(_) => {
-                inner.held.remove(a);
-                Ok(self.listed_now(daemon, &inner, a))
+        let added = match added {
+            Ok(added) => added,
+            Err(StartError::Refused) => {
+                return Err(refusal.unwrap_or(LibraryError::Conflict("refused")));
             }
-            Err(StartError::Refused) => Err(refusal.unwrap_or(LibraryError::Conflict("refused"))),
-            Err(e) => {
-                // Recorded, then not started (a release or shutdown came between): the list says
-                // what runs.
-                if recorded
-                    && let Err(undo) = self.commit(&mut inner, |k| {
-                        k.remove(a);
-                    })
-                {
-                    crate::status!(
-                        "nutflixd: an add that did not start stays in kept.json: {undo}"
-                    );
-                }
-                Err(e.into())
+            Err(e) => return Err(e.into()),
+        };
+        let root = added.manifest.root_hex();
+        let now = unix_now();
+        let entry = KeptVideo {
+            a: a.to_owned(),
+            root: root.clone(),
+            title: added.manifest.title.clone(),
+            size: added.size,
+            kept_at: now,
+            last_watched: now,
+            renditions: None,
+            partial: false,
+            reasons: Reasons::of(Reason::Downloaded),
+            paused: false,
+        };
+        // Its hash list and playlists are here: what it holds is counted at once.
+        let held = count(daemon.store(), &root, None);
+        let recorded = {
+            let mut inner = self.lock();
+            let recorded = self.commit(&mut inner, |k| k.insert(entry));
+            if recorded.is_ok() {
+                inner.renew(a);
+                inner.held.insert(
+                    a.to_owned(),
+                    Held {
+                        bytes: held,
+                        at: Instant::now(),
+                    },
+                );
             }
+            recorded
+        };
+        if let Err(e) = recorded {
+            // Not recorded: nothing of it runs. The release error names the address, which is
+            // not logged (its video id may hold a key).
+            if daemon.release(a, &root).await.is_err() {
+                crate::status!(
+                    "nutflixd: add: the node has not let go of all of a video it could not record yet"
+                );
+            }
+            return Err(e.into());
         }
+        let inner = self.lock();
+        Ok(self.listed_now(daemon, &inner, a))
     }
 
     /// Pause the video `a`: recorded first, then the node lets go of it ([`Daemon::release`]):
     /// it is neither fetched, seeded nor served, and its files stay. It stays paused across a
-    /// restart. Not in the library: [`LibraryError::NotFound`]; paused already:
-    /// [`LibraryError::Conflict`].
+    /// restart. When the node could not let go of all of it (its iroh-blobs tags), the error
+    /// says so, and it stays recorded paused: pausing it again tries again, and succeeds once
+    /// that is done. Paused already, with nothing left to let go of:
+    /// [`LibraryError::Conflict`], and the node is not asked (a watch of it since plays on).
+    /// Not in the library: [`LibraryError::NotFound`].
+    ///
+    /// What is left to let go of is known while the node runs. A release cut short in an
+    /// earlier run left tags at most: the node neither serves nor announces a paused video
+    /// after a start, and a removal lets go of it again.
     pub async fn pause(&self, daemon: &Daemon, a: &str) -> Result<(), LibraryError> {
         parse_a_tag(a).map_err(|_| LibraryError::Invalid("a"))?;
         let _ops = self.ops.lock().await;
         let (root, renditions) = {
             let mut inner = self.lock();
             let v = inner.kept.get(a).ok_or(LibraryError::NotFound)?;
-            if v.paused {
-                return Err(LibraryError::Conflict("paused already"));
-            }
             let (root, renditions) = (v.root.clone(), v.renditions.clone());
-            self.commit(&mut inner, |k| {
-                if let Some(v) = k.get_mut(a) {
-                    v.paused = true;
+            if v.paused {
+                if !inner.unreleased.contains(a) {
+                    return Err(LibraryError::Conflict("paused already"));
                 }
-            })?;
-            if let Some(s) = daemon.state().get(a) {
-                inner.paused_in.insert(a.to_owned(), s.clone());
+            } else {
+                self.commit(&mut inner, |k| {
+                    if let Some(v) = k.get_mut(a) {
+                        v.paused = true;
+                    }
+                })?;
+                if let Some(s) = daemon.state().get(a) {
+                    inner.paused_in.insert(a.to_owned(), s.clone());
+                }
+                inner.renew(a);
             }
             (root, renditions)
         };
-        // Paused it is, as recorded: what the node could not let go of yet is the next
-        // release's to finish ([`Daemon::release`]), and a remove releases it again.
-        if daemon.release(a, &root).await.is_err() {
-            crate::status!("nutflixd: pause: the node has not let go of all of a video yet");
+        if let Err(e) = daemon.release(a, &root).await {
+            self.lock().unreleased.insert(a.to_owned());
+            return Err(e.into());
         }
+        self.lock().unreleased.remove(a);
         // Counted once: nothing of it changes while it is paused.
         let held = count(daemon.store(), &root, renditions.as_deref());
-        let mut inner = self.lock();
-        inner.held.insert(
+        self.lock().held.insert(
             a.to_owned(),
             Held {
                 bytes: held,
@@ -518,64 +628,63 @@ impl Library {
         Ok(())
     }
 
-    /// Resume the video `a`: recorded first, then the node keeps it again at the revision kept
-    /// ([`Daemon::seed`]): seeded at once when it is whole, fetched first when not. When the node
-    /// cannot start it, it stays paused, and the error says why. Not in the library:
+    /// Resume the video `a`: the node keeps it again at the revision kept ([`Daemon::seed`]),
+    /// seeded at once when it is whole, fetched first when not; then it is recorded resumed.
+    /// When the node cannot start it, or it cannot be recorded (the node then lets go of it
+    /// again), it stays paused, and the error says why. Not in the library:
     /// [`LibraryError::NotFound`]; not paused: [`LibraryError::Conflict`].
     pub async fn resume(&self, daemon: &Daemon, a: &str) -> Result<(), LibraryError> {
         parse_a_tag(a).map_err(|_| LibraryError::Invalid("a"))?;
         let _ops = self.ops.lock().await;
         let (root, renditions, partial) = {
-            let mut inner = self.lock();
+            let inner = self.lock();
             let v = inner.kept.get(a).ok_or(LibraryError::NotFound)?;
             if !v.paused {
                 return Err(LibraryError::Conflict("not paused"));
             }
-            let found = (v.root.clone(), v.renditions.clone(), v.partial);
-            self.commit(&mut inner, |k| {
-                if let Some(v) = k.get_mut(a) {
-                    v.paused = false;
-                }
-            })?;
-            found
+            (v.root.clone(), v.renditions.clone(), v.partial)
         };
         // An entry kept in part is never started (NFX-18 §2.4), paused or not.
         let started = if partial {
-            Ok(false)
+            false
         } else {
-            daemon.seed(a, &root, renditions.as_deref()).await
+            daemon.seed(a, &root, renditions.as_deref()).await?
         };
-        let mut inner = self.lock();
-        match started {
-            Ok(_) => {
-                inner.paused_in.remove(a);
-                inner.held.remove(a);
-                Ok(())
-            }
-            Err(e) => {
-                if let Err(undo) = self.commit(&mut inner, |k| {
-                    if let Some(v) = k.get_mut(a) {
-                        v.paused = true;
-                    }
-                }) {
-                    crate::status!("nutflixd: a resume that did not start stays recorded: {undo}");
+        let recorded = {
+            let mut inner = self.lock();
+            let recorded = self.commit(&mut inner, |k| {
+                if let Some(v) = k.get_mut(a) {
+                    v.paused = false;
                 }
-                Err(e.into())
+            });
+            if recorded.is_ok() {
+                inner.paused_in.remove(a);
+                inner.unreleased.remove(a);
+                inner.renew(a);
             }
+            recorded
+        };
+        if let Err(e) = recorded {
+            if started && daemon.release(a, &root).await.is_err() {
+                self.lock().unreleased.insert(a.to_owned());
+            }
+            return Err(e.into());
         }
+        Ok(())
     }
 
-    /// Remove the video `a` from the library: the node lets go of it ([`Daemon::release`]),
-    /// then, with `delete_files`, its files are deleted but those another kept video or a video
-    /// the node holds uses ([`keep::delete_video`]), and last it leaves `kept.json`. The bytes
-    /// deleted; 0 when the files stay. A video whose reasons include `published` keeps its files:
+    /// Remove the video `a` from the library: it is recorded paused, the node lets go of it
+    /// ([`Daemon::release`]), then, with `delete_files`, its files are deleted but those another
+    /// kept video or a video the node holds uses, and those the record of what this node
+    /// published names ([`Daemon::delete_files`]), and last it leaves `kept.json`. The bytes
+    /// deleted, as the deletion measured them; 0 when the files stay. With `delete_files`, a
+    /// video this node published (recorded, or with the reason `published`) is
     /// [`LibraryError::Denied`], and nothing changes. Not in the library:
     /// [`LibraryError::NotFound`].
     ///
-    /// Until it has left `kept.json` it can be removed again to finish what failed: a release
-    /// that failed leaves its entry as it was (the node stopped it, and let go of what it could),
-    /// and before any file is deleted it is recorded paused, so that a deletion cut short never
-    /// starts it again at the next start.
+    /// Until it has left `kept.json` it can be removed again to finish what failed, and it
+    /// stays paused meanwhile, so that a removal cut short never starts it again at the next
+    /// start (a pause finishes a release that failed, too).
     pub async fn remove(
         &self,
         daemon: &Daemon,
@@ -584,50 +693,91 @@ impl Library {
     ) -> Result<u64, LibraryError> {
         parse_a_tag(a).map_err(|_| LibraryError::Invalid("a"))?;
         let _ops = self.ops.lock().await;
-        let v = self
-            .lock()
-            .kept
-            .get(a)
-            .cloned()
-            .ok_or(LibraryError::NotFound)?;
-        if delete_files && !v.files_deletable() {
-            return Err(LibraryError::Denied);
+        let (v, spare) = {
+            let mut inner = self.lock();
+            let v = inner.kept.get(a).cloned().ok_or(LibraryError::NotFound)?;
+            if delete_files && (!v.files_deletable() || inner.published.videos.contains_key(a)) {
+                return Err(LibraryError::Denied);
+            }
+            if !v.paused {
+                self.commit(&mut inner, |k| {
+                    if let Some(v) = k.get_mut(a) {
+                        v.paused = true;
+                    }
+                })?;
+                if let Some(s) = daemon.state().get(a) {
+                    inner.paused_in.insert(a.to_owned(), s.clone());
+                }
+            }
+            inner.renew(a);
+            (v, inner.published.files())
+        };
+        if let Err(e) = daemon.release(a, &v.root).await {
+            self.lock().unreleased.insert(a.to_owned());
+            return Err(e.into());
         }
-        daemon.release(a, &v.root).await?;
+        self.lock().unreleased.remove(a);
         let mut deleted = 0;
         if delete_files {
-            let others: Vec<String> = {
-                let mut inner = self.lock();
-                if !v.paused {
-                    self.commit(&mut inner, |k| {
-                        if let Some(v) = k.get_mut(a) {
-                            v.paused = true;
-                        }
-                    })?;
-                }
-                inner
-                    .kept
-                    .videos()
-                    .iter()
-                    .filter(|o| o.a != a)
-                    .map(|o| o.root.clone())
-                    .chain(daemon.held_roots())
-                    .collect()
-            };
+            let others: Vec<String> = self
+                .lock()
+                .kept
+                .videos()
+                .iter()
+                .filter(|o| o.a != a)
+                .map(|o| o.root.clone())
+                .collect();
             let others: Vec<&str> = others.iter().map(String::as_str).collect();
-            let store = daemon.store();
-            let before = on_disk(store, &v.root);
-            let gone = keep::delete_video(store, &v.root, &others);
-            deleted = before.saturating_sub(on_disk(store, &v.root));
-            gone?;
+            let gone = daemon.delete_files(&v.root, &others, &spare).await;
+            // Its files changed, whatever came of it: what a list counted meanwhile is stale.
+            self.lock().renew(a);
+            deleted = gone?.bytes;
         }
         let mut inner = self.lock();
         self.commit(&mut inner, |k| {
             k.remove(a);
         })?;
-        inner.held.remove(a);
-        inner.paused_in.remove(a);
+        inner.forget(a);
         Ok(deleted)
+    }
+
+    /// Record that this node published the video `a`, whose hash list and the files it names
+    /// are `files` (from the package, so that it can be recorded before they are copied into
+    /// the store): from then on a removal never deletes them, nor `a`'s files whatever its
+    /// revision ([`Library::remove`]). Added to what the record holds of `a` already; nothing
+    /// takes anything out of it. Written to [`PUBLISHED_FILE`] before this returns; when it
+    /// cannot be, nothing changed. An address or a file name (64 lowercase hex) refused:
+    /// [`LibraryError::Invalid`] naming `a` or `files`.
+    pub async fn record_published(
+        &self,
+        a: &str,
+        files: impl IntoIterator<Item = String>,
+    ) -> Result<(), LibraryError> {
+        parse_a_tag(a).map_err(|_| LibraryError::Invalid("a"))?;
+        let files: BTreeSet<String> = files.into_iter().collect();
+        if files.is_empty() || !files.iter().all(|f| is_sha256_name(f)) {
+            return Err(LibraryError::Invalid("files"));
+        }
+        let _ops = self.ops.lock().await;
+        let mut inner = self.lock();
+        if inner
+            .published
+            .videos
+            .get(a)
+            .is_some_and(|named| named.is_superset(&files))
+        {
+            return Ok(());
+        }
+        let mut next = inner.published.clone();
+        next.videos.entry(a.to_owned()).or_default().extend(files);
+        let bytes = serde_json::to_vec_pretty(&next).map_err(io::Error::from)?;
+        match keep::write_atomic(&self.published_path, &bytes) {
+            Ok(()) => {}
+            Err(e) if keep::renamed(&e) => crate::status!("nutflixd: {PUBLISHED_FILE}: {e}"),
+            Err(e) => return Err(e.into()),
+        }
+        inner.published = next;
+        Ok(())
     }
 
     /// A snapshot of the library, newest first ([`Listed::key`]), with what the videos hold and
@@ -637,43 +787,26 @@ impl Library {
     /// for by name) only: the first time it is listed (once per video after a start); again at
     /// most every [`HELD_REFRESH`] while it is neither whole nor paused (its fetch moves on);
     /// never again once it is whole (nothing more arrives); once when it is paused (nothing
-    /// changes then); and afresh after an add or a resume. A removal forgets it. So a list costs
-    /// no walk of the store, and a fetch shows progress within seconds. A whole video whose files
-    /// the node repairs (one found corrupt is fetched again) still shows whole meanwhile.
+    /// changes then); and afresh after an add, a resume or a deletion of its files. A removal
+    /// forgets it. So a list costs no walk of the store, and a fetch shows progress within
+    /// seconds. A count is taken outside the library's lock, and recorded only if no change
+    /// (an add, a pause, a resume, a removal) came in between: what that change left stands. A
+    /// whole video whose files the node repairs (one found corrupt is fetched again) still
+    /// shows whole meanwhile.
     pub fn list(&self, daemon: &Daemon) -> Listing {
         let now = Instant::now();
-        let due: Vec<(String, String, Option<Vec<String>>)> = {
-            let inner = self.lock();
-            inner
-                .kept
-                .videos()
-                .iter()
-                .filter(|v| match inner.held.get(&v.a) {
-                    None => true,
-                    Some(h) => {
-                        !v.paused
-                            && !(v.size > 0 && h.bytes >= v.size)
-                            && now.duration_since(h.at) >= HELD_REFRESH
-                    }
-                })
-                .map(|v| (v.a.clone(), v.root.clone(), v.renditions.clone()))
-                .collect()
-        };
         // Counted outside the lock: a count reads the store.
-        let counted: Vec<(String, u64)> = due
+        let counted: Vec<(Due, u64)> = self
+            .due(now)
             .into_iter()
-            .map(|(a, root, ids)| {
-                let bytes = count(daemon.store(), &root, ids.as_deref());
-                (a, bytes)
+            .map(|d| {
+                let bytes = count(daemon.store(), &d.root, d.renditions.as_deref());
+                (d, bytes)
             })
             .collect();
+        self.record(counted, now);
         let states = daemon.state();
-        let mut inner = self.lock();
-        for (a, bytes) in counted {
-            if inner.kept.contains(&a) {
-                inner.held.insert(a, Held { bytes, at: now });
-            }
-        }
+        let inner = self.lock();
         let mut videos: Vec<Listed> = inner
             .kept
             .videos()
@@ -687,6 +820,74 @@ impl Library {
             cap: inner.cap,
             videos,
         }
+    }
+
+    /// The videos whose count of held bytes is due at `now` ([`Library::list`]), each with the
+    /// lifecycle it is in.
+    fn due(&self, now: Instant) -> Vec<Due> {
+        let inner = self.lock();
+        inner
+            .kept
+            .videos()
+            .iter()
+            .filter(|v| match inner.held.get(&v.a) {
+                None => true,
+                Some(h) => {
+                    !v.paused
+                        && !(v.size > 0 && h.bytes >= v.size)
+                        && now.duration_since(h.at) >= HELD_REFRESH
+                }
+            })
+            .map(|v| Due {
+                a: v.a.clone(),
+                root: v.root.clone(),
+                renditions: v.renditions.clone(),
+                epoch: inner.epochs.get(&v.a).copied(),
+            })
+            .collect()
+    }
+
+    /// Record what was counted at `at` of each video still in the library and in the lifecycle
+    /// it was in when it was found due: a count from an earlier one (taken before a pause, a
+    /// resume, a removal or an add) is dropped.
+    fn record(&self, counted: Vec<(Due, u64)>, at: Instant) {
+        let mut inner = self.lock();
+        for (d, bytes) in counted {
+            if inner.kept.contains(&d.a) && inner.epochs.get(&d.a).copied() == d.epoch {
+                inner.held.insert(d.a, Held { bytes, at });
+            }
+        }
+    }
+
+    /// `a` as [`Library::list`] would show it now, its held bytes counted first when no count
+    /// of them is held.
+    fn listed_counted(&self, daemon: &Daemon, a: &str) -> Listed {
+        let now = Instant::now();
+        let due: Vec<Due> = {
+            let inner = self.lock();
+            inner
+                .kept
+                .get(a)
+                .filter(|_| !inner.held.contains_key(a))
+                .map(|v| Due {
+                    a: v.a.clone(),
+                    root: v.root.clone(),
+                    renditions: v.renditions.clone(),
+                    epoch: inner.epochs.get(a).copied(),
+                })
+                .into_iter()
+                .collect()
+        };
+        let counted = due
+            .into_iter()
+            .map(|d| {
+                let bytes = count(daemon.store(), &d.root, d.renditions.as_deref());
+                (d, bytes)
+            })
+            .collect();
+        self.record(counted, now);
+        let inner = self.lock();
+        self.listed_now(daemon, &inner, a)
     }
 
     /// `a` as [`Library::list`] would show it now; its count of held bytes as it stands.
@@ -752,7 +953,8 @@ impl Library {
     /// verified and not withdrawn by a deletion, newest first (by `published_at`, then address),
     /// [`LOOKUP_PAGE`] a page: after the video `cursor` names (a page's [`LookupPage::next`]), or
     /// from the newest. At most [`MAX_LOOKUP`] are read, through the bounded reader
-    /// ([`nfx_node::nostr::Relays::manifests_at_most`]). Asking tells the node's relays which
+    /// ([`nfx_node::nostr::Relays::manifests_at_most`]); when the relays have more, every page
+    /// says so ([`LookupPage::incomplete`]). Asking tells the node's relays which
     /// creator its user asked about. A refused value is [`LibraryError::Invalid`] naming its
     /// parameter; relays that cannot be asked, [`LibraryError::Unavailable`].
     ///
@@ -777,12 +979,13 @@ impl Library {
             authors: vec![author],
             videos: vec![],
         };
-        let found = daemon
+        let read = daemon
             .relays()
             .manifests_at_most(&query, timeout, MAX_LOOKUP)
             .await
             .map_err(|e| LibraryError::Unavailable(e.to_string()))?;
-        let mut found: Vec<(u64, String, String)> = found
+        let mut found: Vec<(u64, String, String)> = read
+            .manifests
             .iter()
             .map(|m| (m.published_at, m.a_tag(), bounded(&m.title)))
             .collect();
@@ -810,6 +1013,7 @@ impl Library {
                 })
                 .collect(),
             next,
+            incomplete: read.incomplete,
         })
     }
 }
@@ -822,17 +1026,6 @@ fn room(kept: &Kept, cap: u64) -> u128 {
 /// What the video `root` holds in `store` in `renditions`: 0 while its hash list is not here.
 fn count(store: &FsStore, root: &str, renditions: Option<&[String]>) -> u64 {
     keep::held_bytes(store, root, renditions).map_or(0, |(held, _)| held)
-}
-
-/// The bytes the files of the video `root` take on disk: 0 once its hash list is gone.
-fn on_disk(store: &FsStore, root: &str) -> u64 {
-    keep::video_files(store, root).map_or(0, |(files, _)| {
-        files
-            .iter()
-            .filter_map(|f| std::fs::metadata(store.dir().join(f)).ok())
-            .map(|m| m.len())
-            .fold(0, u64::saturating_add)
-    })
 }
 
 /// A title as the library shows it: at most [`MAX_TITLE`] characters.
@@ -1048,6 +1241,104 @@ mod tests {
         fs::write(&path, b"{ not a list").unwrap();
         assert!(Library::open(&path, 10).is_err());
         assert!(Library::open(dir.join("absent.json"), 10).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A count a list took is recorded only for a video still in the lifecycle it was in when
+    /// the list found it due: not over what a pause recorded meanwhile, and not for an entry
+    /// removed and added again meanwhile. One no change touched is.
+    #[test]
+    fn a_count_from_an_earlier_lifecycle_is_dropped() {
+        let dir = tmp("epochs");
+        let path = dir.join("kept.json");
+        let creator = Keys::generate().public_key().to_hex();
+        let (x, y) = (
+            address(&creator, "x-video-1"),
+            address(&creator, "y-video-1"),
+        );
+        let mut kept = Kept::default();
+        kept.insert(entry(&x, &"1".repeat(64), 10, 1));
+        kept.insert(entry(&y, &"2".repeat(64), 10, 2));
+        kept.save(&path).unwrap();
+        let library = Library::open(&path, 100).unwrap();
+        let now = Instant::now();
+        let due = library.due(now);
+        assert_eq!(due.len(), 2, "none counted yet");
+        // x is paused meanwhile, and its pause records the count it took last.
+        {
+            let mut inner = library.lock();
+            inner.renew(&x);
+            inner.held.insert(x.clone(), Held { bytes: 7, at: now });
+        }
+        library.record(due.into_iter().map(|d| (d, 3)).collect(), now);
+        {
+            let inner = library.lock();
+            assert_eq!(inner.held[&x].bytes, 7, "the pause's count stands");
+            assert_eq!(inner.held[&y].bytes, 3, "no change touched y");
+        }
+        // y is removed and added again while a list counts it.
+        let due: Vec<Due> = library
+            .due(now + HELD_REFRESH)
+            .into_iter()
+            .filter(|d| d.a == y)
+            .collect();
+        assert_eq!(due.len(), 1, "fetching, and its count old");
+        {
+            let mut inner = library.lock();
+            inner.forget(&y);
+            inner.renew(&y);
+        }
+        library.record(due.into_iter().map(|d| (d, 5)).collect(), now);
+        assert!(
+            !library.lock().held.contains_key(&y),
+            "the new entry's to count"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// What a node published is recorded beside its library and read back by the next one
+    /// opened there; a record only grows, and a file that is not one keeps the library shut.
+    #[tokio::test]
+    async fn the_published_record_is_kept_apart_and_only_grows() {
+        let dir = tmp("published");
+        let path = dir.join("kept.json");
+        let creator = Keys::generate().public_key().to_hex();
+        let a = address(&creator, "own-video-1");
+        let file = |n: u8| format!("{n:064x}");
+        let library = Library::open(&path, 10).unwrap();
+        for (at, files, field) in [
+            ("not an address", vec![file(1)], "a"),
+            (a.as_str(), vec![], "files"),
+            (a.as_str(), vec!["not a sha256".to_owned()], "files"),
+        ] {
+            let e = library.record_published(at, files).await.unwrap_err();
+            assert!(matches!(e, LibraryError::Invalid(f) if f == field), "{e}");
+        }
+        assert!(!dir.join(PUBLISHED_FILE).exists(), "nothing written");
+        library
+            .record_published(&a, [file(1), file(2)])
+            .await
+            .unwrap();
+        library
+            .record_published(&a, [file(2), file(3)])
+            .await
+            .unwrap();
+        assert!(!path.exists(), "the library's own file is not written");
+
+        let again = Library::open(&path, 10).unwrap();
+        {
+            let inner = again.lock();
+            assert_eq!(
+                inner.published.files(),
+                BTreeSet::from([file(1), file(2), file(3)])
+            );
+            assert!(inner.published.videos.contains_key(&a));
+        }
+        let bad: [&[u8]; 3] = [b"[]", br#"{"videos":{},"more":1}"#, b"{ not json"];
+        for bad in bad {
+            fs::write(dir.join(PUBLISHED_FILE), bad).unwrap();
+            assert!(Library::open(&path, 10).is_err());
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

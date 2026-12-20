@@ -554,6 +554,7 @@ impl Manager {
                 })
                 .collect(),
             next: page.next,
+            incomplete: page.incomplete,
         })
     }
 
