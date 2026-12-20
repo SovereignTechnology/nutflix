@@ -1,0 +1,20 @@
+# gitleaks config: the default rules plus named exceptions (repo-scan 2026-12, R-15).
+# Each allowlist names its rule AND its exact files, so a real secret anywhere else still fails the scan.
+# Build output (crates/target/, node_modules/) is untracked and never allowlisted here.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "NFX-10 mesh-signal vectors: keys under secret_keys_DO_NOT_USE, room secrets derived from them, NIP-44 reference conversation keys"
+targetRules = ["generic-api-key"]
+paths = ['''^spec/test-vectors/(mesh-signal\.json|meshsig\.py)$''']
+
+[[allowlists]]
+description = "NFX-08 licensed-mode vector: the video_key under secret_keys_DO_NOT_USE"
+targetRules = ["generic-api-key"]
+paths = ['''^spec/test-vectors/licensed\.json$''']
+
+[[allowlists]]
+description = "NFX pay/1 wire vectors: a sample Cashu token for https://mint.example (and its generator)"
+targetRules = ["generic-api-key"]
+paths = ['''^spec/test-vectors/(pay1\.json|pay1\.py|generate\.py)$''']
