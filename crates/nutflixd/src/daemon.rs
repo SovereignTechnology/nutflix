@@ -65,7 +65,7 @@ use nfx_proto::beacon::{Beacon, BeaconContent, Chunks, Endpoint, parse_a_tag};
 use nfx_proto::gossip::{Envelope, MAX_ENVELOPE_BYTES, Op};
 use nfx_proto::hashlist::HashList;
 use nfx_proto::manifest::Manifest;
-use nfx_proto::namespace::Namespace;
+use nfx_proto::namespace::{Namespace, VideoAddr};
 use nostr_sdk::prelude::Keys;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -305,6 +305,47 @@ pub enum VideoState {
     /// On the origin only.
     Serving,
     Failed(String),
+}
+
+/// Why [`Daemon::manifest`], [`Daemon::add`] or [`Daemon::seed`] found or started nothing. No
+/// text repeats an address, a key or anything else a caller gave.
+#[derive(Debug, thiserror::Error)]
+pub enum StartError {
+    /// Not a video's address (`38504:<creator>:<namespace>:<video-id>`), or not a revision's
+    /// root (64 lowercase hex), or renditions that cannot be held (none, one named twice, or
+    /// the reserved `meta`).
+    #[error("not a video's address, revision or renditions")]
+    Address,
+    /// Seeding signs beacons with this node's key, and it has none.
+    #[error("keeping needs a key")]
+    NoKey,
+    /// [`Daemon::shutdown`] has begun.
+    #[error("nutflixd is shutting down")]
+    ShuttingDown,
+    /// The node keeps the video already: at another revision, or as a `seed` or `fetch` item
+    /// (one bound to another revision too).
+    #[error("kept here already")]
+    Kept,
+    /// No relay has a current revision of it: none was published, or a deletion withdrew it.
+    #[error("no relay has its manifest")]
+    NotFound,
+    /// Not now: no relay could be asked, or no seeder served its hash list in time.
+    #[error("{0}")]
+    Unavailable(String),
+    /// The caller's `admit` refused it ([`Daemon::add`]).
+    #[error("refused")]
+    Refused,
+    /// A [`Daemon::release`] of the video ended the life this began meanwhile.
+    #[error("released while it was being started")]
+    Released,
+}
+
+/// What [`Daemon::add`] started: the revision kept, and the bytes it takes once whole, in
+/// every rendition ([`crate::keep::kept_files`]).
+#[derive(Debug, Clone)]
+pub struct Added {
+    pub manifest: Verified<Manifest>,
+    pub size: u64,
 }
 
 pub struct Daemon {
@@ -1358,7 +1399,20 @@ impl Shared {
         manifest: &Verified<Manifest>,
         pull: bool,
     ) -> Result<Option<Vec<String>>> {
-        let Some(ids) = self.renditions.get(a) else {
+        self.held_of(a, manifest, self.renditions.get(a).map(Vec::as_slice), pull)
+            .await
+    }
+
+    /// [`Shared::held`], of the renditions `ids` (every one when `None`) rather than those
+    /// [`Config::renditions`] names.
+    async fn held_of(
+        &self,
+        a: &str,
+        manifest: &Verified<Manifest>,
+        ids: Option<&[String]>,
+        pull: bool,
+    ) -> Result<Option<Vec<String>>> {
+        let Some(ids) = ids else {
             return Ok(None);
         };
         let root = manifest.root_hex();
@@ -1644,6 +1698,27 @@ impl Shared {
         self.check_revision(&a, &manifest)?;
         self.set(&a, VideoState::Fetching);
         let held = self.held(&a, &manifest, true).await?;
+        self.fetch_and_seed(&a, &manifest, held).await
+    }
+
+    /// The job of a video kept at the revision `root` in the renditions `ids` ([`Daemon::seed`]):
+    /// a `fetch` item's, bound to that revision, its renditions given rather than configured.
+    async fn run_kept(
+        self: Arc<Self>,
+        a: String,
+        root: String,
+        ids: Option<Vec<String>>,
+    ) -> Result<()> {
+        let manifest = self.resolve(&a).await?;
+        if manifest.root_hex() != root {
+            return Err(Error::Config(format!(
+                "{a}: its creator's current revision ({}) is not the one kept ({root}): \
+                 nothing of it is fetched or seeded without a new decision",
+                manifest.root_hex()
+            )));
+        }
+        self.set(&a, VideoState::Fetching);
+        let held = self.held_of(&a, &manifest, ids.as_deref(), true).await?;
         self.fetch_and_seed(&a, &manifest, held).await
     }
 
@@ -2427,48 +2502,8 @@ impl Daemon {
             .unwrap_or_else(PoisonError::into_inner)
             .begin(a)
             .ok_or_else(shutting_down)?;
-        let watching = |a: &str| {
-            self.watching
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .contains(a)
-        };
-        if !watching(a) {
-            // Recorded only once the beacon watch runs: a relay that is down now leaves
-            // nothing behind, and the next watch tries again.
-            let mut beacons = self
-                .relays
-                .watch_beacons(video.namespace(), &[a.to_owned()])
-                .await?;
-            let first = {
-                let mut lives = self.lives.lock().unwrap_or_else(PoisonError::into_inner);
-                if lives.current(a, generation).is_none() {
-                    return Err(gone(lives.closed));
-                }
-                self.watching
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(a.to_owned())
-            };
-            if first {
-                self.state
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .entry(a.to_owned())
-                    .or_insert(VideoState::Resolving);
-                let (pull, own) = (self.shared.pull.clone(), self.own.clone());
-                let watching = self.watching.clone();
-                self.spawn_for(a, generation, async move {
-                    while let Some(beacon) = beacons.next().await {
-                        learn_watched(&pull, own.as_deref(), &watching, &beacon);
-                    }
-                });
-                self.spawn_for(
-                    a,
-                    generation,
-                    self.shared.clone().learn_from_swarm(a.to_owned()),
-                );
-            }
+        if !self.learn_sources(a, &video, generation).await? {
+            return Err(gone(self.closed()));
         }
         let shared = self.shared.clone();
         let hold = async {
@@ -2671,6 +2706,58 @@ impl Daemon {
         Ok(manifest)
     }
 
+    /// Learn the seeders of the video `a` (at `video`) for its life `generation`: from its
+    /// beacons, on a subscription of its own, and from its gossip swarm, as long as that life
+    /// lasts. Nothing more when they are learned already (a start's `fetch` or `pull` item, or
+    /// an earlier watch). Recorded only once the beacon watch runs: a relay that is down now
+    /// leaves nothing behind (the error), and the next call tries again. `false` when that life
+    /// has ended meanwhile.
+    async fn learn_sources(&self, a: &str, video: &VideoAddr, generation: u64) -> Result<bool> {
+        let watching = |a: &str| {
+            self.watching
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(a)
+        };
+        if watching(a) {
+            return Ok(true);
+        }
+        let mut beacons = self
+            .relays
+            .watch_beacons(video.namespace(), &[a.to_owned()])
+            .await?;
+        let first = {
+            let mut lives = self.lives.lock().unwrap_or_else(PoisonError::into_inner);
+            if lives.current(a, generation).is_none() {
+                return Ok(false);
+            }
+            self.watching
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(a.to_owned())
+        };
+        if first {
+            self.state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(a.to_owned())
+                .or_insert(VideoState::Resolving);
+            let (pull, own) = (self.shared.pull.clone(), self.own.clone());
+            let watching = self.watching.clone();
+            self.spawn_for(a, generation, async move {
+                while let Some(beacon) = beacons.next().await {
+                    learn_watched(&pull, own.as_deref(), &watching, &beacon);
+                }
+            });
+            self.spawn_for(
+                a,
+                generation,
+                self.shared.clone().learn_from_swarm(a.to_owned()),
+            );
+        }
+        Ok(true)
+    }
+
     /// Whether shutdown has begun: no life begins any more.
     fn closed(&self) -> bool {
         self.lives
@@ -2841,6 +2928,339 @@ impl Daemon {
         Ok(true)
     }
 
+    /// The current revision of the video `a`, verified (NFX-02 §4) and not withdrawn by a
+    /// deletion (§6), as the relays have it now: one query, no retry. Nothing is fetched, no
+    /// seeder is asked, and nothing here changes. What its files take is known only once its
+    /// hash list is in the store ([`crate::keep::kept_files`]); [`Daemon::add`] fetches that.
+    pub async fn manifest(
+        &self,
+        a: &str,
+        timeout: Duration,
+    ) -> core::result::Result<Verified<Manifest>, StartError> {
+        let (creator, video) = parse_a_tag(a).map_err(|_| StartError::Address)?;
+        let query = ManifestQuery {
+            namespace: video.namespace().clone(),
+            authors: vec![creator],
+            videos: vec![video],
+        };
+        match self.relays.manifests(&query, timeout).await {
+            Ok(found) => found.into_iter().next().ok_or(StartError::NotFound),
+            Err(e) => Err(StartError::Unavailable(e.to_string())),
+        }
+    }
+
+    /// Keep a video this node never watched, because its user asked (NFX-18 §2.2): fetch it
+    /// whole, in every rendition, then seed it, as a `fetch` item bound to its revision is
+    /// fetched and seeded. First its current revision is resolved ([`Daemon::manifest`]) and
+    /// its hash list and playlists (its meta collection: no init or segment) are fetched from
+    /// a seeder learned from its beacons, so that what it takes once whole is known
+    /// ([`crate::keep::kept_files`]). Then `admit` decides, with that revision and that size,
+    /// before any segment is fetched: a caller checks its cap there and records the video. It is
+    /// called at most once, under the lock a release lets go under, and must not call back into
+    /// this daemon. Only once it said yes does the fetch begin.
+    ///
+    /// Needs a key. `timeout` bounds the resolve and the meta collection's fetch:
+    /// [`StartError::NotFound`] when no relay has a current revision of `a`,
+    /// [`StartError::Unavailable`] when no seeder served its hash list in time. A video this
+    /// node keeps already (an earlier add, a `seed` or `fetch` item, or a watch it kept) is
+    /// [`StartError::Kept`]. When nothing is started, what this began is let go of; a watch of
+    /// `a` under way is left as it is. When `admit` said yes and the video was then released or
+    /// shutdown began, the error says so ([`StartError::Released`], [`StartError::ShuttingDown`]),
+    /// and nothing runs that the caller's record names. [`Daemon::release`] stops it, as any kept
+    /// video.
+    pub async fn add(
+        &self,
+        a: &str,
+        timeout: Duration,
+        admit: impl FnOnce(&Verified<Manifest>, u64) -> bool,
+    ) -> core::result::Result<Added, StartError> {
+        let (_, video) = parse_a_tag(a).map_err(|_| StartError::Address)?;
+        if self.shared.keys.is_none() {
+            return Err(StartError::NoKey);
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        let (generation, began) = self.begin_keeping(a)?;
+        let added = self.add_in(a, &video, generation, deadline, admit).await;
+        if added.is_err() && began {
+            self.abandon(a, generation).await;
+        }
+        added
+    }
+
+    /// [`Daemon::add`], in `a`'s life `generation`.
+    async fn add_in(
+        &self,
+        a: &str,
+        video: &VideoAddr,
+        generation: u64,
+        deadline: tokio::time::Instant,
+        admit: impl FnOnce(&Verified<Manifest>, u64) -> bool,
+    ) -> core::result::Result<Added, StartError> {
+        let learning = self.learn_sources(a, video, generation).await;
+        if !learning.map_err(|e| StartError::Unavailable(e.to_string()))? {
+            return Err(self.why_ended());
+        }
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let manifest = self.manifest(a, left).await?;
+        if self.shared.check_revision(a, &manifest).is_err() {
+            return Err(StartError::Kept);
+        }
+        // Recorded as a resolve records what it found: the revision this address holds, which
+        // the release that ends this life lets go of.
+        self.shared
+            .manifests
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(a.to_owned(), manifest.clone());
+        self.shared.resolved(a);
+        let size = self.meta(&manifest, deadline).await?;
+        let _letting_go = self.letting_go.lock().await;
+        if self.keeps_in(a, generation)? {
+            return Err(StartError::Kept);
+        }
+        if !admit(&manifest, size) {
+            return Err(StartError::Refused);
+        }
+        let mut lives = self.lives.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(life) = lives.current(a, generation) else {
+            return Err(if lives.closed {
+                StartError::ShuttingDown
+            } else {
+                StartError::Released
+            });
+        };
+        if life.kept.is_some() {
+            return Err(StartError::Kept);
+        }
+        life.kept = Some(self.keeping(a, manifest.clone(), None));
+        self.handled
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(a.to_owned());
+        Ok(Added { manifest, size })
+    }
+
+    /// Fetch `manifest`'s meta collection (its hash list and every playlist; no init or
+    /// segment) unless the store has it, retrying until `deadline`: what the video takes once
+    /// whole, in every rendition ([`crate::keep::kept_files`]). A stored hash list that cannot be
+    /// read is deleted and fetched again, as [`Shared::held`] does.
+    async fn meta(
+        &self,
+        manifest: &Verified<Manifest>,
+        deadline: tokio::time::Instant,
+    ) -> core::result::Result<u64, StartError> {
+        let (store, root) = (&self.shared.store, manifest.root_hex());
+        loop {
+            if let Some((_, size)) = crate::keep::kept_files(store, &root, None) {
+                return Ok(size);
+            }
+            if store.has(&root) && store.get(&root).is_err() {
+                let _ = store.remove(&root);
+            }
+            let fetched = tokio::time::timeout_at(
+                deadline,
+                self.shared
+                    .pull
+                    .fetch_renditions(manifest, &**store, Some(&[])),
+            )
+            .await;
+            match fetched {
+                Err(_) => {
+                    return Err(StartError::Unavailable(
+                        "no seeder served its hash list in time".into(),
+                    ));
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(_)) => {
+                    if tokio::time::timeout_at(deadline, tokio::time::sleep(RETRY))
+                        .await
+                        .is_err()
+                    {
+                        return Err(StartError::Unavailable(
+                            "no seeder served its hash list in time".into(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Keep the video `a` at the revision `root`, in the renditions `renditions` (every one
+    /// when `None`), with no watch: a video its user added, paused and now resumes
+    /// ([`crate::library`]). Its job is a `fetch` item's bound to `root` ([`Config::revisions`]):
+    /// it resolves `a`, retrying until a relay has it, and fails when the current revision is
+    /// not `root` (another is a new decision); then fetches what the store lacks of it (for a
+    /// video whole here, nothing: it is seeded at once), and seeds it. Needs a key. Whether it
+    /// started: `false` when the node keeps `a` at `root` already. [`StartError::Kept`] when it
+    /// keeps `a` at another revision, or a `seed` or `fetch` item is bound to one. An error when
+    /// its beacons cannot be watched (a relay is down): nothing is started, and calling again
+    /// retries. [`Daemon::release`] stops it.
+    pub async fn seed(
+        &self,
+        a: &str,
+        root: &str,
+        renditions: Option<&[String]>,
+    ) -> core::result::Result<bool, StartError> {
+        let (_, video) = parse_a_tag(a).map_err(|_| StartError::Address)?;
+        let renditions_ok = renditions.is_none_or(|ids| {
+            !ids.is_empty()
+                && ids.iter().enumerate().all(|(i, id)| {
+                    !id.is_empty()
+                        && id != nfx_proto::hashlist::RESERVED_RENDITION_ID
+                        && !ids[..i].contains(id)
+                })
+        });
+        if !is_sha256_name(root) || !renditions_ok {
+            return Err(StartError::Address);
+        }
+        if self.shared.keys.is_none() {
+            return Err(StartError::NoKey);
+        }
+        if self.shared.revisions.get(a).is_some_and(|r| r != root) {
+            return Err(StartError::Kept);
+        }
+        let (generation, began) = match self.begin_keeping(a) {
+            Ok(begun) => begun,
+            Err(StartError::Kept) if self.keeps_at(a, root) => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        let seeded = self.seed_in(a, &video, root, renditions, generation).await;
+        if seeded.is_err() && began {
+            self.abandon(a, generation).await;
+        }
+        seeded
+    }
+
+    /// [`Daemon::seed`], in `a`'s life `generation`.
+    async fn seed_in(
+        &self,
+        a: &str,
+        video: &VideoAddr,
+        root: &str,
+        renditions: Option<&[String]>,
+        generation: u64,
+    ) -> core::result::Result<bool, StartError> {
+        let learning = self.learn_sources(a, video, generation).await;
+        if !learning.map_err(|e| StartError::Unavailable(e.to_string()))? {
+            return Err(self.why_ended());
+        }
+        let _letting_go = self.letting_go.lock().await;
+        let mut lives = self.lives.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(life) = lives.current(a, generation) else {
+            return Err(if lives.closed {
+                StartError::ShuttingDown
+            } else {
+                StartError::Released
+            });
+        };
+        if let Some(kept) = &life.kept {
+            return if kept.root.as_deref().is_none_or(|r| r == root) {
+                Ok(false)
+            } else {
+                Err(StartError::Kept)
+            };
+        }
+        let (shared, owned) = (self.shared.clone(), a.to_owned());
+        let (job_root, ids) = (root.to_owned(), renditions.map(<[String]>::to_vec));
+        self.shared.set(a, VideoState::Resolving);
+        let job = tokio::spawn(async move {
+            if let Err(e) = shared.clone().run_kept(owned.clone(), job_root, ids).await {
+                shared.set(&owned, VideoState::Failed(e.to_string()));
+            }
+        });
+        life.kept = Some(Keeping {
+            root: Some(root.to_owned()),
+            job,
+        });
+        self.handled
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(a.to_owned());
+        Ok(true)
+    }
+
+    /// Begin `a`'s life for [`Daemon::add`] or [`Daemon::seed`], unless shutdown has begun or
+    /// the node keeps `a` already ([`StartError::Kept`]). Its generation, and whether this
+    /// began it: a life that was here (a watch) goes on whatever this comes to.
+    fn begin_keeping(&self, a: &str) -> core::result::Result<(u64, bool), StartError> {
+        let mut lives = self.lives.lock().unwrap_or_else(PoisonError::into_inner);
+        if lives.closed {
+            return Err(StartError::ShuttingDown);
+        }
+        if lives.videos.get(a).is_some_and(|life| life.kept.is_some()) {
+            return Err(StartError::Kept);
+        }
+        let began = !lives.videos.contains_key(a);
+        let generation = lives.begin(a).ok_or(StartError::ShuttingDown)?;
+        Ok((generation, began))
+    }
+
+    /// Whether `a`'s life keeps it at `root` (or with no revision bound).
+    fn keeps_at(&self, a: &str, root: &str) -> bool {
+        self.lives
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .videos
+            .get(a)
+            .and_then(|life| life.kept.as_ref())
+            .is_some_and(|k| k.root.as_deref().is_none_or(|r| r == root))
+    }
+
+    /// Whether `a`'s life `generation` keeps it (at any revision): an error when that life has
+    /// ended.
+    fn keeps_in(&self, a: &str, generation: u64) -> core::result::Result<bool, StartError> {
+        let mut lives = self.lives.lock().unwrap_or_else(PoisonError::into_inner);
+        let closed = lives.closed;
+        match lives.current(a, generation) {
+            None if closed => Err(StartError::ShuttingDown),
+            None => Err(StartError::Released),
+            Some(life) => Ok(life.kept.is_some()),
+        }
+    }
+
+    /// Why a life [`Daemon::add`] or [`Daemon::seed`] began has ended: shutdown, or a release.
+    fn why_ended(&self) -> StartError {
+        if self.closed() {
+            StartError::ShuttingDown
+        } else {
+            StartError::Released
+        }
+    }
+
+    /// The revisions (hash-list roots) a life here holds: kept, watched, or last resolved. A
+    /// caller that deletes a video's files spares theirs ([`crate::keep::delete_video`]).
+    #[must_use]
+    pub fn held_roots(&self) -> BTreeSet<String> {
+        let lives = self.lives.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut roots: BTreeSet<String> = self
+            .shared
+            .manifests
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|(a, _)| lives.videos.contains_key(*a))
+            .map(|(_, m)| m.root_hex())
+            .collect();
+        for life in lives.videos.values() {
+            roots.extend(life.kept.as_ref().and_then(|k| k.root.clone()));
+            roots.extend(life.watched.as_ref().map(|m| m.root_hex()));
+        }
+        roots
+    }
+
+    /// The Nostr relays this node reads and announces to: a creator's videos are looked up
+    /// there ([`Relays::manifests_at_most`]).
+    #[must_use]
+    pub fn relays(&self) -> &Relays {
+        &self.relays
+    }
+
+    /// The store the node's videos are in.
+    #[must_use]
+    pub fn store(&self) -> &FsStore {
+        &self.shared.store
+    }
+
     /// Let go of the revision of the video `a` whose hash list is `root`. What of `a`'s life
     /// here is that revision goes: its kept job stops (or, kept with no revision bound, the
     /// job, whatever it resolved), and it is no longer what the life watched or resolved. A life
@@ -2900,23 +3320,37 @@ impl Daemon {
                 }
             };
             if ends {
-                if let Some(life) = lives.videos.remove(a) {
-                    leaving.tasks.extend(life.tasks);
-                }
-                self.watching
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .remove(a);
-                self.handled
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .remove(a);
+                self.end_life(&mut lives, a, &mut leaving);
             }
             let left = lives.leaving.entry(a.to_owned()).or_default();
             left.tasks.extend(leaving.tasks);
             left.roots.extend(leaving.roots);
             left.served |= leaving.served;
         }
+        self.finish_leaving(a).await
+    }
+
+    /// End the video `a`'s life, under the lock of `lives`: its tasks join `leaving`, to be
+    /// stopped, and none of its beacons is learned any more. A watch, keep or task it began
+    /// commits nothing more.
+    fn end_life(&self, lives: &mut Lives, a: &str, leaving: &mut Leaving) {
+        if let Some(life) = lives.videos.remove(a) {
+            leaving.tasks.extend(life.tasks);
+        }
+        self.watching
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(a);
+        self.handled
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(a);
+    }
+
+    /// Do what releases of `a` left to do ([`Leaving`]) in a task of its own, which goes on
+    /// though the caller gives up waiting and which shutdown stops ([`LetGo::finish`]), and wait
+    /// for it.
+    async fn finish_leaving(&self, a: &str) -> Result<()> {
         let shutting_down = || Error::Config(format!("{a}: nutflixd is shutting down"));
         let (letgo, owned) = (self.letgo(), a.to_owned());
         let (done, finished) = tokio::sync::oneshot::channel();
@@ -2926,6 +3360,39 @@ impl Daemon {
             return Err(shutting_down());
         }
         finished.await.unwrap_or_else(|_| Err(shutting_down()))
+    }
+
+    /// End `a`'s life `generation` if it holds nothing (no kept job, and no watch of it played):
+    /// what [`Daemon::add`] or [`Daemon::seed`] began and could not start. It is let go of as a
+    /// release lets go of a life it ends: its beacon watch and swarm learner stop, and its
+    /// seeders, resolved manifest and state are forgotten. A life that holds something by then,
+    /// or one that has ended already, is left as it is.
+    async fn abandon(&self, a: &str, generation: u64) {
+        let ended = {
+            let mut lives = self.lives.lock().unwrap_or_else(PoisonError::into_inner);
+            let empty = lives
+                .current(a, generation)
+                .is_some_and(|life| life.kept.is_none() && life.watched.is_none());
+            if empty {
+                let mut leaving = Leaving::default();
+                self.end_life(&mut lives, a, &mut leaving);
+                lives
+                    .leaving
+                    .entry(a.to_owned())
+                    .or_default()
+                    .tasks
+                    .extend(leaving.tasks);
+            }
+            empty
+        };
+        // Not logged at shutdown, which lets go of everything itself; the error then names the
+        // address, and an address is not logged from here (its video id may hold a key).
+        if ended
+            && let Err(e) = self.finish_leaving(a).await
+            && !self.closed()
+        {
+            crate::status!("nutflixd: letting go of what an add or a seed began: {e}");
+        }
     }
 
     /// What letting go needs, for a task of its own.
@@ -3696,6 +4163,69 @@ mod tests {
         let _ = std::fs::remove_dir_all(&s.dir);
     }
 
+    /// A revision of `s`'s video whose playlists name an init, as a seed imports each
+    /// rendition's init and segments (the fixture's name none), dated `at` and signed by its
+    /// creator; not published. Its hash list and playlists go in the store, and its init and
+    /// segment files too when `media`; otherwise they come back, to be put there later.
+    async fn with_init(
+        s: &Served,
+        at: u64,
+        media: bool,
+    ) -> (nfx_proto::event::Event, Verified<Manifest>, Vec<String>) {
+        use nfx_proto::hashlist::{FileEntry, Rendition, Role};
+        let sha = |b: &str| hex::encode(nfx_proto::sha256(b.as_bytes()));
+        let entry = |name: String, role: Role, b: &str| FileEntry {
+            name,
+            role,
+            sha256: sha(b),
+            size: b.len() as u64,
+            dur_ms: None,
+        };
+        let (mut files, mut renditions, mut later) = (Vec::new(), Vec::new(), Vec::new());
+        for id in ["720p", "360p"] {
+            let (init, seg) = (format!("{id} init"), format!("{id} segment, seeded"));
+            let text = format!(
+                "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"{}.mp4\"\n#EXTINF:2.000,\n{}.m4s\n#EXT-X-ENDLIST\n",
+                sha(&init),
+                sha(&seg)
+            );
+            s.store.put(text.as_bytes()).unwrap();
+            files.push(entry(format!("{id}.m3u8"), Role::Playlist, &text));
+            files.push(entry(format!("init-{id}.mp4"), Role::Init, &init));
+            files.push(entry(format!("{id}-seg0.m4s"), Role::Segment, &seg));
+            renditions.push(Rendition {
+                id: id.into(),
+                playlist: format!("{id}.m3u8"),
+                bandwidth: 1_000_000,
+                codecs: None,
+                resolution: None,
+            });
+            later.extend([init, seg]);
+        }
+        if media {
+            for b in later.drain(..) {
+                s.store.put(b.as_bytes()).unwrap();
+            }
+        }
+        let list = HashList {
+            v: 1,
+            video: s.m.addr.to_string(),
+            files,
+            renditions,
+        };
+        let bytes = list.render();
+        s.store.put(&bytes).unwrap();
+        let m = Manifest {
+            created_at: at,
+            published_at: at,
+            root: nfx_proto::sha256(&bytes),
+            segs: list.files.len() as u64,
+            ..(*s.m).clone()
+        };
+        let (event, m) = sign_manifest(&s.creator, &m, at).await.unwrap();
+        (event, m, later)
+    }
+
     /// A pull and a seed of revisions a deletion withdrew while they fetched or held them (NFX-02
     /// §6; applied here as a check would apply it, and not on the relay, so nothing later finds
     /// it) are refused at their admission and stop there: `Deleted`, never `Serving` or
@@ -3719,56 +4249,7 @@ mod tests {
 
         // A seed imports each rendition's init and segments, and the fixture's playlists name no
         // init: it seeds a revision of the same video between the two, every file of it stored.
-        let seeded = {
-            use nfx_proto::hashlist::{FileEntry, Rendition, Role};
-            let sha = |b: &str| hex::encode(nfx_proto::sha256(b.as_bytes()));
-            let entry = |name: String, role: Role, b: &str| FileEntry {
-                name,
-                role,
-                sha256: sha(b),
-                size: b.len() as u64,
-                dur_ms: None,
-            };
-            let (mut files, mut renditions) = (Vec::new(), Vec::new());
-            for id in ["720p", "360p"] {
-                let (init, seg) = (format!("{id} init"), format!("{id} segment, seeded"));
-                let text = format!(
-                    "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"{}.mp4\"\n#EXTINF:2.000,\n{}.m4s\n#EXT-X-ENDLIST\n",
-                    sha(&init),
-                    sha(&seg)
-                );
-                for b in [&init, &seg, &text] {
-                    s.store.put(b.as_bytes()).unwrap();
-                }
-                files.push(entry(format!("{id}.m3u8"), Role::Playlist, &text));
-                files.push(entry(format!("init-{id}.mp4"), Role::Init, &init));
-                files.push(entry(format!("{id}-seg0.m4s"), Role::Segment, &seg));
-                renditions.push(Rendition {
-                    id: id.into(),
-                    playlist: format!("{id}.m3u8"),
-                    bandwidth: 1_000_000,
-                    codecs: None,
-                    resolution: None,
-                });
-            }
-            let list = HashList {
-                v: 1,
-                video: s.m.addr.to_string(),
-                files,
-                renditions,
-            };
-            let bytes = list.render();
-            s.store.put(&bytes).unwrap();
-            let at = unix_now() - 35;
-            let m = Manifest {
-                created_at: at,
-                published_at: at,
-                root: nfx_proto::sha256(&bytes),
-                segs: list.files.len() as u64,
-                ..(*s.m).clone()
-            };
-            sign_manifest(&s.creator, &m, at).await.unwrap().1
-        };
+        let (_, seeded, _) = with_init(&s, unix_now() - 35, true).await;
         s.daemon.shared.set(&a, VideoState::Fetching);
         let (shared, m, at) = (s.daemon.shared.clone(), seeded, a.clone());
         let seed = tokio::spawn(async move { shared.seed_and_announce(&at, &m, None).await });
@@ -3891,5 +4372,91 @@ mod tests {
         s.relays.shutdown().await;
         s.daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&s.dir);
+    }
+
+    /// [`Daemon::manifest`] resolves and fetches nothing. [`Daemon::add`] knows what a video
+    /// takes from its hash list before anything else is fetched; one its caller refuses leaves
+    /// nothing behind, and one admitted is kept at that revision only, until released.
+    /// [`Daemon::seed`] refuses what it cannot hold, takes a video kept already as kept, and
+    /// seeds a video whole here with nothing fetched.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_add_is_sized_before_anything_is_fetched_and_a_whole_video_seeds_at_once() {
+        let s = Served::start_keyed("add", unix_now() - 40, Some(Keys::generate())).await;
+        let _dir = Scratch(s.dir.clone());
+        // A newer revision, one a seed can import: its hash list and playlists stored, its init
+        // and segments not.
+        let (event, m, media) = with_init(&s, unix_now() - 30, false).await;
+        s.relays.publish(&event).await.unwrap();
+        let (a, root) = (m.a_tag(), m.root_hex());
+        let wait = Duration::from_secs(10);
+        assert_eq!(s.daemon.manifest(&a, wait).await.unwrap().root_hex(), root);
+        let never = VideoAddr::new(m.addr.namespace().clone(), "never-published").unwrap();
+        let never = format!("{}:{}:{never}", nfx_proto::KIND_MANIFEST, m.author);
+        let found = s.daemon.manifest(&never, wait).await;
+        assert!(matches!(found, Err(StartError::NotFound)), "{found:?}");
+        let found = s.daemon.manifest("not an address", wait).await;
+        assert!(matches!(found, Err(StartError::Address)), "{found:?}");
+        assert!(s.daemon.state().is_empty(), "nothing changed");
+
+        // Sized from what is in the store, with no seeder.
+        let (_, size) = crate::keep::kept_files(&s.store, &root, None).unwrap();
+        let mut asked = None;
+        let refused = s
+            .daemon
+            .add(&a, wait, |m, bytes| {
+                asked = Some((m.root_hex(), bytes));
+                false
+            })
+            .await;
+        assert!(matches!(refused, Err(StartError::Refused)), "{refused:?}");
+        assert_eq!(asked, Some((root.clone(), size)));
+        until("what the add began let go of", || {
+            s.daemon.state().is_empty() && s.daemon.held_roots().is_empty()
+        })
+        .await;
+        assert!(!s.daemon.watching.lock().unwrap().contains(&a));
+
+        // Admitted, it is kept and fetched: no seeder has its media, so it waits.
+        let added = s.daemon.add(&a, wait, |_, _| true).await.unwrap();
+        assert_eq!(
+            (added.manifest.root_hex(), added.size),
+            (root.clone(), size)
+        );
+        assert_eq!(s.daemon.state().get(&a), Some(&VideoState::Fetching));
+        assert_eq!(s.daemon.held_roots(), BTreeSet::from([root.clone()]));
+        let again = s.daemon.add(&a, wait, |_, _| true).await;
+        assert!(matches!(again, Err(StartError::Kept)), "{again:?}");
+        assert!(
+            !s.daemon.seed(&a, &root, None).await.unwrap(),
+            "kept already"
+        );
+        let other = s.daemon.seed(&a, &"0".repeat(64), None).await;
+        assert!(matches!(other, Err(StartError::Kept)), "{other:?}");
+        for ids in [vec![], vec!["720p", "720p"], vec!["meta"], vec![""]] {
+            let ids: Vec<String> = ids.into_iter().map(Into::into).collect();
+            let bad = s.daemon.seed(&a, &root, Some(&ids)).await;
+            assert!(matches!(bad, Err(StartError::Address)), "{bad:?}");
+        }
+        let bad = s.daemon.seed(&a, "not a root", None).await;
+        assert!(matches!(bad, Err(StartError::Address)), "{bad:?}");
+        s.daemon.release(&a, &root).await.unwrap();
+        assert!(s.daemon.state().is_empty() && s.daemon.held_roots().is_empty());
+
+        // Whole here, it is seeded with nothing fetched, in the renditions asked for.
+        for b in &media {
+            s.store.put(b.as_bytes()).unwrap();
+        }
+        assert!(crate::keep::is_whole(&s.store, &root));
+        let ids = ["720p".to_owned()];
+        assert!(s.daemon.seed(&a, &root, Some(&ids)).await.unwrap());
+        until("seeded", || match s.daemon.state().get(&a) {
+            Some(VideoState::Failed(e)) => panic!("failed: {e}"),
+            seeding => seeding == Some(&VideoState::Seeding),
+        })
+        .await;
+        assert!(s.daemon.node().transfers().peers(&root).is_empty());
+        s.daemon.release(&a, &root).await.unwrap();
+        s.relays.shutdown().await;
+        s.daemon.shutdown().await;
     }
 }

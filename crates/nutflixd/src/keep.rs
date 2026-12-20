@@ -1,8 +1,9 @@
-//! What a viewer app keeps beside its daemon (NFX-18): the videos it keeps and seeds, its
-//! user's watch history, which kept videos make room at a disk cap, and a budget on how much
-//! it starts to keep. Two small JSON files in the app's data directory, each written whole
-//! and atomically, and the NFX store, read here only to learn which files a video has and to
-//! delete them. `nutflixd run` uses none of it; the desktop viewer does.
+//! What a viewer app keeps beside its daemon (NFX-18): the videos it keeps and seeds, why it
+//! keeps each one, its user's watch history, which kept videos make room at a disk cap, and a
+//! budget on how much it starts to keep. Two small JSON files in the app's data directory,
+//! each written whole and atomically, and the NFX store, read here only to learn which files a
+//! video has and to delete them. The desktop viewer uses it, and so does a node's
+//! [`crate::library`] (the videos a user adds by address).
 
 use std::collections::{BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
@@ -34,6 +35,106 @@ pub const BUDGET_VIDEOS: usize = 20;
 pub const BUDGET_BYTES: u64 = 16 * GIB;
 pub const BUDGET_WINDOW_SECS: u64 = 60 * 60;
 
+/// Why a video is kept (NFX-18 §1). Written as its name.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
+pub enum Reason {
+    /// Its user watched it (NFX-18 §2.1).
+    Watched,
+    /// Its user asked for it (NFX-18 §2.2): a video added by address.
+    Downloaded,
+    /// Its user published it, or seeds it on purpose as an operator.
+    Published,
+    /// A reason this build does not know, written by a newer one: kept as written, and it
+    /// keeps the video from making room as any reason but `watched` does.
+    Other(String),
+}
+
+impl From<String> for Reason {
+    fn from(name: String) -> Self {
+        match name.as_str() {
+            "watched" => Self::Watched,
+            "downloaded" => Self::Downloaded,
+            "published" => Self::Published,
+            _ => Self::Other(name),
+        }
+    }
+}
+
+impl From<Reason> for String {
+    fn from(reason: Reason) -> Self {
+        match reason {
+            Reason::Watched => "watched".into(),
+            Reason::Downloaded => "downloaded".into(),
+            Reason::Published => "published".into(),
+            Reason::Other(name) => name,
+        }
+    }
+}
+
+/// The reasons a video is kept: never none. An entry written before reasons were recorded, or
+/// one that names none, is kept for `watched` alone, the only reason there was.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "Vec<Reason>", into = "Vec<Reason>")]
+pub struct Reasons(BTreeSet<Reason>);
+
+impl Default for Reasons {
+    fn default() -> Self {
+        Self::of(Reason::Watched)
+    }
+}
+
+impl From<Vec<Reason>> for Reasons {
+    fn from(list: Vec<Reason>) -> Self {
+        let set: BTreeSet<Reason> = list.into_iter().collect();
+        if set.is_empty() {
+            Self::default()
+        } else {
+            Self(set)
+        }
+    }
+}
+
+impl From<Reasons> for Vec<Reason> {
+    fn from(reasons: Reasons) -> Self {
+        reasons.0.into_iter().collect()
+    }
+}
+
+impl Reasons {
+    /// `reason` alone.
+    #[must_use]
+    pub fn of(reason: Reason) -> Self {
+        Self(BTreeSet::from([reason]))
+    }
+
+    #[must_use]
+    pub fn contains(&self, reason: &Reason) -> bool {
+        self.0.contains(reason)
+    }
+
+    /// Add `reason`: whether it was not there yet.
+    pub fn insert(&mut self, reason: Reason) -> bool {
+        self.0.insert(reason)
+    }
+
+    /// Add every reason of `other`.
+    pub fn merge(&mut self, other: &Self) {
+        self.0.extend(other.0.iter().cloned());
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Reason> {
+        self.0.iter()
+    }
+
+    /// Whether `watched` is its only reason: the only video a cap makes room by removing
+    /// (NFX-18 §2.4). A video its user asked for or published is never removed for room.
+    #[must_use]
+    pub fn watched_only(&self) -> bool {
+        self.0.len() == 1 && self.0.contains(&Reason::Watched)
+    }
+}
+
 /// One kept video.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeptVideo {
@@ -62,6 +163,25 @@ pub struct KeptVideo {
     /// minute may finish it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub partial: bool,
+    /// Why it is kept (NFX-18 §1). Absent from an entry written before reasons were recorded:
+    /// `watched` alone. Written only when it is not `watched` alone, so a list of watched
+    /// videos reads the same to a build from before; such a build drops it from every entry it
+    /// writes back, which is then kept for `watched` alone.
+    #[serde(default, skip_serializing_if = "Reasons::watched_only")]
+    pub reasons: Reasons,
+    /// Paused by its user: neither fetched, seeded nor served, and not started when the node
+    /// starts. Its files stay.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
+}
+
+impl KeptVideo {
+    /// Whether its files may be deleted on request. Never those of a video this node
+    /// published: that copy may be the only one (docs/nfx/control.md §4.8).
+    #[must_use]
+    pub fn files_deletable(&self) -> bool {
+        !self.reasons.contains(&Reason::Published)
+    }
 }
 
 /// The kept videos (`kept.json`), most recently watched first.
@@ -112,6 +232,11 @@ impl Kept {
         self.videos.iter().find(|v| v.a == a)
     }
 
+    /// The entry of `a`, to change in place. It keeps its place in the list.
+    pub fn get_mut(&mut self, a: &str) -> Option<&mut KeptVideo> {
+        self.videos.iter_mut().find(|v| v.a == a)
+    }
+
     #[must_use]
     pub fn contains(&self, a: &str) -> bool {
         self.get(a).is_some()
@@ -130,9 +255,13 @@ impl Kept {
         self.videos.iter().map(|v| u128::from(v.size)).sum()
     }
 
-    /// Add `v`, or replace the entry with its address. It counts as just watched.
+    /// Add `v`, or replace the entry with its address. It counts as just watched. The reasons
+    /// of the entry it replaces stay: a video its user asked for and watches is still one its
+    /// user asked for.
     pub fn insert(&mut self, mut v: KeptVideo) {
-        self.remove(&v.a);
+        if let Some(old) = self.remove(&v.a) {
+            v.reasons.merge(&old.reasons);
+        }
         v.title = bounded(&v.title);
         self.videos.insert(0, v);
     }
@@ -154,9 +283,10 @@ impl Kept {
 
     /// The kept videos to remove so that everything fits under `cap` and [`MAX_KEPT`] once
     /// `incoming` more bytes, and one more video, are kept: least recently watched first,
-    /// never one whose address is in `protect`. The flag says whether that is enough; when it
-    /// is not (`incoming` alone is over the cap, or the protected videos fill it), a caller
-    /// that wants to keep something keeps nothing and removes nothing.
+    /// only videos kept for `watched` alone (NFX-18 §2.4: never one its user asked for or
+    /// published), and never one whose address is in `protect`. The flag says whether that is
+    /// enough; when it is not (`incoming` alone is over the cap, or the videos that stay fill
+    /// it), a caller that wants to keep something keeps nothing and removes nothing.
     #[must_use]
     pub fn to_evict(
         &self,
@@ -172,7 +302,7 @@ impl Kept {
         let mut oldest: Vec<&KeptVideo> = self
             .videos
             .iter()
-            .filter(|v| !protect.contains(&v.a.as_str()))
+            .filter(|v| v.reasons.watched_only() && !protect.contains(&v.a.as_str()))
             .collect();
         oldest.sort_by_key(|v| (v.last_watched, v.kept_at));
         let mut out = Vec::new();
@@ -342,6 +472,44 @@ pub fn kept_files(
     root: &str,
     renditions: Option<&[String]>,
 ) -> Option<(BTreeSet<String>, u64)> {
+    let (list_bytes, entries) = kept_entries(store, root, renditions)?;
+    let size = entries
+        .iter()
+        .map(|(_, size)| *size)
+        .fold(list_bytes, u64::saturating_add);
+    let mut files: BTreeSet<String> = entries.into_iter().map(|(sha, _)| sha).collect();
+    files.insert(root.to_owned());
+    Some((files, size))
+}
+
+/// How many of the bytes [`kept_files`] counts for keeping the video `root` in `renditions`
+/// are in the store, and that count: `(held, size)`. The hash list and the playlists are read
+/// (so the hash list is held); every other file is only looked for by name. `None` as for
+/// [`kept_files`].
+#[must_use]
+pub fn held_bytes(
+    store: &FsStore,
+    root: &str,
+    renditions: Option<&[String]>,
+) -> Option<(u64, u64)> {
+    let (list_bytes, entries) = kept_entries(store, root, renditions)?;
+    Some(
+        entries
+            .iter()
+            .fold((list_bytes, list_bytes), |(held, size), (sha, bytes)| {
+                let here = if store.has(sha) { *bytes } else { 0 };
+                (held.saturating_add(here), size.saturating_add(*bytes))
+            }),
+    )
+}
+
+/// The hash list's length and the files [`kept_files`] counts with their declared sizes, the
+/// hash list itself left out. A file the hash list names twice is counted twice, as declared.
+fn kept_entries(
+    store: &FsStore,
+    root: &str,
+    renditions: Option<&[String]>,
+) -> Option<(u64, Vec<(String, u64)>)> {
     let bytes = store.get(root).ok()?;
     let list: HashList = serde_json::from_slice(&bytes).ok()?;
     if let Some(ids) = renditions
@@ -354,14 +522,13 @@ pub fn kept_files(
     }
     let mut files = held_files(&list, store, renditions).ok()?;
     files.retain(|sha| is_sha256_name(sha));
-    let size = list
+    let entries = list
         .files
-        .iter()
+        .into_iter()
         .filter(|f| files.contains(&f.sha256))
-        .map(|f| f.size)
-        .fold(bytes.len() as u64, u64::saturating_add);
-    files.insert(root.to_owned());
-    Some((files, size))
+        .map(|f| (f.sha256, f.size))
+        .collect();
+    Some((bytes.len() as u64, entries))
 }
 
 /// The renditions of the video `root`, by hash-list id in its order. `None` when its hash list
@@ -645,6 +812,8 @@ mod tests {
             last_watched,
             renditions: None,
             partial: false,
+            reasons: Reasons::default(),
+            paused: false,
         }
     }
 
@@ -729,6 +898,87 @@ mod tests {
             let k = Kept::load(&path).unwrap();
             assert!(k.videos()[0].partial, "{ids:?}");
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// NFX-18 §2.4: a cap makes room by removing videos kept for `watched` alone. One its user
+    /// asked for or published stays, though it is the least recently watched, and when the
+    /// videos that stay fill the cap nothing fits.
+    #[test]
+    fn only_a_video_kept_for_watched_alone_makes_room() {
+        let mut asked = kept("asked", 5, 1);
+        asked.reasons.insert(Reason::Downloaded);
+        let mut own = kept("own", 5, 2);
+        own.reasons = Reasons::of(Reason::Published);
+        let newer = Reasons::from(vec![Reason::Other("pinned".into())]);
+        let k = list_of(vec![
+            kept("watched", 5, 30),
+            KeptVideo {
+                reasons: newer,
+                ..kept("newer", 5, 3)
+            },
+            own,
+            asked,
+        ]);
+        let (out, fits) = k.to_evict(15, Some(5), &[]);
+        let names: Vec<&str> = out.iter().map(|v| v.a.as_str()).collect();
+        assert_eq!((names, fits), (vec!["watched"], false));
+        assert_eq!(k.to_evict(25, Some(5), &[]), (vec![], true));
+        let (out, fits) = k.to_evict(20, Some(5), &[]);
+        assert_eq!((out.len(), fits), (1, true));
+    }
+
+    /// Reasons are a set: an entry from before them is `watched`, written back without the
+    /// field; one with more is written with them all, an unknown one included; and keeping a
+    /// video again adds to what it had.
+    #[test]
+    fn reasons_default_to_watched_merge_and_survive_a_newer_build() {
+        let dir = tmp("reasons");
+        let path = dir.join("kept.json");
+        let root = "0".repeat(63) + "1";
+        let old = format!(
+            r#"[{{"a":"x","root":"{root}","size":1,"kept_at":1,"last_watched":1}},
+                {{"a":"y","root":"{root}","size":1,"kept_at":1,"last_watched":2,"reasons":[]}},
+                {{"a":"z","root":"{root}","size":1,"kept_at":1,"last_watched":3,
+                  "reasons":["downloaded","published","pinned"],"paused":true}}]"#
+        );
+        fs::write(&path, old).unwrap();
+        let k = Kept::load(&path).unwrap();
+        let x = k.get("x").unwrap();
+        assert!(x.reasons.watched_only() && !x.paused && x.files_deletable());
+        assert!(k.get("y").unwrap().reasons.watched_only(), "none: watched");
+        let z = k.get("z").unwrap();
+        assert!(z.paused && !z.files_deletable() && !z.reasons.watched_only());
+        assert!(z.reasons.contains(&Reason::Other("pinned".into())));
+        k.save(&path).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches("reasons").count(), 1, "{text}");
+        assert_eq!(text.matches("paused").count(), 1, "{text}");
+        assert!(text.contains(r#""pinned""#), "{text}");
+        assert_eq!(Kept::load(&path).unwrap(), k);
+
+        // Kept again by a watch, `z` stays a video its user asked for and published.
+        let mut k = k;
+        k.insert(KeptVideo {
+            root: root.clone(),
+            ..kept("z", 1, 9)
+        });
+        let z = k.get("z").unwrap();
+        assert!(z.reasons.contains(&Reason::Published) && z.reasons.contains(&Reason::Watched));
+        assert!(!z.paused, "the new entry's");
+        let mut reasons = z.reasons.clone();
+        assert!(!reasons.insert(Reason::Downloaded), "there already");
+        assert_eq!(
+            reasons
+                .iter()
+                .cloned()
+                .map(String::from)
+                .collect::<Vec<_>>(),
+            ["watched", "downloaded", "published", "pinned"]
+        );
+        k.get_mut("x").unwrap().paused = true;
+        assert!(k.get("x").unwrap().paused);
+        assert!(k.get_mut("absent").is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -942,6 +1192,19 @@ mod tests {
         // A rendition the hash list lacks, or none, is no keep.
         assert!(kept_files(&store, &root, Some(&["1080p".to_owned()])).is_none());
         assert!(kept_files(&store, &root, Some(&[])).is_none());
+
+        // What is held counts by the same rule: all of it while whole, less once a segment
+        // goes, and only the renditions kept.
+        assert_eq!(held_bytes(&store, &root, None), Some((all_size, all_size)));
+        assert_eq!(held_bytes(&store, &root, Some(&ids)), Some((size, size)));
+        let gone = store.get(&r720[0]).unwrap().len() as u64;
+        store.remove(&r720[0]).unwrap();
+        assert_eq!(
+            held_bytes(&store, &root, None),
+            Some((all_size - gone, all_size))
+        );
+        assert_eq!(held_bytes(&store, &root, Some(&ids)), Some((size, size)));
+        assert!(held_bytes(&store, &"0".repeat(64), None).is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 

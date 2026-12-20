@@ -3928,3 +3928,317 @@ async fn each_relay_that_refuses_its_beacon_is_paused_whichever_beacon_it_was() 
     until_matches(&seeder, &a, WAIT, paused).await;
     seeder.shutdown().await;
 }
+
+/// A seeder of the test-vector video, with an embedded relay that has its manifest, and a
+/// viewer's settings beside it (its store in `viewer_dir`, its key `keys`): what the library
+/// tests share.
+struct LibraryNet {
+    _iroh: iroh_relay::server::Server,
+    iroh_url: RelayUrl,
+    seeder: Daemon,
+    relay_url: String,
+    client: Relays,
+    manifest: Verified<Manifest>,
+    list: HashList,
+}
+
+impl LibraryNet {
+    async fn start(seed_dir: &Path) -> Self {
+        let (iroh, iroh_url) = iroh_relay().await;
+        let (event, manifest, list) = vector_package(seed_dir);
+        let seeder = Daemon::start(Config {
+            keys: Some(Keys::generate()),
+            store: seed_dir.join("store"),
+            iroh_relays: vec![iroh_url.clone()],
+            seed: vec![manifest.a_tag()],
+            embed_relay: Some("127.0.0.1:0".parse().unwrap()),
+            ..Config::default()
+        })
+        .await
+        .unwrap();
+        let relay_url = seeder.relay_url.clone().unwrap();
+        let client = Relays::connect(std::slice::from_ref(&relay_url), Duration::from_secs(10))
+            .await
+            .unwrap();
+        client.publish(&event).await.unwrap();
+        Self {
+            _iroh: iroh,
+            iroh_url,
+            seeder,
+            relay_url,
+            client,
+            manifest,
+            list,
+        }
+    }
+
+    /// A viewer's settings: a node that keeps what its user adds.
+    fn viewer(&self, viewer_dir: &Path, keys: &Keys) -> Config {
+        Config {
+            keys: Some(keys.clone()),
+            store: viewer_dir.join("store"),
+            relays: vec![self.relay_url.clone()],
+            iroh_relays: vec![self.iroh_url.clone()],
+            no_portmapper: true,
+            public_addrs_only: true,
+            ..Config::default()
+        }
+    }
+
+    async fn shutdown(self) {
+        self.client.shutdown().await;
+        self.seeder.shutdown().await;
+    }
+}
+
+/// What a node fetched of `root` from peers since it started.
+fn received(daemon: &Daemon, root: &str) -> u64 {
+    daemon
+        .node()
+        .transfers()
+        .peers(root)
+        .iter()
+        .map(|p| p.bytes)
+        .sum()
+}
+
+/// A video added by address: refused whole when the cap has no room for it (its hash list and
+/// playlists fetched to size it, no segment, nothing recorded); then recorded, fetched and
+/// seeded; paused, its files kept; resumed with no fetch; and removed with its files. A video
+/// the node published keeps its files.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_added_video_is_fetched_seeded_paused_resumed_and_removed() {
+    use nutflixd::keep::{Kept, KeptVideo, Reason, Reasons, is_whole};
+    use nutflixd::library::{Library, LibraryError};
+
+    let seed_dir = scratch("library-seed");
+    let net = LibraryNet::start(&seed_dir).await;
+    let (a, root) = (net.manifest.a_tag(), net.manifest.root_hex());
+    let viewer_dir = scratch("library-viewer");
+    let viewer = Daemon::start(net.viewer(&viewer_dir, &Keys::generate()))
+        .await
+        .unwrap();
+    let store = FsStore::open(viewer_dir.join("store")).unwrap();
+    let path = viewer_dir.join("kept.json");
+    let library = Library::open(&path, 1).unwrap();
+
+    let over = library.add(&viewer, &a, WAIT).await.unwrap_err();
+    assert!(
+        matches!(over, LibraryError::OverCap { size, room: 1 } if size > 1),
+        "{over}"
+    );
+    assert!(store.has(&root), "its hash list came to size it");
+    let media = |f: &&nfx_proto::hashlist::FileEntry| matches!(f.role, Role::Segment | Role::Init);
+    assert!(
+        net.list
+            .files
+            .iter()
+            .filter(media)
+            .all(|f| !store.has(&f.sha256)),
+        "no segment came"
+    );
+    assert!(!path.exists(), "nothing recorded");
+    assert!(library.list(&viewer).videos.is_empty());
+    assert!(!viewer.state().contains_key(&a), "nothing runs");
+
+    library.set_cap(u64::MAX);
+    let added = library.add(&viewer, &a, WAIT).await.unwrap();
+    assert_eq!(added.reasons, [Reason::Downloaded]);
+    assert_eq!((added.a.as_str(), added.paused), (a.as_str(), false));
+    assert_eq!(added.title, net.manifest.title);
+    let size = added.size;
+    assert!(size > 0);
+    let again = library.add(&viewer, &a, WAIT).await.unwrap_err();
+    assert!(matches!(again, LibraryError::Conflict(_)), "{again}");
+    until_state(&viewer, &a, &VideoState::Seeding).await;
+    assert!(is_whole(&store, &root), "fetched whole");
+    let listing = library.list(&viewer);
+    let v = &listing.videos[0];
+    assert_eq!(
+        (v.held, v.size, v.state.clone(), v.paused),
+        (size, size, Some(VideoState::Seeding), false)
+    );
+    assert!(v.received > 0 && v.seeders >= 1, "{v:?}");
+    assert_eq!(
+        (listing.held_bytes, listing.kept_bytes, listing.cap),
+        (size, size, u64::MAX)
+    );
+    let fetched = received(&viewer, &root);
+
+    library.pause(&viewer, &a).await.unwrap();
+    assert!(
+        !viewer.state().contains_key(&a),
+        "neither fetched nor seeded"
+    );
+    assert!(viewer.held_roots().is_empty());
+    assert!(is_whole(&store, &root), "its files stay");
+    let v = &library.list(&viewer).videos[0];
+    assert_eq!(
+        (v.paused, v.state.clone(), v.held),
+        (true, Some(VideoState::Seeding), size)
+    );
+    let paused = library.pause(&viewer, &a).await.unwrap_err();
+    assert!(matches!(paused, LibraryError::Conflict(_)), "{paused}");
+    let absent = nfx_proto::namespace::VideoAddr::new(
+        net.manifest.addr.namespace().clone(),
+        "not-in-the-library",
+    )
+    .unwrap();
+    let absent = format!("38504:{}:{absent}", net.manifest.author);
+    for e in [
+        library.pause(&viewer, &absent).await.unwrap_err(),
+        library.resume(&viewer, &absent).await.unwrap_err(),
+        library.remove(&viewer, &absent, false).await.unwrap_err(),
+    ] {
+        assert!(matches!(e, LibraryError::NotFound), "{e}");
+    }
+
+    library.resume(&viewer, &a).await.unwrap();
+    until_state(&viewer, &a, &VideoState::Seeding).await;
+    assert_eq!(
+        received(&viewer, &root),
+        fetched,
+        "whole here: nothing fetched"
+    );
+    let resumed = library.resume(&viewer, &a).await.unwrap_err();
+    assert!(matches!(resumed, LibraryError::Conflict(_)), "{resumed}");
+
+    // A video this node published keeps its files, whatever else it is kept for.
+    let own_path = viewer_dir.join("published.json");
+    let mut own = Kept::default();
+    own.insert(KeptVideo {
+        a: a.clone(),
+        root: root.clone(),
+        title: String::new(),
+        size,
+        kept_at: 1,
+        last_watched: 1,
+        renditions: None,
+        partial: false,
+        reasons: Reasons::of(Reason::Published),
+        paused: true,
+    });
+    own.save(&own_path).unwrap();
+    let published = Library::open(&own_path, u64::MAX).unwrap();
+    let denied = published.remove(&viewer, &a, true).await.unwrap_err();
+    assert!(matches!(denied, LibraryError::Denied), "{denied}");
+    assert_eq!(published.list(&viewer).videos.len(), 1, "nothing changed");
+    assert_eq!(Kept::load(&own_path).unwrap(), own);
+    assert_eq!(viewer.state().get(&a), Some(&VideoState::Seeding));
+
+    assert_eq!(library.remove(&viewer, &a, true).await.unwrap(), size);
+    assert!(
+        !store.has(&root) && !is_whole(&store, &root),
+        "its files deleted"
+    );
+    assert!(!viewer.state().contains_key(&a));
+    assert!(library.list(&viewer).videos.is_empty());
+    assert!(Kept::load(&path).unwrap().videos().is_empty());
+    let removed = library.remove(&viewer, &a, false).await.unwrap_err();
+    assert!(matches!(removed, LibraryError::NotFound), "{removed}");
+
+    viewer.shutdown().await;
+    net.shutdown().await;
+}
+
+/// A paused video stays paused across a restart: the node does not start it, and the list
+/// still shows it whole. A lookup by its creator's npub finds it, held. Resumed, it is seeded
+/// with nothing fetched; after the next restart the node starts it itself; and removed without
+/// its files, they stay.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_video_stays_paused_across_a_restart_and_a_lookup_finds_its_creators_videos() {
+    use nostr_sdk::prelude::{PublicKey, ToBech32 as _};
+    use nutflixd::keep::is_whole;
+    use nutflixd::library::{Library, LibraryError};
+
+    let seed_dir = scratch("library-restart-seed");
+    let net = LibraryNet::start(&seed_dir).await;
+    let (a, root) = (net.manifest.a_tag(), net.manifest.root_hex());
+    let viewer_dir = scratch("library-restart-viewer");
+    // A key of its own at each start: the relay takes one beacon per key and video per 20 s
+    // (NFX-04 §2), and this node announces the video again within that.
+    let store = FsStore::open(viewer_dir.join("store")).unwrap();
+    let path = viewer_dir.join("kept.json");
+
+    let viewer = Daemon::start(net.viewer(&viewer_dir, &Keys::generate()))
+        .await
+        .unwrap();
+    let library = Library::open(&path, u64::MAX).unwrap();
+    let size = library.add(&viewer, &a, WAIT).await.unwrap().size;
+    until_state(&viewer, &a, &VideoState::Seeding).await;
+    library.pause(&viewer, &a).await.unwrap();
+    viewer.shutdown().await;
+
+    let library = Library::open(&path, u64::MAX).unwrap();
+    let mut cfg = net.viewer(&viewer_dir, &Keys::generate());
+    library.configure(&mut cfg);
+    assert!(cfg.fetch.is_empty(), "a paused video is not started");
+    let viewer = Daemon::start(cfg).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!viewer.state().contains_key(&a), "not started");
+    let v = &library.list(&viewer).videos[0];
+    assert_eq!(
+        (v.paused, v.state.clone(), v.held, v.size),
+        (true, Some(VideoState::Seeding), size, size)
+    );
+
+    let npub = PublicKey::from_hex(&net.manifest.author)
+        .unwrap()
+        .to_bech32()
+        .unwrap();
+    let ns = net.manifest.addr.namespace().to_string();
+    let page = library
+        .lookup(&viewer, &npub, &ns, None, WAIT)
+        .await
+        .unwrap();
+    assert_eq!(page.next, None);
+    assert_eq!(page.videos.len(), 1, "{page:?}");
+    let found = &page.videos[0];
+    assert_eq!(
+        (found.a.as_str(), found.published_at, found.held),
+        (a.as_str(), net.manifest.published_at, true)
+    );
+    assert_eq!(found.title, net.manifest.title);
+    let nobody = Keys::generate().public_key().to_bech32().unwrap();
+    let page = library
+        .lookup(&viewer, &nobody, &ns, None, WAIT)
+        .await
+        .unwrap();
+    assert!(page.videos.is_empty() && page.next.is_none());
+    for (npub, ns, cursor, field) in [
+        (net.manifest.author.as_str(), ns.as_str(), None, "npub"),
+        (npub.as_str(), "not a namespace", None, "namespace"),
+        (npub.as_str(), ns.as_str(), Some("not a cursor"), "cursor"),
+    ] {
+        let e = library
+            .lookup(&viewer, npub, ns, cursor, WAIT)
+            .await
+            .unwrap_err();
+        assert!(matches!(e, LibraryError::Invalid(f) if f == field), "{e}");
+    }
+
+    library.resume(&viewer, &a).await.unwrap();
+    until_state(&viewer, &a, &VideoState::Seeding).await;
+    assert_eq!(received(&viewer, &root), 0, "whole here: nothing fetched");
+    viewer.shutdown().await;
+
+    let library = Library::open(&path, u64::MAX).unwrap();
+    let mut cfg = net.viewer(&viewer_dir, &Keys::generate());
+    library.configure(&mut cfg);
+    assert_eq!(cfg.fetch, std::slice::from_ref(&a));
+    assert_eq!(cfg.revisions.get(&a), Some(&root));
+    let viewer = Daemon::start(cfg).await.unwrap();
+    until_state(&viewer, &a, &VideoState::Seeding).await;
+    assert_eq!(
+        received(&viewer, &root),
+        0,
+        "started whole: nothing fetched"
+    );
+    assert_eq!(library.remove(&viewer, &a, false).await.unwrap(), 0);
+    assert!(!viewer.state().contains_key(&a));
+    assert!(is_whole(&store, &root), "its files stay");
+    assert!(library.list(&viewer).videos.is_empty());
+
+    viewer.shutdown().await;
+    net.shutdown().await;
+}

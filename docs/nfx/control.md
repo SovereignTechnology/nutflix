@@ -335,13 +335,17 @@ The node asks its relays for that creator's manifests in that namespace, verifie
 
 All take `{"a": "<address>"}`.
 
-- `add` resolves the video, checks its size against the cap before any segment is
-  fetched, fetches it, and seeds it, with the reason `downloaded`. Reply:
-  `{"state": "resolving"}`. Already held with that reason: `conflict`. Over the cap:
-  `over_cap`; nothing is evicted to make room.
+- `add` resolves the video, fetches its hash list and playlists, checks its size (every
+  rendition) against the cap before any segment is fetched, fetches it, and seeds it, with
+  the reason `downloaded`. The reply comes once the fetch has begun and gives the video's
+  state then: `{"state": "fetching"}`. Already held with that reason: `conflict`; held for
+  another reason, it gains this one. Over the cap, or 100 videos held already: `over_cap`;
+  nothing is evicted to make room. No relay has its manifest: `not_found`. No seeder served
+  its hash list within the node's wait: `unavailable`.
 - `pause` stops fetching, announcing and serving one video. Its files stay, and it stays
-  paused across a restart. Reply `{}`.
-- `resume` undoes it. Reply `{}`.
+  paused across a restart. Reply `{}`. Paused already: `conflict`.
+- `resume` undoes it. Reply `{}`. Not paused: `conflict`.
+- An address the library does not hold: `not_found`, for `pause`, `resume` and `remove`.
 
 ### 4.8 `remove` (destructive)
 

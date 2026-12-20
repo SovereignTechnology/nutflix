@@ -843,6 +843,9 @@ async fn keep_playing(
         last_watched: now,
         renditions: ids.clone(),
         partial: !whole,
+        // Watched; the reasons of an entry it replaces stay (`Kept::insert`).
+        reasons: keep::Reasons::default(),
+        paused: false,
     };
     let undo = kept.clone();
     if let Err(e) = lib.commit_kept(dir, |k| {
@@ -1854,6 +1857,8 @@ mod tests {
             last_watched: 1,
             renditions: None,
             partial: false,
+            reasons: keep::Reasons::default(),
+            paused: false,
         }
     }
 
