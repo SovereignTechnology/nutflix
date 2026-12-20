@@ -6,17 +6,43 @@ address (`38504:<creator>:<namespace>:<video-id>`). It then:
    (NFX-03);
 2. plays over `nfx://` while the video is fetched over iroh. Every file is checked
    against its sha256 before it plays (NFX-05 §4);
-3. seeds the video only if sharing is on ("Share videos I watch", the `share` setting):
-   it then fetches the whole video and seeds it. Sharing is off by default. Without it
-   the video is only served to the window, the app announces nothing, and it never asks
-   the router to open a port;
-4. orders the seeders it pulls from by seeder ratings (NFX-16) only if they are set up:
+3. keeps and seeds what its user watches (NFX-18, decision record 0110), unless "Seed
+   videos I watch" (the `share` setting) is off. It is on by default, existing installs
+   included, and the page says once what that makes public before anything is kept:
+   - a video played for a minute (seeks not counted) is fetched whole in the background,
+     in the renditions that played, and seeded while the app runs, and again after a
+     restart (`kept.json`). It stays the revision that played: a new one by its creator is
+     neither fetched nor seeded in its place until it too plays for a minute. One left
+     before the minute keeps nothing: its files are deleted when the next play starts, or
+     at the next start;
+   - seeding announces each kept video publicly, signed with this node's key, with this
+     computer's public address. No address that is not public is announced
+     (`public_addrs_only`), and the router is never asked to open a port, sharing or not.
+     It fetches under an iroh identity of its own, a fresh key at every start that serves
+     nothing: a fetch never uses the id its beacons name, so a seeder it watches from is not
+     shown that id. That does not make the two unlinkable: both share this computer's public
+     address and the network's iroh relays, which can tie them together (NFX-18 §4);
+   - kept videos share a disk cap (`cap_gib`, 20 GiB by default): the least recently
+     watched are deleted first to make room, never the one playing; at most 100 are kept,
+     and at most 20 videos or 16 GiB start to be kept in any hour (NFX-18 §2.4). Past that,
+     a video played for a minute is kept as far as it played, neither fetched further nor
+     seeded, until a later minute of play finishes it;
+   - turning sharing off stops all announcing at once. Kept files stay, and play. A
+     settings change that turns sharing off stays off even when the new settings cannot
+     start and the old ones come back;
+4. keeps a history of what was watched (when, where playback was, at most 500 videos) on
+   this computer only, with each video's kept and seeding state; a kept video the history
+   no longer lists is shown after it. "Remove" takes a video off the kept list (saved
+   first), has the node let go of each revision of it, deletes this computer's copy (but
+   files another kept video uses) and then takes it off the history. When a step fails the
+   page says so and the video stays in the history: removing it again finishes;
+5. orders the seeders it pulls from by seeder ratings (NFX-16) only if they are set up:
    the user's npub and at least one general relay. The node then reads the user's follow
    and mute lists and the ratings of those they follow, and tries well-rated seeders
    first. Ratings never block a seeder, and the app publishes none. Reading one's own
    lists tells those relays that this computer's address goes with that key, so this is
    off by default too;
-5. shows where the bytes came from in "Stats for nerds" (right-click the video, the button
+6. shows where the bytes came from in "Stats for nerds" (right-click the video, the button
    under it, or `n`; nfx #99): each iroh seeder by a short id with the bytes and blobs it
    sent, and the player's own numbers (resolution, buffer, dropped frames). Seeders'
    addresses and whether a path is direct or through a relay appear only behind its "Show
@@ -51,8 +77,10 @@ The data directory is the app's data dir, or `NUTFLIX_VIEWER_DATA`:
 | Path | What |
 |---|---|
 | `node.key` | This node's Nostr key, mode 0600, created on first run. Never printed; only the public key is shown. |
-| `settings.json` | `relays` (Nostr scoped relays), `iroh_relays` (the network's own iroh relays; none disables relaying, so direct connections only), `share` (`false` unless turned on), and for seeder ratings `rating_root` (the user's key, hex; unset = off), `rating_trusted` (more keys, hex) and `general_relays`. |
-| `store/` | Content by sha256. `store/.nutflixd/` holds iroh-blobs' index. A data directory made before the rename has `store/.nfxd/` instead: it is kept and used as long as there is no `store/.nutflixd/` (with both, `.nutflixd` is used). |
+| `settings.json` | `version` (1; a file without it is from before keeping, and sharing turns on when it is read), `relays` (Nostr scoped relays), `iroh_relays` (the network's own iroh relays; none disables relaying, so direct connections only), `share` (keep and seed what is watched; `true` unless turned off), `keep_notice_seen` (the user answered the notice; nothing is kept before), `cap_gib` (disk space for kept videos), and for seeder ratings `rating_root` (the user's key, hex; unset = off), `rating_trusted` (more keys, hex) and `general_relays`. Written whole and atomically. |
+| `kept.json` | The kept videos: `a`, `root` (the revision kept), `title`, `size` (bytes, once whole), `kept_at`, `last_watched`, `renditions` (those that played; absent: every one) and `partial` (kept as far as it played; absent: false). An entry that is not `partial` is seeded again at start while sharing is on, bound to that revision and those renditions: from the store when whole, its missing files fetched first otherwise (a keep the app closed during finishes then), a file that does not match its sha256 fetched again. A `partial` entry stays on this computer as it is: at start it is neither fetched further nor seeded. A file that cannot be read is never taken for an empty one: nothing is kept, let go or deleted (no start-up sweep, and no seeded video's tags dropped, either) until it can be read, and it is never written over meanwhile. |
+| `history.json` | What was watched: `a`, `title`, `position` (seconds), `watched_at`. Never published. |
+| `store/` | Content by sha256: the kept videos and the one playing. Files no kept video uses are deleted at start. `store/.nutflixd/` holds iroh-blobs' index. A data directory made before the rename has `store/.nfxd/` instead: it is kept and used as long as there is no `store/.nutflixd/` (with both, `.nutflixd` is used). |
 
 `NFX_DESKTOP_DATA`, the variable's name while nutflix-viewer was nfx-desktop, is read when
 `NUTFLIX_VIEWER_DATA` is not set, so a setup made before the rename keeps its key and settings.
@@ -70,3 +98,11 @@ The data directory is the app's data dir, or `NUTFLIX_VIEWER_DATA`:
   the key it was given.
 - **Relays must be `ws://` or `wss://`.** Addresses and deletions are handled with
   `nfx-proto`'s parser, never a generic Nostr one (NFX-02 §2).
+- **Watching and seeding use different iroh identities** (NFX-18 §4). The node runs two
+  iroh endpoints over one blobs store: one serves and is the only one named in tickets and
+  beacons; the other only dials, has a fresh key at every start and refuses every incoming
+  connection. Every fetch, a watch's on-demand pulls included, goes out from the second, so
+  a fetch never uses the id this computer's beacons name, and a seeder is not handed the
+  two ids as one. That is not unlinkability: both share this computer's public IP address
+  and the network's iroh relays, which see both ids, so a seeder or a relay that compares
+  addresses can still tie the watch to what this computer seeds.

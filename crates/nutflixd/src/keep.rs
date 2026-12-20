@@ -1,0 +1,1116 @@
+//! What a viewer app keeps beside its daemon (NFX-18): the videos it keeps and seeds, its
+//! user's watch history, which kept videos make room at a disk cap, and a budget on how much
+//! it starts to keep. Two small JSON files in the app's data directory, each written whole
+//! and atomically, and the NFX store, read here only to learn which files a video has and to
+//! delete them. `nutflixd run` uses none of it; the desktop viewer does.
+
+use std::collections::{BTreeSet, VecDeque};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write as _};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// The store a viewer's videos are in (`Config::store`).
+pub use nfx_node::store::FsStore;
+use nfx_node::store::{ContentStore as _, is_sha256_name};
+use nfx_node::video::held_files;
+use nfx_proto::hashlist::{HashList, RESERVED_RENDITION_ID, Role};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+pub const GIB: u64 = 1 << 30;
+/// Disk space kept videos may take unless the user sets another cap.
+pub const DEFAULT_CAP: u64 = 20 * GIB;
+/// Most videos kept at once. Each one kept and seeded is a beacon a minute on every relay
+/// (NFX-03 §1), so past this many the least recently watched makes room.
+pub const MAX_KEPT: usize = 100;
+/// Most videos the history remembers; the oldest goes first.
+pub const MAX_HISTORY: usize = 500;
+/// Longest title kept in the history or the kept list, in characters.
+pub const MAX_TITLE: usize = 200;
+/// NFX-18 §2.4's reference budget: at most this many videos, and this many bytes, started
+/// to be kept in any hour.
+pub const BUDGET_VIDEOS: usize = 20;
+pub const BUDGET_BYTES: u64 = 16 * GIB;
+pub const BUDGET_WINDOW_SECS: u64 = 60 * 60;
+
+/// One kept video.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptVideo {
+    /// Its address (`a` tag).
+    pub a: String,
+    /// Its hash list's sha256 (the manifest's `root`): the revision kept. Only this one is
+    /// fetched and seeded; another revision at the address is a new decision.
+    pub root: String,
+    #[serde(default)]
+    pub title: String,
+    /// Bytes it takes once kept: the hash list, every file that is no init or segment, and
+    /// the inits and segments of the renditions kept, as the hash list declares them ([`kept_files`]).
+    /// A `partial` one may take less, never more.
+    pub size: u64,
+    /// Unix seconds.
+    pub kept_at: u64,
+    /// Unix seconds; the least recent makes room first.
+    pub last_watched: u64,
+    /// The renditions kept, by hash-list id: those that played (NFX-18 §2.1). `None`: every
+    /// one (and an entry written before renditions were recorded). Never empty, never an id
+    /// twice: [`Kept::load`] takes an entry that breaks that for a `partial` one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renditions: Option<Vec<String>>,
+    /// Kept as far as it played and no further: the hour's budget was spent (NFX-18 §2.4), so
+    /// the rest is not fetched, and the video, not whole, is not seeded. A later play of a
+    /// minute may finish it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partial: bool,
+}
+
+/// The kept videos (`kept.json`), most recently watched first.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Kept {
+    videos: Vec<KeptVideo>,
+}
+
+impl Kept {
+    /// Read `path`; absent means nothing is kept. A file that is not a list of kept videos
+    /// is an error, so that a caller can leave the store alone rather than take it for
+    /// "nothing kept". Entries with no address, a root that is not a sha256 or an address
+    /// seen before are dropped, and past [`MAX_KEPT`] the least recently watched. One whose
+    /// renditions are empty, name one twice or name no id stays, its files with it, but as
+    /// [`KeptVideo::partial`]: nothing more of it is fetched or seeded.
+    pub fn load(path: &Path) -> io::Result<Self> {
+        let mut videos: Vec<KeptVideo> = read_list(path)?;
+        videos.sort_by_key(|x| std::cmp::Reverse(x.last_watched));
+        let mut kept = Self::default();
+        for mut v in videos {
+            if let Some(ids) = &v.renditions
+                && (ids.is_empty()
+                    || ids.iter().enumerate().any(|(i, id)| {
+                        id.is_empty() || id == RESERVED_RENDITION_ID || ids[..i].contains(id)
+                    }))
+            {
+                v.partial = true;
+            }
+            if !v.a.is_empty() && is_sha256_name(&v.root) && !kept.contains(&v.a) {
+                kept.videos.push(v);
+            }
+        }
+        kept.videos.truncate(MAX_KEPT);
+        Ok(kept)
+    }
+
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        write_atomic(path, &serde_json::to_vec_pretty(&self.videos)?)
+    }
+
+    #[must_use]
+    pub fn videos(&self) -> &[KeptVideo] {
+        &self.videos
+    }
+
+    #[must_use]
+    pub fn get(&self, a: &str) -> Option<&KeptVideo> {
+        self.videos.iter().find(|v| v.a == a)
+    }
+
+    #[must_use]
+    pub fn contains(&self, a: &str) -> bool {
+        self.get(a).is_some()
+    }
+
+    /// Every kept video's root.
+    #[must_use]
+    pub fn roots(&self) -> Vec<&str> {
+        self.videos.iter().map(|v| v.root.as_str()).collect()
+    }
+
+    /// What the kept videos take once whole, exactly: a sum of `u64` sizes cannot overflow a
+    /// `u128`.
+    #[must_use]
+    pub fn total(&self) -> u128 {
+        self.videos.iter().map(|v| u128::from(v.size)).sum()
+    }
+
+    /// Add `v`, or replace the entry with its address. It counts as just watched.
+    pub fn insert(&mut self, mut v: KeptVideo) {
+        self.remove(&v.a);
+        v.title = bounded(&v.title);
+        self.videos.insert(0, v);
+    }
+
+    pub fn remove(&mut self, a: &str) -> Option<KeptVideo> {
+        let i = self.videos.iter().position(|v| v.a == a)?;
+        Some(self.videos.remove(i))
+    }
+
+    /// `a` was watched again, so it is the last to make room. Whether it is kept.
+    pub fn touch(&mut self, a: &str, now: u64) -> bool {
+        let Some(mut v) = self.remove(a) else {
+            return false;
+        };
+        v.last_watched = now;
+        self.videos.insert(0, v);
+        true
+    }
+
+    /// The kept videos to remove so that everything fits under `cap` and [`MAX_KEPT`] once
+    /// `incoming` more bytes, and one more video, are kept: least recently watched first,
+    /// never one whose address is in `protect`. The flag says whether that is enough; when it
+    /// is not (`incoming` alone is over the cap, or the protected videos fill it), a caller
+    /// that wants to keep something keeps nothing and removes nothing.
+    #[must_use]
+    pub fn to_evict(
+        &self,
+        cap: u64,
+        incoming: Option<u64>,
+        protect: &[&str],
+    ) -> (Vec<KeptVideo>, bool) {
+        let (bytes, count) = incoming.map_or((0, 0), |b| (b, 1));
+        // Exact: a saturated sum would let a list over the cap pass for one under it.
+        let mut total = self.total() + u128::from(bytes);
+        let mut count = self.videos.len() + count;
+        let fits = |total: u128, count: usize| total <= u128::from(cap) && count <= MAX_KEPT;
+        let mut oldest: Vec<&KeptVideo> = self
+            .videos
+            .iter()
+            .filter(|v| !protect.contains(&v.a.as_str()))
+            .collect();
+        oldest.sort_by_key(|v| (v.last_watched, v.kept_at));
+        let mut out = Vec::new();
+        for v in oldest {
+            if fits(total, count) {
+                break;
+            }
+            total -= u128::from(v.size);
+            count -= 1;
+            out.push(v.clone());
+        }
+        (out, fits(total, count))
+    }
+}
+
+/// One video in the history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Watched {
+    /// Its address (`a` tag).
+    pub a: String,
+    #[serde(default)]
+    pub title: String,
+    /// Where playback last was, in whole seconds.
+    #[serde(default)]
+    pub position: u64,
+    /// Unix seconds.
+    pub watched_at: u64,
+}
+
+/// The user's watch history (`history.json`), most recent first, at most
+/// [`MAX_HISTORY`]. It stays on this computer: nothing here is published.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct History {
+    entries: Vec<Watched>,
+}
+
+impl History {
+    /// Read `path`; absent means an empty history, a file that is not one an error.
+    /// Entries with no address, and repeats, are dropped.
+    pub fn load(path: &Path) -> io::Result<Self> {
+        let mut entries: Vec<Watched> = read_list(path)?;
+        entries.sort_by_key(|x| std::cmp::Reverse(x.watched_at));
+        let mut history = Self::default();
+        for w in entries {
+            if !w.a.is_empty() && history.get(&w.a).is_none() {
+                history.entries.push(w);
+            }
+        }
+        history.entries.truncate(MAX_HISTORY);
+        Ok(history)
+    }
+
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        write_atomic(path, &serde_json::to_vec_pretty(&self.entries)?)
+    }
+
+    #[must_use]
+    pub fn entries(&self) -> &[Watched] {
+        &self.entries
+    }
+
+    #[must_use]
+    pub fn get(&self, a: &str) -> Option<&Watched> {
+        self.entries.iter().find(|w| w.a == a)
+    }
+
+    /// A play of `a` started: it moves to the top with `title`, and keeps its position,
+    /// to resume from.
+    pub fn record(&mut self, a: &str, title: &str, now: u64) {
+        let position = self.remove(a).map_or(0, |w| w.position);
+        self.entries.insert(
+            0,
+            Watched {
+                a: a.to_owned(),
+                title: bounded(title),
+                position,
+                watched_at: now,
+            },
+        );
+        self.entries.truncate(MAX_HISTORY);
+    }
+
+    /// Playback of `a` is at `position` seconds. Whether `a` is in the history.
+    pub fn set_position(&mut self, a: &str, position: u64, now: u64) -> bool {
+        let Some(w) = self.entries.iter_mut().find(|w| w.a == a) else {
+            return false;
+        };
+        w.position = position;
+        w.watched_at = now;
+        true
+    }
+
+    pub fn remove(&mut self, a: &str) -> Option<Watched> {
+        let i = self.entries.iter().position(|w| w.a == a)?;
+        Some(self.entries.remove(i))
+    }
+}
+
+/// How much keeping started in the last hour (NFX-18 §2.4), so that what plays cannot make
+/// the app fetch without bound. In memory: only keeping started while the app runs counts.
+#[derive(Debug, Default)]
+pub struct Budget {
+    /// When each keep started (Unix seconds), and the bytes it will fetch at most.
+    started: VecDeque<(u64, u64)>,
+}
+
+impl Budget {
+    /// Whether one more video of `bytes` may start to be kept at `now`.
+    pub fn allows(&mut self, now: u64, bytes: u64) -> bool {
+        while self
+            .started
+            .front()
+            .is_some_and(|(at, _)| now.saturating_sub(*at) >= BUDGET_WINDOW_SECS)
+        {
+            self.started.pop_front();
+        }
+        let spent = self
+            .started
+            .iter()
+            .map(|(_, b)| *b)
+            .fold(0, u64::saturating_add);
+        self.started.len() < BUDGET_VIDEOS && spent.saturating_add(bytes) <= BUDGET_BYTES
+    }
+
+    /// A video of `bytes` started to be kept at `now`.
+    pub fn spend(&mut self, now: u64, bytes: u64) {
+        self.started.push_back((now, bytes));
+    }
+}
+
+/// The files of the video whose hash list is `root`: the hash list and every file it names,
+/// and the bytes they take. `None` when the store lacks the hash list or it is not one. The
+/// store checks the bytes against `root`, so this is the list the video's manifest anchors.
+#[must_use]
+pub fn video_files(store: &FsStore, root: &str) -> Option<(BTreeSet<String>, u64)> {
+    let bytes = store.get(root).ok()?;
+    let list: HashList = serde_json::from_slice(&bytes).ok()?;
+    let mut files: BTreeSet<String> = list
+        .files
+        .iter()
+        .map(|f| f.sha256.clone())
+        .filter(|sha| is_sha256_name(sha))
+        .collect();
+    files.insert(root.to_owned());
+    let size = list
+        .files
+        .iter()
+        .map(|f| f.size)
+        .fold(bytes.len() as u64, u64::saturating_add);
+    Some((files, size))
+}
+
+/// Whether every file of the video `root` is in the store, so that it can be seeded from it
+/// as it is, with no fetch first.
+#[must_use]
+pub fn is_whole(store: &FsStore, root: &str) -> bool {
+    video_files(store, root).is_some_and(|(files, _)| files.iter().all(|f| store.has(f)))
+}
+
+/// What keeping the video `root` in the renditions `renditions` (every one when `None`) holds:
+/// the hash list, every file that is no init or segment, and the inits and segments of those
+/// renditions ([`held_files`]); and the bytes the hash list declares for them. `None` when
+/// the store lacks the hash list, a named rendition, or one of those renditions' playlists.
+#[must_use]
+pub fn kept_files(
+    store: &FsStore,
+    root: &str,
+    renditions: Option<&[String]>,
+) -> Option<(BTreeSet<String>, u64)> {
+    let bytes = store.get(root).ok()?;
+    let list: HashList = serde_json::from_slice(&bytes).ok()?;
+    if let Some(ids) = renditions
+        && (ids.is_empty()
+            || ids
+                .iter()
+                .any(|id| !list.renditions.iter().any(|r| &r.id == id)))
+    {
+        return None;
+    }
+    let mut files = held_files(&list, store, renditions).ok()?;
+    files.retain(|sha| is_sha256_name(sha));
+    let size = list
+        .files
+        .iter()
+        .filter(|f| files.contains(&f.sha256))
+        .map(|f| f.size)
+        .fold(bytes.len() as u64, u64::saturating_add);
+    files.insert(root.to_owned());
+    Some((files, size))
+}
+
+/// The renditions of the video `root`, by hash-list id in its order. `None` when its hash list
+/// is not here.
+#[must_use]
+pub fn renditions_of(store: &FsStore, root: &str) -> Option<Vec<String>> {
+    let bytes = store.get(root).ok()?;
+    let list: HashList = serde_json::from_slice(&bytes).ok()?;
+    Some(list.renditions.into_iter().map(|r| r.id).collect())
+}
+
+/// The renditions of the video `root` that played here: those with a segment among `served`
+/// (the files this app's player was given), in hash-list order. An init alone does not count:
+/// a player may load one for a rendition it never plays. Empty when the hash list is not
+/// here, or no segment was served.
+#[must_use]
+pub fn played_renditions(store: &FsStore, root: &str, served: &BTreeSet<String>) -> Vec<String> {
+    let Ok(bytes) = store.get(root) else {
+        return Vec::new();
+    };
+    let Ok(list) = serde_json::from_slice::<HashList>(&bytes) else {
+        return Vec::new();
+    };
+    list.renditions
+        .iter()
+        .filter(|r| {
+            held_files(&list, store, Some(std::slice::from_ref(&r.id))).is_ok_and(|files| {
+                list.files.iter().any(|f| {
+                    f.role == Role::Segment
+                        && files.contains(&f.sha256)
+                        && served.contains(&f.sha256)
+                })
+            })
+        })
+        .map(|r| r.id.clone())
+        .collect()
+}
+
+/// The files of the video `root` (its hash list and every file it names), for deleting:
+/// `None` when its hash list is not in the store. An error when it is there but cannot be read
+/// or is no hash list: which files the video has is not known then.
+fn owned_files(store: &FsStore, root: &str) -> io::Result<Option<BTreeSet<String>>> {
+    if !store.has(root) {
+        return Ok(None);
+    }
+    let bytes = store
+        .get(root)
+        .map_err(|e| io::Error::other(format!("the hash list {root} cannot be read: {e}")))?;
+    let list: HashList = serde_json::from_slice(&bytes).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{root} is no hash list: {e}"),
+        )
+    })?;
+    let mut files: BTreeSet<String> = list
+        .files
+        .into_iter()
+        .map(|f| f.sha256)
+        .filter(|sha| is_sha256_name(sha))
+        .collect();
+    files.insert(root.to_owned());
+    Ok(Some(files))
+}
+
+/// Every file of the videos `roots`; a root whose hash list is not here stands for itself. An
+/// error when the hash list of one is here but cannot be read ([`owned_files`]): what that
+/// video owns is not known, so nothing may be deleted on the strength of this.
+fn files_of(store: &FsStore, roots: &[&str]) -> io::Result<BTreeSet<String>> {
+    let mut all = BTreeSet::new();
+    for root in roots {
+        match owned_files(store, root)? {
+            Some(files) => all.extend(files),
+            None => {
+                all.insert((*root).to_owned());
+            }
+        }
+    }
+    Ok(all)
+}
+
+/// Delete the files of the video `root` that no video in `keep` (roots) uses, its hash list
+/// last and only once every other file is gone, so that a call after a failure finds what is
+/// left. Returns how many went; a file already gone is no failure. An error when a file could
+/// not be deleted: the copy is not gone, and calling again retries. A video whose hash list is
+/// not here has nothing to find. An error too, with nothing deleted, when its hash list or that
+/// of a video in `keep` is here but cannot be read or is no hash list: which files are whose is
+/// not known.
+pub fn delete_video(store: &FsStore, root: &str, keep: &[&str]) -> io::Result<usize> {
+    let Some(files) = owned_files(store, root)? else {
+        return Ok(0);
+    };
+    let kept = files_of(store, keep)?;
+    let members: Vec<&str> = files
+        .difference(&kept)
+        .map(String::as_str)
+        .filter(|f| *f != root)
+        .collect();
+    let mut deleted = 0;
+    let mut failed = None;
+    for f in members {
+        match remove_file_of(store, f) {
+            Ok(true) => deleted += 1,
+            Ok(false) => {}
+            Err(e) => failed = failed.or(Some(e)),
+        }
+    }
+    if let Some(e) = failed {
+        return Err(io::Error::new(
+            e.kind(),
+            format!("deleting a file of {root}: {e}"),
+        ));
+    }
+    if !kept.contains(root) && remove_file_of(store, root)? {
+        deleted += 1;
+    }
+    Ok(deleted)
+}
+
+/// Delete the store's file `sha`: whether it was there. One already gone is no error.
+fn remove_file_of(store: &FsStore, sha: &str) -> io::Result<bool> {
+    match fs::remove_file(store.dir().join(sha)) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Delete every file in the store that no video in `keep` (roots) uses: what plays left
+/// behind when the app stopped before they ended. Only files named by a sha256 are touched,
+/// and temporary files another process left; directories (iroh-blobs' index) are not.
+/// Returns how many went; an error, once every other file was tried, when one could not be
+/// deleted (one already gone is no failure). An error, with nothing deleted, when the hash
+/// list of a video in `keep` is here but cannot be read ([`delete_video`]). Run it only while
+/// nothing else plays from the store.
+pub fn sweep(store: &FsStore, keep: &[&str]) -> io::Result<usize> {
+    let kept = files_of(store, keep)?;
+    let ours = format!("-{}-", std::process::id());
+    let mut deleted = 0;
+    let mut failed = None;
+    for entry in fs::read_dir(store.dir())? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        // A store write's temporary file is `.tmp-<sha256>-<pid>-<n>`; this process's own
+        // may be in flight.
+        let leftover = name
+            .strip_prefix(".tmp-")
+            .is_some_and(|rest| !rest.get(64..).is_some_and(|t| t.starts_with(&ours)));
+        let unused = is_sha256_name(name) && !kept.contains(name);
+        if leftover || unused {
+            match fs::remove_file(entry.path()) {
+                Ok(()) => deleted += 1,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    failed =
+                        failed.or_else(|| Some(io::Error::new(e.kind(), format!("{name}: {e}"))));
+                }
+            }
+        }
+    }
+    match failed {
+        Some(e) => Err(e),
+        None => Ok(deleted),
+    }
+}
+
+/// Distinguishes the temporary files of writes one process makes at once.
+static WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// What [`write_atomic`] fails with once the new file is in place: its directory could not be
+/// synced, so the rename may not survive a crash. [`renamed`] tells it apart.
+#[derive(Debug)]
+struct NotDurable(io::Error);
+
+impl std::fmt::Display for NotDurable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "written, but it may not survive a crash: {}", self.0)
+    }
+}
+
+impl std::error::Error for NotDurable {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+/// Whether `e`, from [`write_atomic`] or a save through it, came after the rename: the new
+/// file is in place and every reader finds it, only whether it survives a crash is in doubt.
+/// A copy held in memory then stays the new one; any other error left the old file.
+#[must_use]
+pub fn renamed(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|inner| inner.is::<NotDurable>())
+}
+
+/// Write `bytes` to `path` so that a reader finds the old file or the whole new one: a
+/// temporary file of this write's own beside it (created exclusively, never shared with
+/// another write), synced, then renamed over it, and the directory synced so that the rename
+/// lasts. An error before the rename leaves the old file. One after it, when the directory
+/// cannot be synced, says so ([`renamed`]): the new file is in place, but may not last (on
+/// Windows, where a directory cannot be opened, the rename is all there is).
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(io::Error::other(format!(
+            "not a file path: {}",
+            path.display()
+        )));
+    };
+    let tmp = dir.join(format!(
+        ".{}.tmp-{}-{}",
+        name.to_string_lossy(),
+        std::process::id(),
+        WRITE_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut created = false;
+    let written = (|| {
+        let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        created = true;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(&tmp, path)
+    })();
+    if written.is_err() && created {
+        let _ = fs::remove_file(&tmp);
+    }
+    written?;
+    sync_dir(dir).map_err(|e| io::Error::other(NotDurable(e)))
+}
+
+/// Make a rename in `dir` durable.
+#[cfg(unix)]
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    File::open(dir)?.sync_all()
+}
+
+/// Windows cannot open a directory to sync it: the rename is all there is.
+#[cfg(not(unix))]
+fn sync_dir(_dir: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+fn read_list<T: DeserializeOwned>(path: &Path) -> io::Result<Vec<T>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
+
+/// A title as it is kept: at most [`MAX_TITLE`] characters.
+fn bounded(title: &str) -> String {
+    title.chars().take(MAX_TITLE).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use std::path::PathBuf;
+
+    use super::*;
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("nutflixd-keep-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn kept(a: &str, size: u64, last_watched: u64) -> KeptVideo {
+        KeptVideo {
+            a: a.into(),
+            root: "0".repeat(63) + &a.len().to_string(),
+            title: String::new(),
+            size,
+            kept_at: last_watched,
+            last_watched,
+            renditions: None,
+            partial: false,
+        }
+    }
+
+    fn list_of(videos: Vec<KeptVideo>) -> Kept {
+        let mut k = Kept::default();
+        for v in videos.into_iter().rev() {
+            k.insert(v);
+        }
+        k
+    }
+
+    #[test]
+    fn the_least_recently_watched_make_room_and_never_the_one_playing() {
+        let k = list_of(vec![
+            kept("a", 5, 30),
+            kept("bb", 5, 10),
+            kept("ccc", 5, 20),
+        ]);
+        assert_eq!(k.total(), 15);
+        // Room for 6 more under a cap of 15: the two least recently watched go, oldest first.
+        let (out, fits) = k.to_evict(15, Some(6), &[]);
+        let names: Vec<&str> = out.iter().map(|v| v.a.as_str()).collect();
+        assert_eq!((names, fits), (vec!["bb", "ccc"], true));
+        // `bb` is playing: `ccc` and `a` go instead.
+        let (out, fits) = k.to_evict(15, Some(6), &["bb"]);
+        let names: Vec<&str> = out.iter().map(|v| v.a.as_str()).collect();
+        assert_eq!((names, fits), (vec!["ccc", "a"], true));
+        // Nothing needs to go.
+        assert_eq!(k.to_evict(100, Some(6), &[]), (vec![], true));
+        // More than the cap alone: it cannot fit.
+        assert!(!k.to_evict(16, Some(17), &[]).1);
+        // A lower cap with nothing incoming: down to it.
+        let (out, fits) = k.to_evict(5, None, &[]);
+        assert_eq!((out.len(), fits), (2, true));
+        // Protected videos over the cap: as much as can go, and it does not fit.
+        let (out, fits) = k.to_evict(5, None, &["a", "bb"]);
+        assert_eq!((out.len(), fits), (1, false));
+    }
+
+    #[test]
+    fn sizes_near_u64_max_are_summed_exactly() {
+        // Saturating at u64::MAX, the older one's removal would leave 1 byte "kept" under a
+        // cap of 1, while the newer one alone takes 2.
+        let k = list_of(vec![kept("new", 2, 20), kept("old", u64::MAX - 1, 10)]);
+        assert_eq!(k.total(), u128::from(u64::MAX) + 1);
+        let (out, fits) = k.to_evict(1, None, &[]);
+        let names: Vec<&str> = out.iter().map(|v| v.a.as_str()).collect();
+        assert_eq!((names, fits), (vec!["old", "new"], true));
+        let (out, fits) = k.to_evict(1, None, &["new"]);
+        assert_eq!(
+            (out.len(), fits),
+            (1, false),
+            "the protected one is over the cap"
+        );
+    }
+
+    #[test]
+    fn an_entry_from_before_renditions_were_recorded_keeps_every_one_whole() {
+        let old = r#"[{"a":"x","root":"0000000000000000000000000000000000000000000000000000000000000001","size":1,"kept_at":1,"last_watched":1}]"#;
+        let dir = tmp("old-kept");
+        let path = dir.join("kept.json");
+        fs::write(&path, old).unwrap();
+        let k = Kept::load(&path).unwrap();
+        assert_eq!(k.videos()[0].renditions, None);
+        assert!(!k.videos()[0].partial);
+        // Written back, the defaults stay out of the file.
+        k.save(&path).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(
+            !text.contains("renditions") && !text.contains("partial"),
+            "{text}"
+        );
+
+        // Renditions that cannot be held: the entry and its files stay, nothing more is
+        // fetched or seeded.
+        let root = "0".repeat(63) + "1";
+        for ids in [vec![], vec!["720p", "720p"], vec![""], vec!["meta"]] {
+            let mut v = kept("x", 1, 1);
+            v.root.clone_from(&root);
+            v.renditions = Some(ids.iter().map(|s| (*s).to_owned()).collect());
+            fs::write(&path, serde_json::to_vec(&[v]).unwrap()).unwrap();
+            let k = Kept::load(&path).unwrap();
+            assert!(k.videos()[0].partial, "{ids:?}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn at_most_max_kept_videos_are_kept() {
+        let k = list_of(
+            (0..MAX_KEPT as u64)
+                .map(|i| kept(&format!("v{i}"), 1, i + 1))
+                .collect(),
+        );
+        let (out, fits) = k.to_evict(u64::MAX, Some(1), &[]);
+        assert_eq!(out.iter().map(|v| v.a.as_str()).collect::<Vec<_>>(), ["v0"]);
+        assert!(fits);
+    }
+
+    #[test]
+    fn the_kept_list_survives_a_restart_and_a_bad_file_is_not_taken_for_an_empty_one() {
+        let dir = tmp("kept");
+        let path = dir.join("kept.json");
+        assert_eq!(
+            Kept::load(&path).unwrap(),
+            Kept::default(),
+            "absent: nothing kept"
+        );
+
+        let mut k = list_of(vec![kept("a", 1, 2), kept("bb", 1, 1)]);
+        assert!(k.touch("bb", 3), "watched again");
+        assert!(!k.touch("zz", 3));
+        k.save(&path).unwrap();
+        let back = Kept::load(&path).unwrap();
+        assert_eq!(back, k);
+        assert_eq!(back.videos()[0].a, "bb", "most recently watched first");
+
+        // Entries that cannot be acted on are dropped; repeats keep the most recent.
+        let mut bad = kept("a", 1, 9);
+        bad.root = "../../etc".into();
+        let mut list = k.videos().to_vec();
+        list.extend([
+            bad,
+            kept("bb", 1, 0),
+            KeptVideo {
+                a: String::new(),
+                ..kept("x", 1, 0)
+            },
+        ]);
+        fs::write(&path, serde_json::to_vec(&list).unwrap()).unwrap();
+        assert_eq!(Kept::load(&path).unwrap(), k);
+
+        fs::write(&path, b"{ not a list").unwrap();
+        assert!(Kept::load(&path).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_history_moves_a_rewatch_to_the_top_keeps_its_position_and_is_bounded() {
+        let dir = tmp("history");
+        let path = dir.join("history.json");
+        let mut h = History::load(&path).unwrap();
+        h.record("a", "First", 1);
+        assert!(h.set_position("a", 95, 2));
+        h.record("b", &"x".repeat(MAX_TITLE + 50), 3);
+        h.record("a", "First, renamed", 4);
+        assert_eq!(h.entries()[0].a, "a");
+        assert_eq!(h.entries()[0].position, 95, "a rewatch resumes");
+        assert_eq!(h.entries()[0].title, "First, renamed");
+        assert_eq!(h.entries()[1].title.chars().count(), MAX_TITLE);
+        assert!(!h.set_position("zz", 1, 5));
+        h.save(&path).unwrap();
+        assert_eq!(History::load(&path).unwrap(), h);
+
+        assert_eq!(h.remove("a").map(|w| w.position), Some(95));
+        assert!(h.get("a").is_none());
+
+        for i in 0..MAX_HISTORY as u64 + 10 {
+            h.record(&format!("v{i}"), "", 10 + i);
+        }
+        assert_eq!(h.entries().len(), MAX_HISTORY);
+        assert!(h.get("b").is_none(), "the oldest went");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_budget_bounds_videos_and_bytes_an_hour() {
+        let mut b = Budget::default();
+        for i in 0..BUDGET_VIDEOS as u64 {
+            assert!(b.allows(i, 1));
+            b.spend(i, 1);
+        }
+        assert!(!b.allows(100, 1), "20 videos this hour");
+        assert!(
+            b.allows(BUDGET_WINDOW_SECS, 1),
+            "the first one left the window"
+        );
+
+        let mut b = Budget::default();
+        assert!(b.allows(0, BUDGET_BYTES));
+        assert!(!b.allows(0, BUDGET_BYTES + 1));
+        b.spend(0, BUDGET_BYTES - 10);
+        assert!(!b.allows(5, 11));
+        assert!(b.allows(5, 10));
+    }
+
+    /// A hash list naming `files` (name, bytes), put in `store` with the files present.
+    fn put_video(store: &FsStore, name: &str, files: &[&[u8]], present: bool) -> String {
+        let entries: Vec<serde_json::Value> = files
+            .iter()
+            .enumerate()
+            .map(|(i, bytes)| {
+                let sha = hex::encode(nfx_proto::sha256(bytes));
+                if present {
+                    store.put(bytes).unwrap();
+                }
+                serde_json::json!({
+                    "name": format!("f{i}"), "role": "segment", "sha256": sha, "size": bytes.len(),
+                })
+            })
+            .collect();
+        let list = serde_json::json!({
+            "v": 1, "video": format!("nfx:testnet:1:{name}"), "files": entries,
+            "renditions": [{ "id": "720p", "playlist": "f0", "bandwidth": 1 }],
+        });
+        store.put(list.to_string().as_bytes()).unwrap()
+    }
+
+    /// A two-rendition video (720p, 360p: an init and two segments each, a playlist each, a
+    /// master playlist) put whole in `store`. Its root, and each rendition's segments.
+    fn put_two_renditions(store: &FsStore) -> (String, Vec<String>, Vec<String>) {
+        let mut files = Vec::new();
+        let mut renditions = Vec::new();
+        let mut segments = Vec::new();
+        let mut entry = |name: String, role: &str, bytes: &[u8]| {
+            let sha = store.put(bytes).unwrap();
+            files.push(serde_json::json!({
+                "name": name, "role": role, "sha256": sha, "size": bytes.len(),
+            }));
+            sha
+        };
+        let mut master = String::from("#EXTM3U\n");
+        for id in ["720p", "360p"] {
+            let init = entry(
+                format!("init-{id}.mp4"),
+                "init",
+                format!("init {id}").as_bytes(),
+            );
+            let mut text = format!("#EXTM3U\n#EXT-X-MAP:URI=\"{init}.mp4\"\n");
+            let mut segs = Vec::new();
+            for i in 0..2 {
+                let seg = entry(
+                    format!("{id}-{i}.m4s"),
+                    "segment",
+                    format!("{id} segment {i}").as_bytes(),
+                );
+                text.push_str(&format!("#EXTINF:2.0,\n{seg}.m4s\n"));
+                segs.push(seg);
+            }
+            text.push_str("#EXT-X-ENDLIST\n");
+            let playlist = entry(format!("{id}.m3u8"), "playlist", text.as_bytes());
+            master.push_str(&format!("#EXT-X-STREAM-INF:BANDWIDTH=1\n{playlist}.m3u8\n"));
+            renditions.push(serde_json::json!({
+                "id": id, "playlist": format!("{id}.m3u8"), "bandwidth": 1,
+            }));
+            segments.push(segs);
+        }
+        entry("master.m3u8".into(), "playlist-master", master.as_bytes());
+        let list = serde_json::json!({
+            "v": 1, "video": "nfx:testnet:1:two", "files": files, "renditions": renditions,
+        });
+        let root = store.put(list.to_string().as_bytes()).unwrap();
+        let r360 = segments.pop().unwrap();
+        (root, segments.pop().unwrap(), r360)
+    }
+
+    #[test]
+    fn what_played_is_what_is_kept() {
+        let dir = tmp("played");
+        let store = FsStore::open(dir.join("store")).unwrap();
+        let (root, r720, r360) = put_two_renditions(&store);
+        let (all, all_size) = kept_files(&store, &root, None).unwrap();
+        assert_eq!(
+            all.len(),
+            1 + 3 + 2 * 3,
+            "hash list, master, two playlists, 2 x (init + 2)"
+        );
+
+        // Segments of 360p played; an init alone or a playlist is no play.
+        let list_files = video_files(&store, &root).unwrap().0;
+        let init_720 = list_files
+            .iter()
+            .find(|f| store.get(f).is_ok_and(|b| b == b"init 720p"))
+            .unwrap()
+            .clone();
+        let served: BTreeSet<String> = [r360[0].clone(), init_720].into();
+        assert_eq!(played_renditions(&store, &root, &served), ["360p"]);
+        assert!(played_renditions(&store, &root, &BTreeSet::new()).is_empty());
+        let both: BTreeSet<String> = [r720[1].clone(), r360[1].clone()].into();
+        assert_eq!(played_renditions(&store, &root, &both), ["720p", "360p"]);
+        assert_eq!(renditions_of(&store, &root).unwrap(), ["720p", "360p"]);
+        assert!(renditions_of(&store, &"0".repeat(64)).is_none());
+
+        // Kept as 360p: no file of 720p's but the playlist every holder keeps.
+        let ids = vec!["360p".to_owned()];
+        let (files, size) = kept_files(&store, &root, Some(&ids)).unwrap();
+        assert_eq!(
+            files.len(),
+            1 + 3 + 3,
+            "every playlist stays: the meta collection"
+        );
+        assert!(r360.iter().all(|f| files.contains(f)));
+        assert!(r720.iter().all(|f| !files.contains(f)));
+        assert!(size < all_size);
+        // A rendition the hash list lacks, or none, is no keep.
+        assert!(kept_files(&store, &root, Some(&["1080p".to_owned()])).is_none());
+        assert!(kept_files(&store, &root, Some(&[])).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deleting_a_video_spares_the_files_another_one_keeps() {
+        let dir = tmp("store");
+        let store = FsStore::open(dir.join("store")).unwrap();
+        let shared: &[u8] = b"an init segment both videos have";
+        let x = put_video(&store, "x", &[shared, b"x only"], true);
+        let y = put_video(&store, "y", &[shared, b"y only"], true);
+        let partial = put_video(&store, "z", &[b"z one", b"z two"], false);
+
+        let (files, size) = video_files(&store, &x).unwrap();
+        assert_eq!(files.len(), 3, "two files and the hash list");
+        assert!(size > shared.len() as u64);
+        assert!(is_whole(&store, &x));
+        assert!(!is_whole(&store, &partial));
+        assert!(video_files(&store, &"0".repeat(64)).is_none());
+
+        // x goes; y keeps the shared file.
+        assert_eq!(delete_video(&store, &x, &[&y]).unwrap(), 2);
+        assert!(!store.has(&x));
+        assert!(is_whole(&store, &y));
+        assert_eq!(delete_video(&store, &x, &[&y]).unwrap(), 0, "already gone");
+        // A video that another kept one shares its root with loses nothing.
+        assert_eq!(delete_video(&store, &y, &[&y]).unwrap(), 0);
+        assert!(is_whole(&store, &y));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_deletion_that_fails_keeps_the_hash_list_so_that_it_can_be_retried() {
+        let dir = tmp("undeletable");
+        let store = FsStore::open(dir.join("store")).unwrap();
+        let x = put_video(&store, "x", &[b"x one", b"x two"], true);
+        let stuck = hex::encode(nfx_proto::sha256(b"x two"));
+        // A directory under the file's name: unlinking it fails, whoever runs the test.
+        fs::remove_file(store.dir().join(&stuck)).unwrap();
+        fs::create_dir(store.dir().join(&stuck)).unwrap();
+        fs::write(store.dir().join(&stuck).join("in"), b"").unwrap();
+        assert!(delete_video(&store, &x, &[]).is_err());
+        assert!(store.has(&x), "the hash list stays, to find what is left");
+        assert!(
+            !store
+                .dir()
+                .join(hex::encode(nfx_proto::sha256(b"x one")))
+                .exists()
+        );
+        // Once the file can go, a second call finishes.
+        fs::remove_dir_all(store.dir().join(&stuck)).unwrap();
+        assert_eq!(delete_video(&store, &x, &[]).unwrap(), 1, "the hash list");
+        assert!(!store.has(&x));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A hash list that is here but cannot be read leaves who owns what unknown: nothing is
+    /// deleted, by a removal or a sweep, and saying so; once it can be read, they go on.
+    #[test]
+    fn an_unreadable_hash_list_deletes_nothing() {
+        let dir = tmp("unreadable-list");
+        let store = FsStore::open(dir.join("store")).unwrap();
+        let shared: &[u8] = b"a file both videos have";
+        let x = put_video(&store, "x", &[shared, b"x only"], true);
+        let y = put_video(&store, "y", &[shared, b"y only"], true);
+        let path = store.dir().join(&y);
+        let good = fs::read(&path).unwrap();
+        let mut rotted = good.clone();
+        rotted[0] ^= 1;
+        fs::write(&path, &rotted).unwrap();
+        assert!(store.has(&y) && store.get(&y).is_err());
+
+        // y kept, its list unreadable: x's shared file may be y's, so nothing goes.
+        assert!(delete_video(&store, &x, &[&y]).is_err());
+        assert!(sweep(&store, &[&y]).is_err());
+        assert!(is_whole(&store, &x), "nothing deleted");
+        // y itself: its files are not known, so it stays, and saying so.
+        assert!(delete_video(&store, &y, &[&x]).is_err());
+        assert!(store.dir().join(&y).exists());
+        // Not a hash list at all, though it matches its name: the same.
+        let junk = store.put(b"not a hash list").unwrap();
+        assert_eq!(
+            delete_video(&store, &junk, &[]).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(store.has(&junk));
+
+        // Readable again: x goes but the shared file.
+        fs::write(&path, &good).unwrap();
+        assert_eq!(delete_video(&store, &x, &[&y]).unwrap(), 2);
+        assert!(is_whole(&store, &y));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_sweep_leaves_only_what_is_kept() {
+        let dir = tmp("sweep");
+        let store = FsStore::open(dir.join("store")).unwrap();
+        let x = put_video(&store, "x", &[b"x one", b"x two"], true);
+        let y = put_video(&store, "y", &[b"y one"], true);
+        let stray = store.put(b"a file no kept video names").unwrap();
+        fs::create_dir_all(store.dir().join(".nfxd")).unwrap();
+        fs::write(store.dir().join(".nfxd").join("blobs.db"), b"index").unwrap();
+        fs::write(
+            store.dir().join(format!(".tmp-{}-1-0", "a".repeat(64))),
+            b"",
+        )
+        .unwrap();
+        let mine = format!(".tmp-{}-{}-0", "b".repeat(64), std::process::id());
+        fs::write(store.dir().join(&mine), b"").unwrap();
+        fs::write(store.dir().join("notes.txt"), b"not the store's").unwrap();
+
+        // y, its hash list and the other process's temporary file go.
+        assert_eq!(sweep(&store, &[&x]).unwrap(), 4);
+        assert!(is_whole(&store, &x));
+        assert!(!store.has(&y) && !store.has(&stray));
+        assert!(store.dir().join(".nfxd").join("blobs.db").exists());
+        assert!(store.dir().join(&mine).exists(), "a write in flight");
+        assert!(store.dir().join("notes.txt").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_atomic_write_replaces_the_whole_file() {
+        let dir = tmp("atomic");
+        let path = dir.join("f.json");
+        write_atomic(&path, b"one").unwrap();
+        write_atomic(&path, b"two").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"two");
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            1,
+            "no temporary file left"
+        );
+        // Not a file path, or no directory to write in: an error, nothing written.
+        let refused = write_atomic(Path::new("/"), b"x").unwrap_err();
+        assert!(!renamed(&refused));
+        assert!(!renamed(
+            &write_atomic(&dir.join("absent").join("f.json"), b"x").unwrap_err()
+        ));
+        // A directory that cannot be synced comes after the rename: told apart.
+        assert!(renamed(&io::Error::other(NotDurable(io::Error::other(
+            "no sync"
+        )))));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_atomic_writes_never_share_a_temporary_file() {
+        let dir = tmp("atomic-race");
+        let path = dir.join("f.json");
+        let bodies: Vec<Vec<u8>> = (0..8u8).map(|i| vec![b'a' + i; 64 * 1024]).collect();
+        std::thread::scope(|scope| {
+            for body in &bodies {
+                let path = &path;
+                scope.spawn(move || {
+                    for _ in 0..20 {
+                        write_atomic(path, body).unwrap();
+                    }
+                });
+            }
+        });
+        // Whole, one writer's bytes: never two writes through one temporary file.
+        let got = fs::read(&path).unwrap();
+        assert!(bodies.contains(&got), "{} bytes, mixed", got.len());
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            1,
+            "no temporary file left"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

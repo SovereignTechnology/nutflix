@@ -430,6 +430,16 @@ enum Control {
         manifest_a: String,
         created_at: u64,
     },
+    /// The node let go of the revisions of `manifest_a` whose hash list is `root` (every one of
+    /// it when `None`), for no deletion: in one step, as [`Control::Forget`] does for those a
+    /// deletion withdrew, stop serving their start-up files and leave each of their stream rooms
+    /// that no other served revision needs. Nothing is noted against them: one admitted again is
+    /// served again. `applied`, when given, is told once that is done.
+    Release {
+        manifest_a: String,
+        root: Option<String>,
+        applied: Option<oneshot::Sender<()>>,
+    },
     /// Read this manifest's beacons for `stun` endpoints, unless a deletion withdrew it and no
     /// revision of it is served.
     Beacons(String),
@@ -803,6 +813,26 @@ impl Mesh {
             })
             .await
             .map_err(|_| NodeError::Transport("the mesh stopped".into()))
+    }
+
+    /// The node let go of the revisions of `manifest_a` whose hash list is `root` (every one of
+    /// the address when `None`), for no deletion: stop serving their start-up files and leave
+    /// their stream rooms, in one step, as [`Mesh::forget`] does for the revisions a deletion
+    /// withdrew. A stream room another served revision needs stays, serving that one's segments.
+    /// Nothing is noted against them: a later [`Mesh::admit`] of one serves it again. Returns
+    /// once the mesh has done it: from then on no request is answered from them.
+    pub async fn release(&self, manifest_a: &str, root: Option<&str>) -> Result<()> {
+        let stopped = || NodeError::Transport("the mesh stopped".into());
+        let (applied, done) = oneshot::channel();
+        self.control
+            .send(Control::Release {
+                manifest_a: manifest_a.to_owned(),
+                root: root.map(str::to_owned),
+                applied: Some(applied),
+            })
+            .await
+            .map_err(|_| stopped())?;
+        done.await.map_err(|_| stopped())
     }
 
     /// Serve the start-up files of a verified hash list, its `manifest`'s (NFX-10 §6.10). The
@@ -1503,7 +1533,8 @@ impl State {
                 created_at,
             } => {
                 note_withdrawal(&mut self.files_withdrawn, &manifest_a, created_at);
-                let left = self.withdraw_files(&manifest_a, created_at);
+                let gone = |r: &Revision| r.withdrawn(&manifest_a, created_at);
+                let left = self.withdraw_files(&manifest_a, &gone);
                 self.refresh_files();
                 self.after_leaving(left).await;
             }
@@ -1515,13 +1546,33 @@ impl State {
                 note_withdrawal(&mut self.withdrawn, &manifest_a, created_at);
                 // The start-up files and the stream rooms in one step: a request answered in
                 // between would be served from one and refused by the other.
-                let left = self.withdraw_files(&manifest_a, created_at);
-                let changed = self.withdraw_rooms(&manifest_a, created_at);
+                let gone = |r: &Revision| r.withdrawn(&manifest_a, created_at);
+                let left = self.withdraw_files(&manifest_a, &gone);
+                let changed = self.withdraw_rooms(&manifest_a, &gone);
                 self.refresh_files();
                 self.after_leaving(left || changed).await;
                 self.resubscribe_stun().await;
                 // What the manifest's beacons named counts no longer.
                 self.select_stun(Instant::now(), true);
+            }
+            Control::Release {
+                manifest_a,
+                root,
+                applied,
+            } => {
+                // As a deletion's withdrawal, but nothing is noted: none is refused later.
+                let gone = |r: &Revision| {
+                    r.manifest_a == manifest_a && root.as_ref().is_none_or(|x| *x == r.root)
+                };
+                let left = self.withdraw_files(&manifest_a, &gone);
+                let changed = self.withdraw_rooms(&manifest_a, &gone);
+                self.refresh_files();
+                self.after_leaving(left || changed).await;
+                self.resubscribe_stun().await;
+                self.select_stun(Instant::now(), true);
+                if let Some(applied) = applied {
+                    let _ = applied.send(());
+                }
             }
             Control::Serves(a, reply) => {
                 let _ = reply.send(self.serves_address(&a));
@@ -1603,15 +1654,14 @@ impl State {
         true
     }
 
-    /// The start-up files of `manifest_a`'s revisions up to `created_at` are served no more
-    /// (NFX-02 §6): a later one stays served, and so does a hash list it shares with them. (The
-    /// caller notes the cutoff, so none of them is served again.) Its video room, or the spec of
-    /// one still waiting for a slot, goes once no revision of it is served. Whether a room was
-    /// left. [`State::refresh_files`] then ends the answers under way for what is no longer
-    /// served.
-    fn withdraw_files(&mut self, manifest_a: &str, created_at: u64) -> bool {
-        self.file_revisions
-            .retain(|r| !r.withdrawn(manifest_a, created_at));
+    /// The start-up files of the revisions of `manifest_a` that `gone` names are served no more:
+    /// those a deletion withdrew, up to its date (NFX-02 §6; the caller notes the cutoff, so none
+    /// of them is served again), or those the node let go of. Another stays served, and so does a
+    /// hash list it shares with them. Its video room, or the spec of one still waiting for a slot,
+    /// goes once no revision of it is served. Whether a room was left. [`State::refresh_files`]
+    /// then ends the answers under way for what is no longer served.
+    fn withdraw_files(&mut self, manifest_a: &str, gone: &dyn Fn(&Revision) -> bool) -> bool {
+        self.file_revisions.retain(|r| !gone(r));
         self.unserve_lists(manifest_a)
     }
 
@@ -1655,13 +1705,14 @@ impl State {
         self.leave(&keys)
     }
 
-    /// The stream rooms of `manifest_a`'s revisions up to `created_at`, each left once no served
-    /// revision needs it: a later revision of the address stays served (NFX-02 §6), and two
-    /// creators' videos of one video-id share the stream rooms of the rendition ids they share
-    /// (§2); the one left serves there, with its own segments. (The caller notes the cutoff, so
+    /// The stream rooms of the revisions of `manifest_a` that `gone` names (those a deletion
+    /// withdrew, up to its date, or those the node let go of), each left once no served revision
+    /// needs it: a later revision of the address stays served (NFX-02 §6), and two creators'
+    /// videos of one video-id share the stream rooms of the rendition ids they share (§2); the one
+    /// left serves there, with its own segments. (For a deletion the caller notes the cutoff, so
     /// none of them is served again.) Whether a room was left.
-    fn withdraw_rooms(&mut self, manifest_a: &str, created_at: u64) -> bool {
-        let withdrawn = |o: &Revision| o.withdrawn(manifest_a, created_at);
+    fn withdraw_rooms(&mut self, manifest_a: &str, gone: &dyn Fn(&Revision) -> bool) -> bool {
+        let withdrawn = gone;
         self.waiting
             .retain(|s| s.kind != RoomKind::Stream || !withdrawn(&s.owner));
         let (mut gone, mut switched) = (Vec::new(), Vec::new());

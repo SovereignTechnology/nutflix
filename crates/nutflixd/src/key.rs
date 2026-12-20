@@ -12,7 +12,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{Read as _, Write as _};
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -153,37 +153,11 @@ impl KeyDir {
     /// directory that is a symlink, belongs to another user, or is open to group or
     /// others is refused.
     pub fn open(dir: &Path) -> Result<Self> {
-        match std::fs::DirBuilder::new().mode(0o700).create(dir) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e.into()),
-        }
-        let refuse = |why: &str| Error::Config(format!("{}: key directory {why}", dir.display()));
-        // NOFOLLOW: a symlink at `dir` is refused, not followed. DIRECTORY: so is anything
-        // else that is not a directory. The checks below read the directory opened.
-        let fd = rustix::fs::open(
-            dir,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|e| {
-            if e == rustix::io::Errno::LOOP || e == rustix::io::Errno::NOTDIR {
-                refuse("is not a directory (a symlink is refused)")
-            } else {
-                io(e)
-            }
-        })?;
-        let file = File::from(fd);
-        let meta = file.metadata()?;
-        if meta.uid() != rustix::process::geteuid().as_raw() {
-            return Err(refuse("belongs to another user"));
-        }
-        if meta.mode() & 0o077 != 0 {
-            return Err(refuse("is open to group or others; chmod 700 it"));
-        }
+        // The checks are read from the directory opened, which is the one kept.
+        let fd = crate::private::dir(dir, "key directory", None)?;
         Ok(Self {
             dir: dir.to_path_buf(),
-            fd: Arc::new(file.into()),
+            fd: Arc::new(fd),
         })
     }
 
