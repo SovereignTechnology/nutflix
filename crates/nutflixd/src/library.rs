@@ -18,9 +18,10 @@
 //! - **Lookup** ([`Library::lookup`]): one creator's current videos on a network, newest first,
 //!   a page at a time.
 //!
-//! What starts a video (an add, a resume) is recorded in `kept.json` only once the node has
-//! taken it on, and when it cannot be recorded the node lets go of it again: a start that
-//! failed is never found recorded at the next start. What stops one (a pause, a removal) is
+//! What starts a video (an add, a resume, keeping what this node published) is recorded in
+//! `kept.json` only once the node has taken it on, and when it cannot be recorded the node
+//! lets go of it again: a start that failed is never found recorded at the next start. What
+//! stops one (a pause, a removal, a published video's move off the revision before) is
 //! recorded first, then done: one cut short leaves the video recorded paused, and a pause
 //! again finishes it ([`Library::pause`]).
 //!
@@ -32,10 +33,10 @@
 //! Removing an entry and adding it again does not lift that. A video this node published is
 //! kept here with the reason `published` ([`Library::keep_published`]).
 //!
-//! One change runs at a time (add, pause, resume, remove, and a record of what was published),
-//! held across the daemon's work for it, so a slow add holds up a pause by as long as its
-//! timeout at most, and a removal never deletes a file recorded published while it ran. A list
-//! or a lookup waits for none.
+//! One change runs at a time (add, pause, resume, remove, a record of what was published, and
+//! keeping it), held across the daemon's work for it, so a slow add holds up a pause by as
+//! long as its timeout at most, and a removal never deletes a file recorded published while it
+//! ran. A list or a lookup waits for none.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -234,14 +235,15 @@ struct Inner {
     held: BTreeMap<String, Held>,
     /// The state each paused video had when it was paused, while the node runs.
     paused_in: BTreeMap<String, VideoState>,
-    /// The lifecycle each video is in, which an add, a pause, a resume, a removal and a
-    /// deletion of its files renew ([`Inner::renew`]): a count a list took in an earlier one is
-    /// not recorded. None for a video none of them changed since the library was opened.
+    /// The lifecycle each video is in, which an add, a pause, a resume, a removal, a deletion
+    /// of its files and keeping it published renew ([`Inner::renew`]): a count a list took in
+    /// an earlier one is not recorded. None for a video none of them changed since the library
+    /// was opened.
     epochs: BTreeMap<String, u64>,
     /// The last lifecycle given.
     epoch: u64,
-    /// Videos recorded stopped (paused, or paused on their way out) whose release failed: a
-    /// pause, or a removal, tries it again.
+    /// Videos recorded stopped (paused, or paused on their way out or off a revision) whose
+    /// release failed: a pause, or a removal, tries it again.
     unreleased: BTreeSet<String>,
     published: Published,
 }
@@ -288,15 +290,23 @@ struct Published {
 
 impl Published {
     /// Read `path`; absent, nothing is published. A file that is not a record is an error:
-    /// taken for an empty one, it would let a published video's files be deleted.
+    /// taken for an empty one, it would let a published video's files be deleted. A record is
+    /// a JSON object: serde would take one from an array too (`[{}]`, an empty one).
     fn load(path: &std::path::Path) -> io::Result<Self> {
+        let not_one = |why: &dyn std::fmt::Display| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{PUBLISHED_FILE} is not a record of published videos: {why}"),
+            )
+        };
         match std::fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("{PUBLISHED_FILE} is not a record of published videos: {e}"),
-                )
-            }),
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(value @ serde_json::Value::Object(_)) => {
+                    serde_json::from_value(value).map_err(|e| not_one(&e))
+                }
+                Ok(_) => Err(not_one(&"not a JSON object")),
+                Err(e) => Err(not_one(&e)),
+            },
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e),
         }
@@ -399,12 +409,20 @@ impl Library {
     /// Keep the video this node has just published, at the revision `manifest` names, whose
     /// files are in the store already, for the reason `published` (NFX-18 §1), and seed it
     /// ([`Daemon::seed`]). Held already at that revision, it gains the reason; at another, it
-    /// moves to this one with its reasons, and the node lets go of the other. Either way it is
-    /// no longer paused, and it keeps the place it had in the list. A creator's own video is
-    /// not checked against the cap. Not held, in a library of [`MAX_KEPT`] videos:
-    /// [`LibraryError::Full`] ([`Library::has_room_for`] tells first). Whose files are not all
-    /// in the store: [`LibraryError::Invalid`]. Once it is recorded this succeeds: a seed that
-    /// cannot start now is written to stderr, and the next start seeds it.
+    /// moves to this one with its reasons. Either way it is no longer paused, and it keeps the
+    /// place it had in the list. A creator's own video is not checked against the cap.
+    ///
+    /// In the order of every change (module docs): held at another revision, the entry is
+    /// recorded paused first and the node lets go of that revision; the node then takes this
+    /// one on, and only then is it recorded. When the node could not let go of the revision
+    /// before, the error says so, and the entry stays paused at it: a pause, a removal or
+    /// keeping it again finishes that. When the node cannot take this one on, or it cannot be
+    /// recorded (the node then lets go of it again), the error says why, and the entry stays
+    /// as it was, or paused at the revision before when it was held at another.
+    ///
+    /// Not held, in a library of [`MAX_KEPT`] videos: [`LibraryError::Full`]
+    /// ([`Library::has_room_for`] tells first). Whose files are not all in the store:
+    /// [`LibraryError::Invalid`] naming `package`.
     pub async fn keep_published(
         &self,
         daemon: &Daemon,
@@ -424,6 +442,34 @@ impl Library {
             if before.is_none() && inner.kept.videos().len() >= MAX_KEPT {
                 return Err(LibraryError::Full);
             }
+            // Held at another revision: that one stops, recorded first.
+            if before
+                .as_ref()
+                .is_some_and(|old| old.root != root && !old.paused)
+            {
+                self.commit(&mut inner, |k| {
+                    if let Some(v) = k.get_mut(&a) {
+                        v.paused = true;
+                    }
+                })?;
+                if let Some(s) = daemon.state().get(&a) {
+                    inner.paused_in.insert(a.clone(), s.clone());
+                }
+                inner.renew(&a);
+            }
+            before
+        };
+        let moved = before.as_ref().filter(|old| old.root != root);
+        if let Some(old) = moved {
+            if let Err(e) = daemon.release(&a, &old.root).await {
+                self.lock().unreleased.insert(a.clone());
+                return Err(e.into());
+            }
+            self.lock().unreleased.remove(&a);
+        }
+        let started = daemon.seed(&a, &root, None).await?;
+        let recorded = {
+            let mut inner = self.lock();
             let now = unix_now();
             let entry = KeptVideo {
                 a: a.clone(),
@@ -438,18 +484,26 @@ impl Library {
                 reasons: Reasons::of(Reason::Published),
                 paused: false,
             };
-            self.commit(&mut inner, |k| k.insert(entry))?;
-            inner.held.remove(&a);
-            inner.paused_in.remove(&a);
-            before
+            let recorded = self.commit(&mut inner, |k| k.insert(entry));
+            if recorded.is_ok() {
+                inner.paused_in.remove(&a);
+                inner.unreleased.remove(&a);
+                inner.renew(&a);
+            }
+            recorded
         };
-        if let Some(old) = before.filter(|old| old.root != root)
-            && daemon.release(&a, &old.root).await.is_err()
-        {
-            crate::status!("nutflixd: publish: the node has not let go of the revision before yet");
-        }
-        if let Err(e) = daemon.seed(&a, &root, None).await {
-            crate::status!("nutflixd: publish: kept, but not seeded until the next start: {e}");
+        if let Err(e) = recorded {
+            if started && daemon.release(&a, &root).await.is_err() {
+                if before.is_some() && moved.is_none() {
+                    // Recorded at this revision still: a pause or a removal tries again.
+                    self.lock().unreleased.insert(a.clone());
+                } else {
+                    crate::status!(
+                        "nutflixd: publish: the node has not let go of all of a video it could not record yet"
+                    );
+                }
+            }
+            return Err(e.into());
         }
         Ok(())
     }
@@ -1334,10 +1388,21 @@ mod tests {
             );
             assert!(inner.published.videos.contains_key(&a));
         }
-        let bad: [&[u8]; 3] = [b"[]", br#"{"videos":{},"more":1}"#, b"{ not json"];
+        let bad: [&[u8]; 7] = [
+            b"[]",
+            b"[{}]",
+            b"null",
+            b"{}x",
+            br#"{"videos":{},"more":1}"#,
+            br#"{"videos":[]}"#,
+            b"{ not json",
+        ];
         for bad in bad {
             fs::write(dir.join(PUBLISHED_FILE), bad).unwrap();
-            assert!(Library::open(&path, 10).is_err());
+            let Err(e) = Library::open(&path, 10) else {
+                panic!("taken for a record");
+            };
+            assert!(e.to_string().contains("not a record"), "{e}");
         }
         let _ = fs::remove_dir_all(&dir);
     }

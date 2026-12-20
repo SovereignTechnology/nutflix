@@ -1,9 +1,9 @@
 //! A packaged video (`nutflix-package` output: `<dir>/nfx.json` and `<dir>/store`) and the
 //! open-mode manifest that announces it (NFX-02).
 //!
-//! [`Package::open`] reads a package an operator named on a terminal. [`import`] takes one a
-//! program named over the control socket (`docs/nfx/control.md` §4.9), into the node's own
-//! store, and trusts nothing about it.
+//! [`Package::open`] reads a package an operator named on a terminal. [`inspect`] and
+//! [`import`] take one a program named over the control socket (`docs/nfx/control.md` §4.9),
+//! into the node's own store, and trust nothing about it.
 
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -23,11 +23,11 @@ use serde_json::Value;
 
 use crate::{Error, Result};
 
-/// The largest `nfx.json` [`import`] reads.
+/// The largest `nfx.json` [`inspect`] reads.
 const MAX_META: u64 = 64 * 1024;
 /// The largest file of a package [`import`] copies: it is read whole to be hashed.
 pub const MAX_IMPORT_FILE: u64 = 256 * 1024 * 1024;
-/// The most entries [`import`] looks at in a package directory or its store.
+/// The most entries [`inspect`] looks at in a package directory or its store.
 const MAX_ENTRIES: usize = 1 << 18;
 
 /// A verified package.
@@ -142,7 +142,7 @@ impl Package {
     }
 }
 
-/// Why [`import`] took nothing.
+/// Why [`inspect`] refused a package, or [`import`] took nothing.
 #[derive(Debug, thiserror::Error)]
 pub enum ImportError {
     /// The package is refused: what about it, for stderr. Never a path or a file's content.
@@ -162,16 +162,47 @@ pub struct Imported {
     pub added: Vec<String>,
 }
 
-/// Copy the package at `dir` into `store`, checking everything about it, as `publish` over the
-/// control socket does (`docs/nfx/control.md` §4.9). Refused: a path that is not absolute; a
-/// directory reached through a symlink at its last component, not this user's, or writable by
-/// group or others; in it or in its `store`, any entry that is a symlink, is neither a regular
-/// file nor a directory, or is not this user's; a file over [`MAX_IMPORT_FILE`], or not of the
-/// size the hash list declares; and any file that does not hash to its name. Every file is
-/// opened by name in the directory held, following no symlink, and hashed as it is copied, so
-/// what is kept is what the hash list names whatever the package directory holds. Refused, the
-/// store keeps nothing of it. Blocking: run it off the runtime.
-pub fn import(dir: &Path, store: &FsStore) -> core::result::Result<Imported, ImportError> {
+/// A package [`inspect`] checked, its store directory held open, not yet copied:
+/// [`import`] copies it.
+pub struct Inspected {
+    /// The package's `store` directory: the one checked is the one copied from.
+    files: OwnedFd,
+    /// The node's user.
+    own: u32,
+    root: [u8; 32],
+    video: VideoAddr,
+    segs: u64,
+    list: HashList,
+    list_bytes: Vec<u8>,
+}
+
+impl Inspected {
+    /// The video's `<namespace>:<video-id>`, as its hash list names it.
+    #[must_use]
+    pub fn video(&self) -> &VideoAddr {
+        &self.video
+    }
+
+    /// The files the video is made of, by sha256: its hash list and every file it names.
+    #[must_use]
+    pub fn files(&self) -> BTreeSet<String> {
+        self.list
+            .files
+            .iter()
+            .map(|f| f.sha256.clone())
+            .chain([hex::encode(self.root)])
+            .collect()
+    }
+}
+
+/// Check the package at `dir`, as `publish` over the control socket does
+/// (`docs/nfx/control.md` §4.9), and hold it open for [`import`]. Refused: a path that is
+/// not absolute; a directory reached through a symlink at its last component, not this
+/// user's, or writable by group or others; in it or in its `store`, any entry that is a
+/// symlink, is neither a regular file nor a directory, or is not this user's; an `nfx.json`
+/// or a hash list that is not valid; and a hash list that names a file over
+/// [`MAX_IMPORT_FILE`]. Nothing is copied. Blocking: run it off the runtime.
+pub fn inspect(dir: &Path) -> core::result::Result<Inspected, ImportError> {
     use ImportError::Refused;
     if !dir.is_absolute() {
         return Err(Refused("not an absolute path"));
@@ -193,20 +224,46 @@ pub fn import(dir: &Path, store: &FsStore) -> core::result::Result<Imported, Imp
     let files = rustix::fs::openat(&pkg, "store", flags, Mode::empty())
         .map_err(|_| Refused("has no store directory"))?;
     entries_are_plain(&files, own)?;
-    let root_hex = hex::encode(root);
-    let list_bytes = read_in(&files, &root_hex, hashlist::MAX_BYTES as u64, own)?;
+    let list_bytes = read_in(&files, &hex::encode(root), hashlist::MAX_BYTES as u64, own)?;
     let list = HashList::verify(&list_bytes, &root, &video, segs)
         .map_err(|_| Refused("its hash list is not valid"))?;
+    if list.files.iter().any(|f| f.size > MAX_IMPORT_FILE) {
+        return Err(Refused("a file is too large to publish over the socket"));
+    }
+    Ok(Inspected {
+        files,
+        own,
+        root,
+        video,
+        segs,
+        list,
+        list_bytes,
+    })
+}
+
+/// Copy the package [`inspect`] checked into `store`. Refused: a file not of the size the
+/// hash list declares, and any file that does not hash to its name. Every file is opened by
+/// name in the directory held, following no symlink, and hashed as it is copied, so what is
+/// kept is what the hash list names whatever the package directory holds. Refused, the store
+/// keeps nothing of it. Blocking: run it off the runtime.
+pub fn import(package: Inspected, store: &FsStore) -> core::result::Result<Imported, ImportError> {
+    use ImportError::Refused;
+    let Inspected {
+        files,
+        own,
+        root,
+        video,
+        segs,
+        list,
+        list_bytes,
+    } = package;
     let mut added = Vec::new();
     let copied = (|| {
-        put(store, &root_hex, &list_bytes, &mut added)?;
+        put(store, &hex::encode(root), &list_bytes, &mut added)?;
         let mut seen = BTreeSet::new();
         for f in &list.files {
             if !seen.insert(f.sha256.as_str()) {
                 continue;
-            }
-            if f.size > MAX_IMPORT_FILE {
-                return Err(Refused("a file is too large to publish over the socket"));
             }
             let bytes = read_in(&files, &f.sha256, f.size, own)?;
             if bytes.len() as u64 != f.size {

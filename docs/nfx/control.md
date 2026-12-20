@@ -359,9 +359,9 @@ The node asks its relays for that creator's manifests in that namespace, verifie
   frame limit (§2), as in `list`; `next` is absent on the last page. `title` is at most
   200 characters; the node caps it.
 - The node reads at most 1000 of the creator's manifests. When its relays have more, every
-  page of that lookup says `"incomplete": true`: the creator may have videos the pages do
-  not show. A deletion is read once per address, so deletions never crowd out the
-  manifests left.
+  page of that lookup says `"incomplete": true` (absent otherwise): the creator may have
+  videos the pages do not show. A deletion is read once per address, so deletions never
+  crowd out the manifests left.
 - Only an npub is accepted: `npub1` and 58 characters of the bech32 alphabet, lowercase.
   Hex is refused: a pasted secret key would pass for a public key and go out to relays as
   a filter. An nsec is refused as one. Anything else: `invalid`, field `npub`.
@@ -406,14 +406,17 @@ The video is recorded paused first, then the node lets go of it, deletes its fil
 forgets it last. A `remove` cut short answers `internal`: the video stays in the library,
 paused, and `remove` again finishes it.
 
-The node keeps a record of what it published, apart from the library (`published.json`
-beside the library's `kept.json`): each address, and the files its hash list names.
-`remove` never takes anything out of it. `delete_files` is refused with `denied` for a
-published address, and for any video that shares a file with one: a file the record names
-is never deleted over the socket, whatever reasons the video has now. That copy may be the
-only one, and removing a video and adding it again does not lift the refusal. (`nutflixd`
-on a terminal can still delete them.) The record is `<state>/published.json`; a file there
-the node cannot read as one stops it at start.
+The node keeps a record of what it published, apart from the library
+(`<state>/published.json`, beside the library's `kept.json`): each address, and the files
+its hash list names. `publish` (§4.9) writes it before it copies those files into the
+store, and `remove` never takes anything out of it. `delete_files` is refused with `denied`
+for a recorded address, and for a video kept with the reason `published`. A file the
+record names is never deleted over the socket, whatever video it belongs to and whatever
+reasons that video has now: a video that shares files with a published one loses only its
+own, and the shared ones are not counted. That copy may be the only one, and removing a
+video and adding it again does not lift the refusal. (`nutflixd` on a terminal can still
+delete them.) A file there the node cannot read as a record (a JSON object of addresses
+and files) stops it at start.
 
 ### 4.9 `keys` and `publish.status` (read), `key.create` and `publish` (change)
 
@@ -442,15 +445,27 @@ the node cannot read as one stops it at start.
   user. It checks each file's sha256 against the package's hash list as it copies it into
   its store, so a file that is not what the package says (a key file planted there among
   them) is never kept or served. A file over 256 MiB is refused over the socket (publish
-  it with `nutflixd publish`). Any of these: `invalid`, field `package`, and nothing is
-  kept. A key the key directory does not hold: `not_found`, field `key`. It then
-  signs the manifest with the named key, publishes it to its relays, and seeds the video
-  with the reason `published`. Reply: `{"a": "38504:…", "relays": 3}`. No relay took it:
-  `unavailable`, and nothing is kept. A library of 100 videos that does not hold the
-  address: `over_cap`, before anything is sent. With `seeding` off: `unavailable`. The
-  node runs one `publish` at a time; a second while one runs: `conflict`. The address
-  goes into the record (§4.8) once a relay took it. A video published again is kept at
-  its new revision, and no longer paused.
+  it with `nutflixd publish`). Any of these: `invalid`, field `package`, and the store
+  keeps nothing of it. A key the key directory does not hold: `not_found`, field `key`. A
+  library of 100 videos that does not hold the address: `over_cap`, before anything is
+  recorded, copied or sent. With `seeding` off: `unavailable`.
+
+  The node records the address and the files of the package's hash list (§4.8) before it
+  copies any of them, so a `remove` running meanwhile never deletes one. The record only
+  grows: a `publish` that fails after that point (a file that is not what the hash list
+  says, a manifest that cannot be made, no relay) leaves the address recorded. It then
+  copies the files, signs the manifest with the named key, publishes it to its relays, and
+  seeds the video with the reason `published`. Reply: `{"a": "38504:…", "relays": 3}`. No
+  relay took it: `unavailable`, and the files it copied are taken out again. The node runs
+  one `publish` at a time; a second while one runs: `conflict`.
+
+  A video published again is kept at its new revision, and no longer paused. In the order
+  of §4.7: one held at another revision is recorded paused, and the node lets go of that
+  revision; the node then starts the new one, and the library records it only then. When
+  the node cannot let go of the old revision or start the new one, or the library cannot
+  record it, or an `add` took the library's last place meanwhile: `internal`. The manifest
+  is out by then (the node's stderr says which address went out), its files stay recorded,
+  and the video stays as it was, or paused at its old revision.
 
   `key` is an npub, as in `lookup` (§4.6); hex is refused. `title` 1 to 200 characters;
   `description` at most 10000; `alt` at most 1000; at most 16 tags of at most 64

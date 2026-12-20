@@ -11,20 +11,20 @@
 //!   daemon is `unavailable` too.
 //! - **One `publish` at a time**, each named by its `attempt`; the outcomes of the last
 //!   [`proto::KEPT_ATTEMPTS`] are kept for `publish.status` until the node stops.
-//! - **The published record** (`published.json`): each address this node published, with the
-//!   files its hash list names. `remove` never changes it, and never deletes a file it names.
+//! - **The published record** is the library's ([`library::PUBLISHED_FILE`], beside its
+//!   `kept.json`): a `publish` records the address and the files of its hash list before it
+//!   copies them into the store, and the library's `remove` keeps to it.
 //!
 //! Every call to the library and the daemon is made here, in the methods below, and through
 //! nothing else: a change to either one's interface touches this file only.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use nfx_proto::beacon::parse_a_tag;
 use nostr_sdk::prelude::Keys;
-use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use super::proto::{
@@ -34,18 +34,16 @@ use super::proto::{
 };
 use super::server::{Answer, Handler, answer};
 use super::settings::{self, Stored};
+use crate::Result;
 use crate::daemon::{Config, Daemon, VideoState};
-use crate::keep::{self, Reason as Kept};
+use crate::keep::Reason as Kept;
 use crate::key::KeyDir;
 use crate::library::{self, Library, LibraryError, Listed};
 use crate::package::{self, ImportError};
 use crate::publish::{About, sign_package};
-use crate::{Error, Result};
 
 /// The library's list, in the node's state directory.
 pub const KEPT_FILE: &str = "kept.json";
-/// The record of what this node published (§4.8), in its state directory.
-pub const PUBLISHED_FILE: &str = "published.json";
 /// The creator keys' directory (§4.9), in the node's state directory.
 pub const KEYS_DIR: &str = "creator-keys";
 
@@ -83,7 +81,6 @@ pub struct Manager {
     page: usize,
     /// Signs `list` cursors: one the node did not make is refused.
     cursor_key: [u8; 32],
-    record: tokio::sync::Mutex<Record>,
     attempts: Mutex<Attempts>,
     /// Held by a `key.create`, from its count to its key.
     creating: tokio::sync::Mutex<()>,
@@ -123,45 +120,6 @@ struct Attempts {
     done: VecDeque<(String, PublishStatusOk)>,
 }
 
-/// What this node published: each address, and the files its hash list names (§4.8).
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Record {
-    videos: BTreeMap<String, BTreeSet<String>>,
-}
-
-impl Record {
-    /// Read `path`; absent, nothing is published. A file that is not a record is an error:
-    /// taken for an empty one, it would let a published video's files be deleted.
-    fn load(path: &Path) -> Result<Self> {
-        match std::fs::read(path) {
-            Ok(bytes) => settings::object(&bytes).ok_or_else(|| {
-                Error::Config(format!(
-                    "{}: not a record of published videos",
-                    path.display()
-                ))
-            }),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(e.into()),
-        }
-    }
-
-    fn save(&self, path: &Path) -> std::io::Result<()> {
-        match keep::write_atomic(path, &serde_json::to_vec_pretty(self)?) {
-            Err(e) if keep::renamed(&e) => {
-                crate::status!("control: {PUBLISHED_FILE}: {e}");
-                Ok(())
-            }
-            written => written,
-        }
-    }
-
-    /// Whether `files` holds a file a published video's hash list names.
-    fn names_any(&self, files: &BTreeSet<String>) -> bool {
-        self.videos.values().any(|named| !named.is_disjoint(files))
-    }
-}
-
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -199,16 +157,15 @@ impl Drop for Busy<'_> {
 }
 
 impl Manager {
-    /// Read the settings, the library and the published record from the node's state
-    /// directory (`base.state`, or the store's default), open its key directory, and start
-    /// the daemon on `base` and those settings. `base` is what the command line set;
-    /// `pinned`, which of the settings it fixed.
+    /// Read the settings and the library, with its record of what was published, from the
+    /// node's state directory (`base.state`, or the store's default), open its key directory,
+    /// and start the daemon on `base` and those settings. `base` is what the command line
+    /// set; `pinned`, which of the settings it fixed.
     pub async fn start(base: Config, pinned: Pinned) -> Result<Arc<Self>> {
         let state = state_dir(&base);
         std::fs::create_dir_all(&state)?;
         let keys = KeyDir::open(&state.join(KEYS_DIR))?;
         let settings = Stored::load(&state.join(settings::FILE))?;
-        let record = Record::load(&state.join(PUBLISHED_FILE))?;
         let library = Library::open(state.join(KEPT_FILE), settings.cap_bytes)?;
         let manager = Self {
             base,
@@ -225,7 +182,6 @@ impl Manager {
             revs: Mutex::new(Revs::default()),
             page: proto::LIST_PAGE,
             cursor_key: Keys::generate().secret_key().to_secret_bytes(),
-            record: tokio::sync::Mutex::new(record),
             attempts: Mutex::new(Attempts::default()),
             creating: tokio::sync::Mutex::new(()),
             broken: watch::channel(false).0,
@@ -721,32 +677,15 @@ impl Manager {
         answer(&Done {})
     }
 
-    /// `remove` (§4.8). With `delete_files`, refused for a published address, and for a
-    /// video that shares a file with one: a file the record names is never deleted here.
+    /// `remove` (§4.8). The library refuses `delete_files` for a video this node published,
+    /// and never deletes a file its record of what was published names.
     async fn remove(&self, asked: proto::Remove) -> Answer {
         let (daemon, _busy) = self.changing()?;
-        // Held to the end, so a publish cannot record a file between the check and the
-        // deletion.
-        let record = if asked.delete_files {
-            let record = self.record.lock().await;
-            let shares = self
-                .library
-                .root(&asked.a)
-                .and_then(|root| keep::video_files(daemon.store(), &root))
-                .is_some_and(|(files, _)| record.names_any(&files));
-            if record.videos.contains_key(&asked.a) || shares {
-                return Err(refused(ErrorCode::Denied));
-            }
-            Some(record)
-        } else {
-            None
-        };
         let deleted = self
             .library
             .remove(&daemon, &asked.a, asked.delete_files)
             .await
             .map_err(|e| from_library("remove", &e))?;
-        drop(record);
         answer(&RemoveOk {
             deleted_bytes: deleted,
         })
@@ -841,12 +780,35 @@ impl Manager {
             Ok(Err(e)) => return Err(failed("publish", &e)),
             Err(e) => return Err(failed("publish", &e)),
         };
-        // Held from the copy to the record: a `remove` never deletes a file between.
-        let mut record = self.record.lock().await;
-        let store = daemon.store().clone();
         let dir = PathBuf::from(&asked.package);
+        let inspected = match tokio::task::spawn_blocking(move || package::inspect(&dir)).await {
+            Ok(Ok(inspected)) => inspected,
+            Ok(Err(ImportError::Refused(why))) => {
+                crate::status!("control: publish: {why}");
+                return Err(invalid("package"));
+            }
+            Ok(Err(ImportError::Store(e))) => return Err(failed("publish", &e)),
+            Err(e) => return Err(failed("publish", &e)),
+        };
+        let a = format!(
+            "{}:{}:{}",
+            nfx_proto::KIND_MANIFEST,
+            creator.public_key().to_hex(),
+            inspected.video()
+        );
+        if !self.library.has_room_for(&a) {
+            return Err(refused(ErrorCode::OverCap));
+        }
+        // Recorded before its files are copied in: a `remove` never deletes one of them from
+        // here on, and one running now ends first. Recorded for good, though this goes no
+        // further (the record only grows).
+        self.library
+            .record_published(&a, inspected.files())
+            .await
+            .map_err(|e| failed("publish", &e))?;
+        let store = daemon.store().clone();
         let imported =
-            match tokio::task::spawn_blocking(move || package::import(&dir, &store)).await {
+            match tokio::task::spawn_blocking(move || package::import(inspected, &store)).await {
                 Ok(Ok(imported)) => imported,
                 Ok(Err(ImportError::Refused(why))) => {
                     crate::status!("control: publish: {why}");
@@ -872,9 +834,8 @@ impl Manager {
                 return Err(forget(invalid("package")));
             }
         };
-        let a = manifest.a_tag();
-        if !self.library.has_room_for(&a) {
-            return Err(forget(refused(ErrorCode::OverCap)));
+        if manifest.a_tag() != a {
+            return Err(forget(failed("publish", &"signed for another address")));
         }
         let accepted = match daemon.relays().publish(&event).await {
             Ok(n) => n,
@@ -883,18 +844,9 @@ impl Manager {
                 return Err(forget(refused(ErrorCode::Unavailable)));
             }
         };
-        // Out: from here on its files are never deleted over the socket.
-        let files = keep::video_files(daemon.store(), &manifest.root_hex())
-            .map(|(files, _)| files)
-            .unwrap_or_default();
-        let mut updated = record.clone();
-        updated.videos.entry(a.clone()).or_default().extend(files);
-        updated
-            .save(&self.state.join(PUBLISHED_FILE))
-            .map_err(|e| failed("publish", &e))?;
-        *record = updated;
         // Out already: a refusal now (an `add` took the last place since the check above)
         // would say nothing was sent. The client hears `internal`; stderr says what is out.
+        // Its files stay, and stay recorded.
         if let Err(e) = self.library.keep_published(&daemon, &manifest).await {
             crate::status!("control: publish: {a} went out to {accepted} relays but is not kept");
             return Err(failed("publish", &e));
@@ -1413,34 +1365,6 @@ mod tests {
         assert_eq!(e, ErrorBody::about(ErrorCode::NotFound, "key"));
         assert!(lock(&m.attempts).running.is_none());
         m.shutdown().await;
-    }
-
-    #[test]
-    fn a_record_that_is_not_one_is_never_taken_for_an_empty_one() {
-        let dir = scratch("record");
-        let path = dir.join(PUBLISHED_FILE);
-        assert_eq!(Record::load(&path).unwrap(), Record::default());
-        let mut record = Record::default();
-        let file = "cd".repeat(32);
-        record
-            .videos
-            .insert("an address".into(), BTreeSet::from([file.clone()]));
-        record.save(&path).unwrap();
-        let read = Record::load(&path).unwrap();
-        assert_eq!(read, record);
-        assert!(read.names_any(&BTreeSet::from([file])));
-        assert!(!read.names_any(&BTreeSet::from(["ef".repeat(32)])));
-        for bad in [
-            &b"[{}]"[..],
-            b"[]",
-            b"{}x",
-            b"{\"videos\": [], \"x\": 1}",
-            b"null",
-        ] {
-            std::fs::write(&path, bad).unwrap();
-            let e = Record::load(&path).unwrap_err().to_string();
-            assert!(e.contains("not a record"), "{e}");
-        }
     }
 
     #[tokio::test]

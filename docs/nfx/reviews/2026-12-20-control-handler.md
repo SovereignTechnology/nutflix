@@ -1,7 +1,9 @@
 # Review: the control socket's handler and `run --control` (`df11432..` working tree, 2026-12-20)
 
 - **Scope:** the working tree on `nutflixd/135-control-handler`, on top of the library
-  (`df11432`), not yet committed.
+  (`df11432`), not yet committed. Updated after the library's review round 1 (`35fdb6e`)
+  was merged in: the handler's own published record gave way to the library's, and the
+  sections below say how it stands now.
   - `crates/nutflixd/src/control/handler.rs` (new): the node behind the socket, every
     method of `docs/nfx/control.md` §4.
   - `crates/nutflixd/src/control/settings.rs` (new): the settings file and what a relay
@@ -9,7 +11,8 @@
   - `crates/nutflixd/src/control/run.rs` (new) and `main.rs`: `nutflixd run --control`,
     `--control-allow-uid`, `--control-group`, `--control-allow-shutdown`; the process made
     non-dumpable.
-  - `crates/nutflixd/src/package.rs`: `import`, the copy of a package into the store.
+  - `crates/nutflixd/src/package.rs`: `inspect`, the checks of a package, and `import`,
+    its copy into the store.
   - `crates/nutflixd/src/library.rs`: `root`, `has_room_for`, `keep_published`.
   - `crates/nfx-node/src/relay_class.rs`, `lookup.rs` and `daemon.rs`: relays set over the
     socket reached at public addresses only.
@@ -38,14 +41,14 @@
   is still owed.
 - **Verdict:** no High.
   - Fixed in the working tree: two Medium and one Low.
-  - Left, with reasons: two Low and four Info.
+  - Left, with reasons: two Low and five Info.
 
 ## Findings
 
 | # | Finding | Severity | Resolution |
 |---|---|---|---|
 | H1 | **The lookup answerer reached a socket-set relay at any address.** `Daemon::start` made the NFX-17 answerer with `Answerer::start`, whose nostr-sdk client uses the default WebSocket transport. A relay set over the socket was checked on the node's main client only; the answerer, which connects to the same relays, resolved the name and connected wherever it pointed. A client could so make the node open a connection, and send a WebSocket upgrade, to `127.0.0.1` or the LAN, by naming a relay whose DNS answers with such an address. | Medium | **Fixed.** `Answerer::start_with` builds its client on the node's `RelayClasses` transport, and the daemon uses it whenever `public_relays` is set. Every client of the node's relays now goes through the same check. Test: `a_relay_set_over_the_socket_is_never_reached_at_a_private_address` (`tests/control.rs`): a TCP listener on loopback counts no connection from a started node, the answerer among its clients, and counts some once the same relay comes from the command line. |
-| H2 | **A publish that went out could be answered `over_cap`.** `publish` checks for a place in the library (`has_room_for`) before it sends; an `add` running beside it may take the last place before `keep_published`. Its `Full` then went out as `over_cap`, which `control.md` defines as refused before anything is sent: the client would tell its user nothing was published while the manifest was on the relays and in the record. | Medium | **Fixed.** A failure after the relays took the manifest answers `internal`; stderr says which address went out and why it is not kept. The record keeps it, so its files are still never deleted over the socket. No test: it needs an `add` to finish inside one `publish`, between two lines. |
+| H2 | **A publish that went out could be answered `over_cap`.** `publish` checks for a place in the library (`has_room_for`) before it sends; an `add` running beside it may take the last place before `keep_published`. Its `Full` then went out as `over_cap`, which `control.md` defines as refused before anything is sent: the client would tell its user nothing was published while the manifest was on the relays and in the record. | Medium | **Fixed.** A failure after the relays took the manifest answers `internal`; stderr says which address went out and why it is not kept. The library's record has held the address and its files since before the copy, so they are still never deleted over the socket. No test: it needs an `add` to finish inside one `publish`, between two lines. |
 | H3 | **A peer's relay URL went out as it came.** `routes` reports each peer's home relay URL, which the remote peer chooses, of any length. 100 long ones could take the reply past the frame limit, and the client would be told `internal` for that video's routes. | Low | **Fixed.** An address longer than `limit::URL` (255) is left out, never cut. No test: it needs an iroh peer with a crafted relay URL. |
 | H4 | **A relay set over the socket on an IPv6-only network.** `is_public` refuses NAT64 (`64:ff9b::/96`). Behind DNS64 a relay's name resolves to such addresses only, so a relay set over the socket is never reached there. | Low | **Left.** `is_public` is shared with the relay classifier, and judging NAT64 by its embedded IPv4 address is a separate decision. Such a network names its relays on the command line. |
 | H5 | **An iroh relay is checked at set and at start only.** iroh resolves and connects to it itself; a name that moves to a private address while the node runs is followed. | Low | **Left, stated in `control.md` §4.5.** The check at each start leaves out a relay whose name no longer resolves to public addresses only. Closing the gap needs iroh to take a resolver, which it does not. |
@@ -53,20 +56,28 @@
 | H7 | **A package file is read whole into memory.** `import` reads each file before it hashes and stores it: up to 256 MiB for one file, one `publish` at a time. | Info | **Left.** Bounded, and a client of the node's own uid can make it use more by other means. A file over 256 MiB is refused over the socket. |
 | H8 | **The list cursor's tag is a keyed hash, not a MAC.** It is SHA-256 of a per-run random key and the cursor's body, cut to 8 bytes. | Info | **Left.** Cut to 8 bytes the hash gives no state to extend, and a forged cursor gains nothing: it only says where a page of the client's own list starts. The tag is there so a cursor from another node or run is `invalid`, as §4.3 says. |
 | H9 | **`settings.set` refusals are not rate limited.** Only a call that wrote the settings counts toward the 10 s limit, so a client may send refused ones, each of which may make the node resolve up to 8 names (5 s each). | Info | **Left.** The `setting` lock makes them one at a time, and the rate check is now the first thing after it: within 10 s of a write nothing is resolved at all. |
+| H10 | **A publish that fails is recorded all the same.** The address and its files go into the library's record before the copy, and the record only grows: a package refused at the copy (a file that does not hash to its name), a manifest that cannot be made, or no relay leaves the address recorded, and its files are then never deleted over the socket. | Info | **Left.** Recording first is what keeps a `remove` from deleting a file between the copy and the record without a lock of the handler's. The cost falls on the creator's own address under a key this node holds; a terminal can still delete the files. |
 
 ## Checked and found sound
 
 ### A client of the node's own uid
 
-- **Every change goes through the library or the record, under their locks.** `remove`
-  with `delete_files` holds the published record's lock from its check to the deletion;
-  `publish` holds it from the copy to the record's write. A `remove` can never delete a file
-  between a `publish`'s copy and its record.
-- **A published video's files are never deleted over the socket.** `remove` with
-  `delete_files` is `denied` for an address in the record, and for any video whose hash
-  list shares a file with a recorded one (`Record::names_any`). The record is written after
-  a relay took the manifest and before the reply. A record that does not parse stops the
-  node at start; it is never taken for an empty one.
+- **Every change goes through the library, one at a time.** `add`, `pause`, `resume`,
+  `remove`, a `publish`'s record and its keep all hold the library's change lock for their
+  length. `publish` records the address and the files of the package's hash list
+  (`Library::record_published`) before `package::import` copies any of them, so a `remove`
+  either ended before the record (and the copy puts back what it deleted) or spares them.
+- **A published video's files are never deleted over the socket.** The library's `remove`
+  with `delete_files` is `denied` for an address in the record and for a video kept with
+  the reason `published`, and spares every file the record names whatever video it is of: a
+  video that shares files with a published one loses only its own. The handler adds no rule
+  of its own. A record that is not a JSON object of the right shape stops the node at start
+  (`Library::open`); it is never taken for an empty one (`[{}]` included).
+- **Keeping what was published follows the library's record order.** `keep_published`
+  records a video held at another revision paused first and lets go of that revision, then
+  starts the new one, and records it only once the node took it on; when it cannot be
+  recorded the node lets go of it again. Each step renews the video's lifecycle, and a
+  failed release is left in `unreleased` for a pause or a removal to finish.
 - **Settings are applied by a restart that cannot leave the node without settings.** The
   new file is written, the daemon stopped and started on it; if that start fails, the old
   file is written back and the daemon started on it. If that fails too, the node stops
@@ -115,8 +126,9 @@
   quote a relay; `list` caps `detail` at 200 characters, and the client treats it as
   hostile (§4.3).
 - **A slow relay holds what it holds.** An `add` waits at most 60 s, a `lookup` 10 s; a
-  slow `publish` holds the record's lock and the daemon for its length, and a stop cuts it
-  off after 10 s (`run::DRAIN`), so the server's drain is bounded.
+  slow `publish` holds the daemon for its length (the library's lock only while it records
+  and keeps), and a stop cuts it off after 10 s (`run::DRAIN`), so the server's drain is
+  bounded.
 
 ### Hostile manifest text
 
@@ -130,10 +142,11 @@
 
 ### Path handling in `publish`
 
-- **The package is opened once and read through its descriptor.** `package::import`
+- **The package is opened once and read through its descriptor.** `package::inspect`
   refuses a path that is not absolute, opens it `O_DIRECTORY | O_NOFOLLOW`, and checks
   that it belongs to the node's user and is not writable by group or other. Every later
-  open is relative to that descriptor or the `store` directory's, never by path.
+  open is relative to that descriptor or the `store` directory's, never by path; the
+  `store` directory `inspect` checked is held open for `import` to copy from.
 - **Every entry is checked before anything is read.** In the package and in its `store`,
   each entry must be a regular file or a directory of the node's user, never a symlink
   (`entries_are_plain`, at most 2^18 entries). A file is opened `O_NOFOLLOW | O_NONBLOCK`,
@@ -141,10 +154,11 @@
   size. Only `nfx.json` and names that are a sha256 are ever opened, so a key file or any
   other file in the directory is never read.
 - **What is kept is what the hash list says.** The hash list is checked against the root
-  and the video (`HashList::verify`); each file is stored by `put_verified`, which hashes
-  it, and a mismatch refuses the package. Every file the import added is taken out again
-  on any refusal after it (`forget`), and on a failed signature, a full library or no
-  relay.
+  and the video (`HashList::verify`), and a file over 256 MiB refused, before anything is
+  recorded; each file is stored by `put_verified`, which hashes it, and a mismatch refuses
+  the package. Every file the import added is taken out again on any refusal after it
+  (`forget`), and on a failed signature or no relay. A full library is refused before
+  anything is recorded or copied.
 - **Each refusal is `invalid`, field `package`.** Its reason goes to stderr only. Tests: a
   relative path, a missing directory, a symlinked `store`, a group-writable directory.
 

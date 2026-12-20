@@ -494,6 +494,16 @@ async fn a_package_is_published_over_the_socket_once_per_attempt() {
     let again: PublishOk = c.call(&publish(2, &package)).await.unwrap();
     assert_eq!(again.a, published.a);
     assert_eq!(c.list().await.videos.unwrap().len(), 1);
+    // Paused, then published again (a newer manifest, a second on): started again, then
+    // recorded no longer paused.
+    let _: Done = c.call(&Call::Pause(video(&published.a))).await.unwrap();
+    assert!(c.list().await.videos.unwrap()[0].paused);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let resumed: PublishOk = c.call(&publish(8, &package)).await.unwrap();
+    assert_eq!(resumed.a, published.a);
+    let v = &c.list().await.videos.unwrap()[0];
+    assert!(!v.paused, "{v:?}");
+    assert_eq!(v.reasons, [proto::Reason::Published]);
 
     // A package the node may not take as it is: named, and nothing more.
     let invalid = (ErrorCode::Invalid, Some("package".to_owned()));
