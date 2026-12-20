@@ -76,9 +76,9 @@ Capability keys:
 
 | Component | Pin | Notes |
 |---|---|---|
-| iroh / iroh-relay | **1.x** (1.2.0 at pinning, 2026-09-23) | the iroh 1.x wire; nothing pre-1.0 is conformant |
-| iroh-blobs | **0.103.x** (depends on iroh ^1) | its standard ALPN is the NFX blob wire; tickets are its `BlobTicket` string form, whose byte layout NFX-06 §2 states and `tickets.json` pins |
-| iroh-gossip | **0.101.x** (depends on iroh ^1) | carries `nfx/gossip/1` (NFX-06 §4) |
+| iroh / iroh-relay | **1.x** (1.2.0 at pinning, 2026-09-23; 1.5.0 since 2026-12-20) | the iroh 1.x wire; nothing pre-1.0 is conformant |
+| iroh-blobs | **0.105.x** (depends on iroh ^1; 0.103.x until 2026-12-20) | its standard ALPN (`/iroh-bytes/4`) is the NFX blob wire; tickets are its `BlobTicket` string form, whose byte layout NFX-06 §2 states and `tickets.json` pins |
+| iroh-gossip | **0.103.x** (depends on iroh ^1.4; 0.101.x until 2026-12-20) | carries `nfx/gossip/1` (NFX-06 §4) |
 | p2p-media-loader | **v4** (4.0.0 at pinning; upstream for the free mesh, a maintained v4 fork for the paid mesh) | NFX-10 §§1–3; its `computeInfoHash` defines the tracker infohash |
 | HyperDHT stack | the wire of hyperdht 6, @hyperswarm/secret-stream 6 and protomux 3 (6.34, 6.9.1 and 3.11 at pinning, 2026-10-21) | NFX-12 §8 (optional); the pin is the wire behaviour and its fixtures, not a package version |
 | Cashu protocol | NUT-00/02/03/06/07/08/11/12 | via CDK or cashu-ts; NUT-08 only for its blank outputs (NFX-09 `redeem`) |
@@ -86,6 +86,24 @@ Capability keys:
 
 The three iroh crates are one series: a bump of any of them is an NFX-11 edit only,
 made together.
+
+The 2026-12-20 bump (iroh 1.5, iroh-blobs 0.103.x → 0.105.x, iroh-gossip 0.101.x →
+0.103.x) keeps the wire, by a comparison of the two series' sources
+(`docs/nfx/reviews/2026-12-19-iroh-1-5-pre-push.md`):
+
+- The ALPNs are unchanged: `/iroh-bytes/4` for blobs, `nfx/gossip/1` for gossip.
+- iroh-blobs' protocol module is byte-identical between the two series. 0.105.x rejects,
+  on decoding, only range specs that are not in canonical form, and 0.103.x never encodes
+  one, so a request from either series is read by the other.
+- iroh-gossip keeps its framing and its message types. Its stream header gains a flag
+  byte, and each series reads the other's header.
+- The `BlobTicket` string form is unchanged: `tickets.json` decodes and re-encodes byte for
+  byte under 0.105.x.
+
+So the previous series is not a mismatched one in NFX-06 §5's sense. Nodes on it are
+expected to interoperate with the pinned series, although they are no longer the pinned
+series. This rests on the source comparison alone: no node of one series has yet been run
+against a node of the other. The pear helper moves to the same series.
 
 **Every network runs its own `iroh-relay`** from the pinned series (NFX-06 §1). The
 public relays run by iroh's developers stop serving pre-1.0 clients on 2026-09-30.
@@ -337,3 +355,7 @@ UTF-16 code units. `test-vectors/canon.json` pins the edge cases.
   `file-channel*.json` and `mesh-signal.json`'s `video_rooms`, join §7 with their generator.
 - 2026-12-08 — §7's file channel rows and `video_rooms` are no longer pending: the vectors and
   `filechan.py` came with the reference implementation. No kind, constant or schema changes.
+- 2026-12-20 (nutflix #101) — §4: the iroh series moves together. iroh and iroh-relay stay
+  1.x (1.5.0 now), iroh-blobs goes from 0.103.x to 0.105.x and iroh-gossip from 0.101.x to
+  0.103.x. The wire is unchanged (§4 says why), and so are the ALPNs, kinds, constants,
+  schemas and vectors.

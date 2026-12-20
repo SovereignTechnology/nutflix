@@ -84,7 +84,8 @@ Each crate's sources were taken from crates.io, checked against the index checks
 
 - No run against a released node binary or against pear's helper; compatibility rests on the
   diffs above and on this branch's own tests (two nodes of the new versions).
-- NFX-11 §4 pins iroh-blobs to 0.103.x and iroh-gossip to 0.101.x and says the three iroh
-  crates move together as one NFX-11 edit. This branch moves past both pins without that edit.
+- NFX-11 §4 pinned iroh-blobs to 0.103.x and iroh-gossip to 0.101.x, and moves the three
+  iroh crates together as one NFX-11 edit. The maintainer decided (2026-12-20) that this branch
+  makes that edit: §4 now names 0.105.x and 0.103.x, with the comparison above as its reason.
 - An existing `blobs.db` (nfxd's `--state`) written by 0.103 opening under 0.105, which adds a
   run record to the store's metadata, is not tested: every test here starts from an empty store.
