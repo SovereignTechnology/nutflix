@@ -285,15 +285,23 @@ struct Published {
 
 impl Published {
     /// Read `path`; absent, nothing is published. A file that is not a record is an error:
-    /// taken for an empty one, it would let a published video's files be deleted.
+    /// taken for an empty one, it would let a published video's files be deleted. A record is
+    /// a JSON object: serde would take one from an array too (`[{}]`, an empty one).
     fn load(path: &std::path::Path) -> io::Result<Self> {
+        let not_one = |why: &dyn std::fmt::Display| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{PUBLISHED_FILE} is not a record of published videos: {why}"),
+            )
+        };
         match std::fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("{PUBLISHED_FILE} is not a record of published videos: {e}"),
-                )
-            }),
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(value @ serde_json::Value::Object(_)) => {
+                    serde_json::from_value(value).map_err(|e| not_one(&e))
+                }
+                Ok(_) => Err(not_one(&"not a JSON object")),
+                Err(e) => Err(not_one(&e)),
+            },
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e),
         }
@@ -1259,10 +1267,21 @@ mod tests {
             );
             assert!(inner.published.videos.contains_key(&a));
         }
-        let bad: [&[u8]; 3] = [b"[]", br#"{"videos":{},"more":1}"#, b"{ not json"];
+        let bad: [&[u8]; 7] = [
+            b"[]",
+            b"[{}]",
+            b"null",
+            b"{}x",
+            br#"{"videos":{},"more":1}"#,
+            br#"{"videos":[]}"#,
+            b"{ not json",
+        ];
         for bad in bad {
             fs::write(dir.join(PUBLISHED_FILE), bad).unwrap();
-            assert!(Library::open(&path, 10).is_err());
+            let Err(e) = Library::open(&path, 10) else {
+                panic!("taken for a record");
+            };
+            assert!(e.to_string().contains("not a record"), "{e}");
         }
         let _ = fs::remove_dir_all(&dir);
     }
