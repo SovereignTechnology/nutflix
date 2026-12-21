@@ -27,11 +27,13 @@
 //!   seeded, and no play keeps it again; whenever the list is written, each entry keeps why it
 //!   is kept and whether it is paused. A file that library's record of what this node
 //!   published names (`published.json`, control.md §4.8) is never deleted here, by the sweep
-//!   at the start or by anything else, and while that record is there but cannot be read,
-//!   nothing is deleted at all. An entry kept for `published` is added to that record, as the
-//!   library adds one, before it leaves `kept.json` (a removal) or makes way for another
-//!   revision (a play kept): its files stay once it has gone. When the record cannot be
-//!   written, the entry stays as it is.
+//!   at the start or by anything else. While that record is there but cannot be read, or the
+//!   hash list of a video this node published (one the record marks with files unknown, or an
+//!   entry kept for `published`) cannot be read, nothing is deleted at all. An entry kept for
+//!   `published` is added to that record, as the library adds one, before it leaves
+//!   `kept.json` (a removal) or makes way for another revision (a play kept): its files stay
+//!   once it has gone. When the record cannot be written, or the entry's hash list cannot be
+//!   read (so which files are its is not known), the entry stays as it is.
 //! - **History**: what was watched, when, and where playback was, in `history.json` (at most
 //!   [`keep::MAX_HISTORY`] videos), shown with each one's kept and seeding state. Removing a
 //!   video from it deletes this computer's copy too, but never the files of a video this node
@@ -221,10 +223,11 @@ struct Play {
 const UNREADABLE: &str = "the list of kept videos (kept.json) cannot be read, so nothing is \
                           kept, let go or deleted until it can be";
 
-/// Why nothing is deleted while `published.json` is there but cannot be read
-/// ([`published_files`]).
-const UNREADABLE_PUBLISHED: &str = "the record of what this node published (published.json) \
-                                    cannot be read, so nothing is deleted until it can be";
+/// Why nothing is deleted while `published.json` is there but cannot be read, or names a
+/// video whose hash list cannot be read ([`published_files`]).
+const UNREADABLE_PUBLISHED: &str = "which files the record of what this node published \
+                                    (published.json) protects is not known, so nothing is \
+                                    deleted until it is";
 
 /// Why a video paused in a node's library that wrote `kept.json` ([`to_start`]) is not kept.
 const PAUSED: &str = "it was paused in a nutflixd library, so it is neither fetched nor \
@@ -693,10 +696,12 @@ fn to_start(kept: &[KeptVideo]) -> impl Iterator<Item = &KeptVideo> {
 /// The files the record of what this node published names (`published.json` beside
 /// `kept.json` in `dir`, control.md §4.8), read as a nutflixd library reads it: they are never
 /// deleted here, whatever video they are of, since that copy may be the only one. Absent:
-/// none. There but unreadable, or no record: an error ([`UNREADABLE_PUBLISHED`]), and nothing
-/// may be deleted.
-fn published_files(dir: &Path) -> Result<BTreeSet<String>, String> {
-    nutflixd::library::published_files(&dir.join("kept.json"))
+/// none. With them, the files of each entry of `kept` kept for `published`. There but
+/// unreadable, or no record, or while a video it marks with files unknown, or an entry of
+/// `kept` kept for `published`, has a hash list that cannot be read in `store`: an error
+/// ([`UNREADABLE_PUBLISHED`]), and nothing may be deleted.
+fn published_files(dir: &Path, kept: &Kept, store: &FsStore) -> Result<BTreeSet<String>, String> {
+    nutflixd::library::published_files(&dir.join("kept.json"), kept, store)
         .map_err(|e| format!("{UNREADABLE_PUBLISHED}: {e}"))
 }
 
@@ -704,7 +709,8 @@ fn published_files(dir: &Path) -> Result<BTreeSet<String>, String> {
 /// kept for `published`, its files are added to `published.json` first, as a nutflixd library
 /// adds them (control.md §4.8), so that they stay once it has gone ([`published_files`]).
 /// Written but perhaps not for good ([`keep::renamed`]), it is done. When it cannot be written,
-/// or the record there cannot be read, an error: the caller then changes nothing.
+/// the record there cannot be read, or its hash list cannot be read here (it is gone, or
+/// damaged, so which files are its is not known), an error: the caller then changes nothing.
 fn record_if_published(store: &FsStore, dir: &Path, v: &KeptVideo) -> std::io::Result<()> {
     if v.files_deletable() {
         return Ok(());
@@ -721,24 +727,24 @@ fn record_if_published(store: &FsStore, dir: &Path, v: &KeptVideo) -> std::io::R
 /// Delete every file in the store that no kept video uses, but those `published.json` names
 /// ([`published_files`]): what plays left behind when the app stopped before they ended
 /// ([`keep::sweep`]). How many went. Nothing while `kept.json` cannot be read, and nothing,
-/// an error, while `published.json` is there and cannot be read.
+/// an error, while which files `published.json` protects is not known ([`published_files`]).
 fn sweep_store(lib: &Library, store: &FsStore, dir: &Path) -> Result<usize, String> {
     let Some(kept) = &lib.kept else {
         return Ok(0);
     };
-    let published = published_files(dir)?;
+    let published = published_files(dir, kept, store)?;
     keep::sweep_sparing(store, &kept.roots(), &published).map_err(|e| e.to_string())
 }
 
 /// Delete the files of the video `root` but those a kept video or the one playing uses,
 /// whatever its address (two addresses may share a hash list), and those `published.json`
 /// names ([`published_files`]). Nothing while `kept.json` cannot be read; nothing, an error,
-/// while `published.json` is there and cannot be read.
+/// while which files `published.json` protects is not known.
 fn delete_unowned(lib: &Library, store: &FsStore, dir: &Path, root: &str) -> Result<(), String> {
-    if lib.kept.is_none() {
+    let Some(kept) = &lib.kept else {
         return Ok(());
-    }
-    let published = published_files(dir)?;
+    };
+    let published = published_files(dir, kept, store)?;
     keep::delete_video_sparing(store, root, &lib.protected_roots(), &published)
         .map(drop)
         .map_err(|e| format!("its files could not all be deleted: {e}"))
@@ -839,8 +845,9 @@ enum Decision {
 /// makes way for this one, its job stopped first whether this one is kept whole or in part;
 /// so do the least recently watched, when the cap needs room. One kept for `published` is
 /// added to `published.json` before anything changes, so that its files stay
-/// ([`record_if_published`]); when it cannot be, this one is not kept. Until the notice about
-/// sharing is answered, nothing is decided ([`Decision::Later`]).
+/// ([`record_if_published`]); when it cannot be (the record cannot be written, or that
+/// revision's hash list cannot be read, so which files are its is not known), this one is not
+/// kept. Until the notice about sharing is answered, nothing is decided ([`Decision::Later`]).
 async fn keep_playing(
     lib: &mut Library,
     daemon: Option<&Daemon>,
@@ -987,8 +994,9 @@ async fn keep_playing(
 /// the history keeps the video until every one is gone, so that removing it again finishes.
 /// A watch of it begun before this records nothing. A video kept for `published` is added to
 /// `published.json` before anything changes ([`record_if_published`]): it leaves the list and
-/// the history, and its files stay (they may be the only copy). When it cannot be, nothing
-/// changes, and the error says why.
+/// the history, and its files stay (they may be the only copy). When it cannot be (the record
+/// cannot be written, or its hash list cannot be read, so which files are its is not known),
+/// nothing changes, and the error says why.
 async fn remove_video(
     lib: &mut Library,
     daemon: Option<&Daemon>,
@@ -2608,7 +2616,8 @@ mod tests {
         assert!(on_disk.get(&replaced).is_some_and(|v| v.root == new));
         assert!(!on_disk.contains(&removed) && lib.history.get(&removed).is_none());
         assert!(lib.pending.is_empty());
-        let recorded = nutflixd::library::published_files(&dir.join("kept.json")).unwrap();
+        let recorded =
+            nutflixd::library::published_files(&dir.join("kept.json"), &on_disk, &store).unwrap();
         for f in [&old, &old_seg, &gone, &gone_seg] {
             assert!(recorded.contains(f), "{f} recorded");
         }
@@ -2616,6 +2625,127 @@ mod tests {
         // The sweep at the next start leaves them too.
         assert_eq!(sweep_store(&lib, &store, &dir), Ok(0));
         assert!(whole(&[&old, &gone, &new]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An entry kept for `published` whose hash list is gone, its segment still here: which
+    /// files are its is not known. A newer revision a play keeps does not take its place, a
+    /// removal does not take it out, and the sweep at the start deletes nothing; each says why,
+    /// and nothing changes. Once the hash list is back, the newer revision takes its place, and
+    /// the old one's files stay, recorded, through the sweep.
+    #[tokio::test]
+    async fn a_published_entry_whose_hash_list_cannot_be_read_stays_as_it_is() {
+        let dir = tmp("published-no-list");
+        let store = FsStore::open(dir.join("store")).unwrap();
+        let (old, old_seg) = small_video(&store, "old");
+        let (new, seg) = two_renditions(&store);
+        let left = put(&store, b"what a play left");
+        let a = format!("38504:{}:nfx:testnet:1:video-own", "a".repeat(64));
+        let mut lib = library(&dir);
+        lib.commit_kept(&dir, |k| {
+            k.insert(KeptVideo {
+                reasons: keep::Reasons::of(keep::Reason::Published),
+                ..kept_video(&a, &old)
+            });
+        })
+        .unwrap();
+        lib.history.record(&a, "t", 1);
+        // Kept in part, so that no node is needed.
+        for _ in 0..keep::BUDGET_VIDEOS {
+            lib.budget.spend(super::unix_now(), 1);
+        }
+        let served = BTreeSet::from([seg]);
+        let list = std::fs::read(store.dir().join(&old)).unwrap();
+        std::fs::remove_file(store.dir().join(&old)).unwrap();
+        let saved = std::fs::read(dir.join("kept.json")).unwrap();
+
+        lib.play = playing(&a, &new);
+        let decision = keep_playing(&mut lib, None, &sharing(), &store, &dir, &served).await;
+        let Decision::Not(why) = &decision else {
+            panic!("{decision:?}");
+        };
+        assert!(
+            why.contains("stays kept") && why.contains("not known"),
+            "{why}"
+        );
+        let e = remove_video(&mut lib, None, &store, &dir, &a)
+            .await
+            .unwrap_err();
+        assert!(
+            e.contains("nothing was removed") && e.contains("not known"),
+            "{e}"
+        );
+        let e = sweep_store(&lib, &store, &dir).unwrap_err();
+        assert!(e.starts_with(UNREADABLE_PUBLISHED), "{e}");
+        assert_eq!(std::fs::read(dir.join("kept.json")).unwrap(), saved);
+        assert!(!dir.join("published.json").exists());
+        assert!(lib.history.get(&a).is_some());
+        assert!(lib.removals.is_empty() && lib.pending.is_empty());
+        assert!(store.dir().join(&old_seg).exists() && store.dir().join(&left).exists());
+
+        // Its hash list back: the newer revision takes its place, and the old one's files stay.
+        assert_eq!(put(&store, &list), old);
+        assert_eq!(
+            keep_playing(&mut lib, None, &sharing(), &store, &dir, &served).await,
+            Decision::Partly
+        );
+        assert!(
+            Kept::load(&dir.join("kept.json"))
+                .unwrap()
+                .get(&a)
+                .is_some_and(|v| v.root == new)
+        );
+        assert_eq!(sweep_store(&lib, &store, &dir), Ok(1));
+        assert!(keep::is_whole(&store, &old) && keep::is_whole(&store, &new));
+        assert!(!store.dir().join(&left).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A video this node published, its hash list damaged and its segment still here, removed
+    /// from a nutflixd library without its files: the record names its root and marks its files
+    /// unknown. The sweep at the viewer's next start then deletes nothing, and says why. Once
+    /// the hash list is back, the sweep spares the video's files and deletes what nothing names.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_published_video_removed_with_its_files_unknown_stops_the_start_sweep() {
+        let dir = tmp("published-unknown-sweep");
+        let store = FsStore::open(dir.join("store")).unwrap();
+        let (root, seg) = small_video(&store, "own");
+        let a = format!("38504:{}:nfx:testnet:1:video-own", "a".repeat(64));
+        let path = dir.join("kept.json");
+        let mut kept = Kept::default();
+        kept.insert(KeptVideo {
+            reasons: keep::Reasons::of(keep::Reason::Published),
+            ..kept_video(&a, &root)
+        });
+        kept.save(&path).unwrap();
+        let list = std::fs::read(store.dir().join(&root)).unwrap();
+        std::fs::write(store.dir().join(&root), b"not the list it names").unwrap();
+
+        // The node's library removes it, its files staying.
+        let node = Daemon::start(Config {
+            store: dir.join("store"),
+            no_portmapper: true,
+            ..Config::default()
+        })
+        .await
+        .unwrap();
+        let node_library = NodeLibrary::open(&path, u64::MAX).unwrap();
+        assert_eq!(node_library.remove(&node, &a, false).await.unwrap(), 0);
+        node.shutdown().await;
+        let left = put(&store, b"what a play left");
+
+        // The viewer starts on the same directory: its sweep deletes nothing.
+        let lib = library(&dir);
+        assert!(!lib.kept.as_ref().unwrap().contains(&a));
+        let e = sweep_store(&lib, &store, &dir).unwrap_err();
+        assert!(e.starts_with(UNREADABLE_PUBLISHED), "{e}");
+        assert!(store.dir().join(&seg).exists() && store.dir().join(&left).exists());
+
+        // Its hash list back: the sweep spares the video and deletes what nothing names.
+        std::fs::write(store.dir().join(&root), &list).unwrap();
+        assert_eq!(sweep_store(&lib, &store, &dir), Ok(1));
+        assert!(keep::is_whole(&store, &root));
+        assert!(!store.dir().join(&left).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

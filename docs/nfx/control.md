@@ -388,11 +388,12 @@ neither fetches nor seeds a paused video and no play of it keeps it again, it ma
 only with videos kept for `watched` alone, and it keeps both fields whenever it writes the
 list. It also reads the record of what the node published (`published.json`, §4.8) and
 never deletes a file the record names: not in the sweep of the store at its start, nor when
-a play ends or a video is removed. While the record is there but cannot be read, it deletes
-nothing at all, and says so on stderr. Before an entry kept for `published` leaves the list
-(a removal) or makes way for another revision (a play kept), it adds that entry to the
-record, as `remove` does (§4.8); when the record cannot be written, the entry stays as it
-is, and nothing of it is deleted. **Known limit:** a viewer built before them reads
+a play ends or a video is removed. While the record is there but cannot be read, or the
+files of a video the node published are not known (§4.8), it deletes nothing at all, and
+says so on stderr. Before an entry kept for `published` leaves the list (a removal) or makes
+way for another revision (a play kept), it adds that entry to the record, as `remove` does
+(§4.8); when the record cannot be written, or the entry's hash list cannot be read, the entry
+stays as it is, and nothing of it is deleted. **Known limit:** a viewer built before them reads
 the list but knows neither field, nor the record. It starts a paused video, and it drops
 `reasons` and `paused` from every entry it writes back, which then reads as watched and not
 paused. At its start (with relays set) it deletes every file in the store that no entry of
@@ -429,6 +430,15 @@ names) before anything else of a `remove` without its files: once it has left th
 library, the record keeps that protection. When the record cannot be written, the reply is
 `internal` and nothing changed. A desktop viewer built from this tree, started on the
 library's directory, never deletes a file the record names either (§4.7).
+
+Which files a video has is known only from its hash list. When the hash list of a video kept
+for `published` cannot be read (it is gone, or damaged), a `remove` without its files still
+goes ahead: the record names its root and marks its files unknown. While a video so marked,
+or one still kept for `published`, has a hash list that cannot be read, no file is deleted:
+`delete_files` answers `internal` and nothing changes, and the viewer deletes nothing either.
+Once that hash list is back in the store (publishing the package again puts it there), its
+files are spared like any other published file. Each change reads the record from disk, so
+what a viewer added since stays; no lock spans the two processes.
 
 ### 4.9 `keys` and `publish.status` (read), `key.create` and `publish` (change)
 

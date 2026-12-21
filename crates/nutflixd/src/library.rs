@@ -50,6 +50,18 @@
 //! entry and adding it again does not lift that. A viewer that shares the directory records
 //! such an entry the same way ([`record_published_entry`]) before one leaves its list.
 //!
+//! Which files such a video has is known only from its hash list. When that list cannot be
+//! read as the video leaves `kept.json` (it is gone, or damaged), the record names its root
+//! and marks the root's files unknown. While a root so marked, or a video still kept for
+//! `published`, has no hash list that can be read here, no file is deleted at all, by a
+//! removal here or by a viewer ([`published_files`]). Once its hash list is back in the store
+//! (publishing the package again puts it there), its files are spared like any other. A
+//! viewer does not let such an entry go: it refuses ([`record_published_entry`]).
+//!
+//! The record is read from disk for each change that uses it, since a viewer may have added
+//! to it since the library was opened. Nothing locks it across processes: an entry another
+//! process writes between that read and the write here is lost.
+//!
 //! One change runs at a time (add, pause, resume, remove, and a record of what was published),
 //! held across the daemon's work for it, so a slow add holds up a pause by as long as its
 //! timeout at most, and a removal never deletes a file recorded published while it ran. A list
@@ -237,8 +249,8 @@ pub struct LookupPage {
     pub incomplete: bool,
 }
 
-/// The library: `kept.json`, the record of what this node published, and what is known of
-/// each video while the node runs.
+/// The library: `kept.json`, the record of what this node published (read from disk when a
+/// change uses it), and what is known of each video while the node runs.
 pub struct Library {
     path: PathBuf,
     /// [`PUBLISHED_FILE`], beside `path`.
@@ -266,7 +278,6 @@ struct Inner {
     /// no more ([`Daemon::release_leftovers`]), so it never ends a watch of the video begun
     /// since; a removal releases the video again.
     unreleased: BTreeMap<String, String>,
-    published: Published,
     /// The videos the node's command line names (`seed`, `fetch` or `pull`), as the last
     /// [`Library::configure`] found them: the command line's, which no change here touches.
     commanded: BTreeSet<String>,
@@ -335,6 +346,11 @@ struct Due {
 #[serde(deny_unknown_fields)]
 struct Published {
     videos: BTreeMap<String, BTreeSet<String>>,
+    /// The roots of videos recorded while their hash list could not be read, whose other files
+    /// are not known. Each root is named in `videos` too, and its files are read from its hash
+    /// list whenever the record is used ([`Published::files`]). Written only when not empty.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    files_unknown: BTreeSet<String>,
 }
 
 impl Published {
@@ -361,9 +377,32 @@ impl Published {
         }
     }
 
-    /// Every file the record names.
-    fn files(&self) -> BTreeSet<String> {
-        self.videos.values().flatten().cloned().collect()
+    /// Every file this node published, as far as the record and the kept videos `list` say:
+    /// those the record names, and those named by the hash list in `store` of each root whose
+    /// files the record marks unknown and of each video in `list` kept for `published`. An
+    /// error while one of those hash lists cannot be read in `store` (it is gone, or damaged):
+    /// which files were published is not known then, and nothing may be deleted on the
+    /// strength of this. A video kept for `published` counts here because being kept spares
+    /// only the files its hash list names ([`keep::delete_video`]): with that list gone, the
+    /// rest of its files would not be spared.
+    fn files(&self, list: &Kept, store: &FsStore) -> io::Result<BTreeSet<String>> {
+        let kept_published = list
+            .videos()
+            .iter()
+            .filter(|v| !v.files_deletable())
+            .map(|v| &v.root);
+        let mut all: BTreeSet<String> = self.videos.values().flatten().cloned().collect();
+        for root in self.files_unknown.iter().chain(kept_published) {
+            let (files, _) = keep::video_files(store, root).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "a video this node published has a hash list that cannot be read here, so \
+                     which files are its is not known",
+                )
+            })?;
+            all.extend(files);
+        }
+        Ok(all)
     }
 
     /// The record with `files` added to what it names of `a`; `None` when it names them all
@@ -381,6 +420,23 @@ impl Published {
         Some(next)
     }
 
+    /// The record with `root` added to what it names of `a`, and `root`'s files marked
+    /// unknown; `None` when it holds both already.
+    fn adding_unknown(&self, a: &str, root: &str) -> Option<Self> {
+        if self.files_unknown.contains(root)
+            && self.videos.get(a).is_some_and(|named| named.contains(root))
+        {
+            return None;
+        }
+        let mut next = self.clone();
+        next.videos
+            .entry(a.to_owned())
+            .or_default()
+            .insert(root.to_owned());
+        next.files_unknown.insert(root.to_owned());
+        Some(next)
+    }
+
     /// Write it to `path`, whole and atomically ([`keep::write_atomic`]).
     fn write(&self, path: &std::path::Path) -> io::Result<()> {
         let bytes = serde_json::to_vec_pretty(self).map_err(io::Error::from)?;
@@ -389,37 +445,53 @@ impl Published {
 }
 
 /// The files the record of what was published names for the kept video `v`: those its hash
-/// list in `store` names, the list included, or its root alone when the list is not here.
-fn entry_files(store: &FsStore, v: &KeptVideo) -> BTreeSet<String> {
-    keep::video_files(store, &v.root)
-        .map_or_else(|| BTreeSet::from([v.root.clone()]), |(files, _)| files)
+/// list in `store` names, the list included. `None` when that list cannot be read there (it
+/// is gone, or damaged): which files are its is not known.
+fn entry_files(store: &FsStore, v: &KeptVideo) -> Option<BTreeSet<String>> {
+    keep::video_files(store, &v.root).map(|(files, _)| files)
 }
 
-/// Every file the record of what a node published names ([`PUBLISHED_FILE`], beside the
-/// library's `kept.json` at `kept`), read as [`Library::open`] reads it: absent, none; an
-/// error when it is there and is not a record. For a viewer that shares the library's
-/// directory (control.md §4.7): it never deletes a file this names, and nothing at all while
-/// this is an error, which is never taken for an empty record.
-pub fn published_files(kept: &std::path::Path) -> io::Result<BTreeSet<String>> {
-    Published::load(&kept.with_file_name(PUBLISHED_FILE)).map(|p| p.files())
+/// Every file a node published: those the record of what it published names
+/// ([`PUBLISHED_FILE`], beside the library's `kept.json` at `kept`, read as [`Library::open`]
+/// reads it; absent, none), and those named by the hash list in `store` of each video whose
+/// files the record marks unknown, and of each video in `list` (the kept videos) kept for
+/// `published`. An error when the record is there and is not one, or while one of those hash
+/// lists cannot be read in `store`. For a viewer that shares the library's directory
+/// (control.md §4.7): it never deletes a file this names, and nothing at all while this is an
+/// error, which is never taken for an empty record.
+pub fn published_files(
+    kept: &std::path::Path,
+    list: &Kept,
+    store: &FsStore,
+) -> io::Result<BTreeSet<String>> {
+    Published::load(&kept.with_file_name(PUBLISHED_FILE))?.files(list, store)
 }
 
 /// Add the kept video `v` to the record of what a node published ([`PUBLISHED_FILE`], beside
 /// the library's `kept.json` at `kept`), as [`Library::remove`] adds one kept for `published`:
-/// its address, and the files its hash list in `store` names, or its root alone when the list
-/// is not here. Nothing is taken out of the record. For a viewer that shares the library's
-/// directory (control.md §4.7), before an entry kept for `published` leaves `kept.json` or
-/// makes way for another revision: once written, the record keeps its files from being
-/// deleted. Written before this returns, unless the record names them all already. An error
-/// when the record there is not one ([`published_files`]) or cannot be written: nothing
-/// changed then, unless [`keep::renamed`] says the new record is in place.
+/// its address, and the files its hash list in `store` names. Nothing is taken out of the
+/// record. For a viewer that shares the library's directory (control.md §4.7), before an entry
+/// kept for `published` leaves `kept.json` or makes way for another revision: once written,
+/// the record keeps its files from being deleted. Written before this returns, unless the
+/// record names them all already. An error, with nothing written, when that hash list cannot
+/// be read in `store` (it is gone, or damaged): which files are its is not known, and the
+/// viewer keeps the entry. (A removal in the library records its root instead, and no file is
+/// deleted while its hash list stays unreadable: [`published_files`].) An error too when the
+/// record there is not one ([`published_files`]) or cannot be written: nothing changed then,
+/// unless [`keep::renamed`] says the new record is in place.
 pub fn record_published_entry(
     kept: &std::path::Path,
     store: &FsStore,
     v: &KeptVideo,
 ) -> io::Result<()> {
+    let files = entry_files(store, v).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "its hash list cannot be read here, so which files are its is not known",
+        )
+    })?;
     let path = kept.with_file_name(PUBLISHED_FILE);
-    match Published::load(&path)?.adding(&v.a, entry_files(store, v)) {
+    match Published::load(&path)?.adding(&v.a, files) {
         Some(next) => next.write(&path),
         None => Ok(()),
     }
@@ -431,12 +503,13 @@ impl Library {
     /// an empty one, which would let go of what it names ([`Kept::load`]).
     ///
     /// The record of what this node published is read from [`PUBLISHED_FILE`] beside `path`
-    /// (absent: nothing published), and an error too when it is there and is not one.
+    /// (absent: nothing published), and an error too when it is there and is not one. Each
+    /// change that uses it reads it again.
     pub fn open(path: impl Into<PathBuf>, cap: u64) -> io::Result<Self> {
         let path = path.into();
         let published_path = path.with_file_name(PUBLISHED_FILE);
         let kept = Kept::load(&path)?;
-        let published = Published::load(&published_path)?;
+        Published::load(&published_path)?;
         Ok(Self {
             path,
             published_path,
@@ -448,7 +521,6 @@ impl Library {
                 epochs: BTreeMap::new(),
                 epoch: 0,
                 unreleased: BTreeMap::new(),
-                published,
                 commanded: BTreeSet::new(),
                 #[cfg(test)]
                 fail_commit_after: None,
@@ -805,10 +877,19 @@ impl Library {
     /// nothing changes either.
     ///
     /// A video kept for the reason `published` is recorded published first
-    /// ([`Library::record_published`]: its address, and the files its hash list names, or its
-    /// root alone when that is not here), before anything else changes: its files stay
-    /// protected once it has left `kept.json`, and when that record cannot be written the
-    /// error says so and the entry stays as it was.
+    /// ([`Library::record_published`]: its address, and the files its hash list names), before
+    /// anything else changes: its files stay protected once it has left `kept.json`, and when
+    /// that record cannot be written the error says so and the entry stays as it was. When its
+    /// hash list cannot be read (it is gone, or damaged), which files are its is not known: its
+    /// root is recorded with its files marked unknown, and from then on no file is deleted, by
+    /// a removal here or by a viewer, until that hash list can be read again
+    /// ([`published_files`]).
+    ///
+    /// With `delete_files`, the record is read from disk before anything changes, since a
+    /// viewer may have added to it. When it cannot be read, or the files of a video this node
+    /// published are not known (it marks them so, or a video kept for `published` has a hash
+    /// list that cannot be read), the error says so ([`LibraryError::Io`]) and nothing
+    /// changes ([`published_files`]).
     ///
     /// Until it has left `kept.json` it can be removed again to finish what failed, and it
     /// stays paused meanwhile, so that a removal cut short never starts it again at the next
@@ -825,16 +906,32 @@ impl Library {
             let inner = self.lock();
             let v = inner.kept.get(a).cloned().ok_or(LibraryError::NotFound)?;
             inner.changeable(a)?;
-            if delete_files && (!v.files_deletable() || inner.published.videos.contains_key(a)) {
-                return Err(LibraryError::Denied);
-            }
             v
         };
-        if !v.files_deletable() {
-            // The reason leaves with the entry; the record of what was published stays.
-            self.publish(a, entry_files(daemon.store(), &v))?;
-        }
-        let spare = {
+        let spare = if delete_files {
+            if !v.files_deletable() {
+                return Err(LibraryError::Denied);
+            }
+            // Read now, before anything changes: a viewer may have added to it.
+            let published = Published::load(&self.published_path)?;
+            if published.videos.contains_key(a) {
+                return Err(LibraryError::Denied);
+            }
+            let list = self.lock().kept.clone();
+            published.files(&list, daemon.store())?
+        } else {
+            if !v.files_deletable() {
+                // The reason leaves with the entry; the record of what was published stays.
+                // With its hash list unreadable, its root alone, its files marked unknown.
+                let store = daemon.store();
+                self.publish(|p| match entry_files(store, &v) {
+                    Some(files) => p.adding(a, files),
+                    None => p.adding_unknown(a, &v.root),
+                })?;
+            }
+            BTreeSet::new()
+        };
+        {
             let mut inner = self.lock();
             if !v.paused {
                 self.commit(&mut inner, |k| {
@@ -847,8 +944,7 @@ impl Library {
                 }
             }
             inner.renew(a);
-            inner.published.files()
-        };
+        }
         if let Err(e) = daemon.release(a, &v.root).await {
             self.lock().unreleased.insert(a.to_owned(), v.root.clone());
             return Err(e.into());
@@ -881,10 +977,11 @@ impl Library {
     /// Record that this node published the video `a`, whose hash list and the files it names
     /// are `files` (from the package, so that it can be recorded before they are copied into
     /// the store): from then on a removal never deletes them, nor `a`'s files whatever its
-    /// revision ([`Library::remove`]). Added to what the record holds of `a` already; nothing
-    /// takes anything out of it. Written to [`PUBLISHED_FILE`] before this returns; when it
-    /// cannot be, nothing changed. An address or a file name (64 lowercase hex) refused:
-    /// [`LibraryError::Invalid`] naming `a` or `files`.
+    /// revision ([`Library::remove`]). Added to the record as it is on disk now, so what a
+    /// viewer added since the library was opened stays; nothing takes anything out of it.
+    /// Written to [`PUBLISHED_FILE`] before this returns; when the record cannot be read or
+    /// written, nothing changed ([`LibraryError::Io`]). An address or a file name (64
+    /// lowercase hex) refused: [`LibraryError::Invalid`] naming `a` or `files`.
     pub async fn record_published(
         &self,
         a: &str,
@@ -896,24 +993,28 @@ impl Library {
             return Err(LibraryError::Invalid("files"));
         }
         let _ops = self.ops.lock().await;
-        self.publish(a, files).map_err(LibraryError::Io)
+        self.publish(|p| p.adding(a, files))
+            .map_err(LibraryError::Io)
     }
 
-    /// [`Library::record_published`] of `files`, under the change lock its caller holds:
-    /// written to [`PUBLISHED_FILE`] before this returns, unless the record names them all for
-    /// `a` already. When it cannot be written, nothing changed.
-    fn publish(&self, a: &str, files: BTreeSet<String>) -> io::Result<()> {
-        let mut inner = self.lock();
-        let Some(next) = inner.published.adding(a, files) else {
+    /// Add to the record of what was published, under the change lock its caller holds: the
+    /// record is read from [`PUBLISHED_FILE`] now (a viewer sharing the directory may have
+    /// added to it since the library was opened), `change` adds to it, and it is written back
+    /// before this returns, unless `change` has nothing to add (`None`). When it cannot be read
+    /// or written, nothing changed. Nothing locks the file across processes: an entry another
+    /// process writes between this read and this write is lost.
+    fn publish(&self, change: impl FnOnce(&Published) -> Option<Published>) -> io::Result<()> {
+        let Some(next) = change(&Published::load(&self.published_path)?) else {
             return Ok(());
         };
         match next.write(&self.published_path) {
-            Ok(()) => {}
-            Err(e) if keep::renamed(&e) => crate::status!("nutflixd: {PUBLISHED_FILE}: {e}"),
-            Err(e) => return Err(e),
+            Ok(()) => Ok(()),
+            Err(e) if keep::renamed(&e) => {
+                crate::status!("nutflixd: {PUBLISHED_FILE}: {e}");
+                Ok(())
+            }
+            Err(e) => Err(e),
         }
-        inner.published = next;
-        Ok(())
     }
 
     /// A snapshot of the library, newest first ([`Listed::key`]), with what the videos hold and
@@ -1482,22 +1583,21 @@ mod tests {
             .unwrap();
         assert!(!path.exists(), "the library's own file is not written");
 
-        let again = Library::open(&path, 10).unwrap();
-        {
-            let inner = again.lock();
-            assert_eq!(
-                inner.published.files(),
-                BTreeSet::from([file(1), file(2), file(3)])
-            );
-            assert!(inner.published.videos.contains_key(&a));
-        }
-        let bad: [&[u8]; 7] = [
+        Library::open(&path, 10).unwrap();
+        let read = Published::load(&dir.join(PUBLISHED_FILE)).unwrap();
+        assert_eq!(
+            read.videos.get(&a),
+            Some(&BTreeSet::from([file(1), file(2), file(3)]))
+        );
+        assert!(read.files_unknown.is_empty());
+        let bad: [&[u8]; 8] = [
             b"[]",
             b"[{}]",
             b"null",
             b"{}x",
             br#"{"videos":{},"more":1}"#,
             br#"{"videos":[]}"#,
+            br#"{"videos":{},"files_unknown":{}}"#,
             b"{ not json",
         ];
         for bad in bad {
@@ -1511,9 +1611,10 @@ mod tests {
     }
 
     /// A viewer that shares the library's directory records an entry kept for `published` as a
-    /// removal here does: the files its hash list names, or its root alone when the list is not
-    /// here, added to what the record holds, and read back by a library opened there. A record
-    /// that is not one, or that cannot be written, is an error, and nothing is written.
+    /// removal here does: the files its hash list names, added to what the record holds, and
+    /// read back by a library opened there. One whose hash list cannot be read here (gone, or
+    /// damaged) is an error, and nothing is written: which files are its is not known. A record
+    /// that is not one, or that cannot be written, is an error too, and nothing is written.
     #[test]
     fn a_viewer_records_a_published_entry_as_a_removal_does() {
         let dir = tmp("published-entry");
@@ -1544,17 +1645,30 @@ mod tests {
             ..entry(a, root, 1, 1)
         };
         record_published_entry(&path, &store, &own(&a, &root)).unwrap();
-        record_published_entry(&path, &store, &own(&b, &absent)).unwrap();
-        let all = BTreeSet::from([root.clone(), segment.clone(), absent]);
-        assert_eq!(published_files(&path).unwrap(), all);
         let written = fs::read(dir.join(PUBLISHED_FILE)).unwrap();
+        // Its hash list gone, or damaged: an error, and nothing is written.
+        let damaged = "d".repeat(64);
+        fs::write(store.dir().join(&damaged), b"not the list it names").unwrap();
+        for root in [&absent, &damaged] {
+            let e = record_published_entry(&path, &store, &own(&b, root)).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
+            assert_eq!(fs::read(dir.join(PUBLISHED_FILE)).unwrap(), written);
+        }
+        let all = BTreeSet::from([root.clone(), segment.clone()]);
+        assert_eq!(
+            published_files(&path, &Kept::default(), &store).unwrap(),
+            all
+        );
         record_published_entry(&path, &store, &own(&a, &root)).unwrap();
         assert_eq!(fs::read(dir.join(PUBLISHED_FILE)).unwrap(), written);
         assert!(!path.exists(), "the list is not written");
-        let library = Library::open(&path, 10).unwrap();
+        Library::open(&path, 10).unwrap();
         assert_eq!(
-            library.lock().published.videos.get(&a),
-            Some(&BTreeSet::from([root.clone(), segment]))
+            Published::load(&dir.join(PUBLISHED_FILE))
+                .unwrap()
+                .videos
+                .get(&a),
+            Some(&all)
         );
 
         // Not a record: an error, and the file stays as it was.
@@ -1679,14 +1793,11 @@ mod tests {
         fs::remove_dir(&path).unwrap();
         fs::rename(&aside, &path).unwrap();
         let again = Library::open(&path, 10).unwrap();
-        {
-            let inner = again.lock();
-            assert!(inner.kept.contains(&a), "still listed");
-            assert_eq!(
-                inner.published.videos.get(&a),
-                Some(&BTreeSet::from([root.clone(), segment.clone()]))
-            );
-        }
+        assert!(again.lock().kept.contains(&a), "still listed");
+        assert_eq!(
+            Published::load(&published).unwrap().videos.get(&a),
+            Some(&BTreeSet::from([root.clone(), segment.clone()]))
+        );
 
         // Removed, then added again, for another reason: its files stay.
         assert_eq!(again.remove(&daemon, &a, false).await.unwrap(), 0);
@@ -1698,6 +1809,164 @@ mod tests {
         let e = added.remove(&daemon, &a, true).await.unwrap_err();
         assert!(matches!(e, LibraryError::Denied), "{e}");
         assert!(daemon.store().has(&segment) && daemon.store().has(&root));
+        daemon.shutdown().await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The rendered hash list of the video `id`, naming `segments`.
+    fn list_naming(id: &str, segments: &[&String]) -> Vec<u8> {
+        HashList {
+            v: 1,
+            video: format!("nfx:testnet:1:{id}"),
+            files: segments
+                .iter()
+                .enumerate()
+                .map(|(n, sha)| FileEntry {
+                    name: format!("s{n}.m4s"),
+                    role: Role::Segment,
+                    sha256: (*sha).clone(),
+                    size: 1,
+                    dur_ms: None,
+                })
+                .collect(),
+            renditions: vec![],
+        }
+        .render()
+    }
+
+    /// A video kept for `published` whose hash list is gone (a segment of it still here): which
+    /// files are its is not known. While it is kept, and once it is removed without its files
+    /// (the record then names its root and marks its files unknown), a removal with files
+    /// changes nothing and says why, and a viewer deletes nothing either ([`published_files`]).
+    /// Once the hash list is back, its files are spared as any published file is, and the
+    /// removal goes ahead.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_published_video_whose_files_are_not_known_stops_every_deletion() {
+        let dir = tmp("published-unknown");
+        let path = dir.join("kept.json");
+        let daemon = node(&dir).await;
+        let store = daemon.store();
+        let creator = Keys::generate().public_key().to_hex();
+        let (own, other) = (
+            address(&creator, "own-video-1"),
+            address(&creator, "other-1"),
+        );
+        let shared = store.put(b"a shared segment").unwrap();
+        let mine = store.put(b"its own segment").unwrap();
+        let own_list = list_naming("own-video-1", &[&shared]);
+        let own_root = store.put(&own_list).unwrap();
+        let other_root = store
+            .put(&list_naming("other-1", &[&shared, &mine]))
+            .unwrap();
+        let mut kept = Kept::default();
+        kept.insert(KeptVideo {
+            reasons: Reasons::of(Reason::Published),
+            ..entry(&own, &own_root, 1, 1)
+        });
+        kept.insert(entry(&other, &other_root, 1, 2));
+        kept.save(&path).unwrap();
+        let library = Library::open(&path, 10).unwrap();
+        fs::remove_file(store.dir().join(&own_root)).unwrap();
+        // A removal with files changes nothing, and says why.
+        let refused = async || {
+            let before = fs::read(&path).unwrap();
+            let e = library.remove(&daemon, &other, true).await.unwrap_err();
+            assert!(matches!(e, LibraryError::Io(_)), "{e}");
+            assert_eq!(e.code(), ErrorCode::Internal);
+            assert_eq!(fs::read(&path).unwrap(), before, "nothing changed");
+            assert!([&shared, &mine, &other_root].iter().all(|f| store.has(f)));
+            let e = published_files(&path, &Kept::load(&path).unwrap(), store).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
+        };
+
+        // Still kept, its hash list gone.
+        refused().await;
+
+        // Removed without its files: its root alone, files unknown.
+        assert_eq!(library.remove(&daemon, &own, false).await.unwrap(), 0);
+        let record = Published::load(&dir.join(PUBLISHED_FILE)).unwrap();
+        let root_alone = BTreeSet::from([own_root.clone()]);
+        assert_eq!(record.videos.get(&own), Some(&root_alone));
+        assert_eq!(record.files_unknown, root_alone);
+        assert!(!Kept::load(&path).unwrap().contains(&own));
+        refused().await;
+
+        // Its hash list back: its files are spared, and the removal goes ahead.
+        assert_eq!(store.put(&own_list).unwrap(), own_root);
+        assert_eq!(
+            published_files(&path, &Kept::load(&path).unwrap(), store).unwrap(),
+            BTreeSet::from([own_root.clone(), shared.clone()])
+        );
+        assert!(library.remove(&daemon, &other, true).await.unwrap() > 0);
+        assert!(store.has(&shared) && store.has(&own_root), "spared");
+        assert!(!store.has(&mine) && !store.has(&other_root));
+        daemon.shutdown().await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The record is read from disk for each change that uses it. What a viewer recorded after
+    /// the library was opened stays when the publish code records more here; a removal with
+    /// files of a video the viewer recorded is refused; and a removal of another video spares
+    /// the files the viewer recorded.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_a_viewer_recorded_after_the_library_opened_stays() {
+        let dir = tmp("published-fresh");
+        let path = dir.join("kept.json");
+        let daemon = node(&dir).await;
+        let store = daemon.store();
+        let creator = Keys::generate().public_key().to_hex();
+        let a = |id: &str| address(&creator, id);
+        let (own, theirs, added, watched) = (
+            a("own-video-9"),
+            a("theirs-video-1"),
+            a("added-video-1"),
+            a("watched-video-1"),
+        );
+        let shared = store.put(b"a shared segment").unwrap();
+        let mine = store.put(b"its own segment").unwrap();
+        let theirs_root = store
+            .put(&list_naming("theirs-video-1", &[&shared]))
+            .unwrap();
+        let added_root = store.put(&list_naming("added-video-1", &[])).unwrap();
+        let watched_root = store
+            .put(&list_naming("watched-video-1", &[&shared, &mine]))
+            .unwrap();
+        let mut kept = Kept::default();
+        kept.insert(entry(&added, &added_root, 1, 1));
+        kept.insert(entry(&watched, &watched_root, 1, 2));
+        kept.save(&path).unwrap();
+        let library = Library::open(&path, 10).unwrap();
+
+        // A viewer records two videos; then the publish code records one here.
+        let published = |a: &str, root: &str| KeptVideo {
+            reasons: Reasons::of(Reason::Published),
+            ..entry(a, root, 1, 1)
+        };
+        record_published_entry(&path, store, &published(&theirs, &theirs_root)).unwrap();
+        record_published_entry(&path, store, &published(&added, &added_root)).unwrap();
+        let file = format!("{:064x}", 7);
+        library
+            .record_published(&own, [file.clone()])
+            .await
+            .unwrap();
+        let record = Published::load(&dir.join(PUBLISHED_FILE)).unwrap();
+        assert_eq!(
+            record.videos.get(&theirs),
+            Some(&BTreeSet::from([theirs_root.clone(), shared.clone()]))
+        );
+        assert_eq!(
+            record.videos.get(&added),
+            Some(&BTreeSet::from([added_root.clone()]))
+        );
+        assert_eq!(record.videos.get(&own), Some(&BTreeSet::from([file])));
+
+        // Refused for a video the viewer recorded; another's removal spares what it recorded.
+        let e = library.remove(&daemon, &added, true).await.unwrap_err();
+        assert!(matches!(e, LibraryError::Denied), "{e}");
+        assert!(library.remove(&daemon, &watched, true).await.unwrap() > 0);
+        assert!(store.has(&shared) && store.has(&theirs_root), "spared");
+        assert!(!store.has(&mine) && !store.has(&watched_root));
+        assert!(store.has(&added_root));
         daemon.shutdown().await;
         let _ = fs::remove_dir_all(&dir);
     }
