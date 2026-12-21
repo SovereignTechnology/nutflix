@@ -331,7 +331,9 @@ The node asks its relays for that creator's manifests in that namespace, verifie
   do not show. That is so when the read stops at 1000, and also when a relay sent as many
   of the creator's manifest events as the node asked it for, counting those that fail
   verification: a relay's limit counts them too, so it may hold more it did not send. A
-  deletion is read once per address, so deletions never crowd out the manifests left.
+  deletion is read once per address, so deletions never crowd out the manifests left. A
+  video shows at the newest revision the node read, the last one read included: never at
+  one it read a newer revision of.
 - Only an npub is accepted: `npub1` and 58 characters of the bech32 alphabet, lowercase.
   Hex is refused: a pasted secret key would pass for a public key and go out to relays as
   a filter. An nsec is refused as one. Anything else: `invalid`, field `npub`.
@@ -344,9 +346,14 @@ All take `{"a": "<address>"}`.
 - `add` resolves the video, fetches its hash list and playlists, checks its size (every
   rendition) against the cap before any segment is fetched, fetches it, and seeds it, with
   the reason `downloaded`. The reply comes once the fetch has begun and gives the video's
-  state then: `{"state": "fetching"}`. The library records it only then: one the node
-  cannot record it lets go of again, and answers `internal`, waiting for that no longer than
-  the add's own wait. Already held with that reason:
+  state then: `{"state": "fetching"}`. The library records it twice: paused once it fits
+  the cap, before the node takes it on, and resumed once the fetch has begun. When the first
+  record cannot be written, nothing starts: `internal`. When the second cannot, the node
+  lets go of the video again, waiting for that no longer than the add's own wait, and the
+  reply is `internal`; the video stays in the library, paused, as after a `pause`: `resume`
+  starts it, `remove` takes it out, `pause` (after a restart, `remove`) finishes letting go
+  of what the node could not, and a restart does not start it. So nothing the node takes on
+  is ever left without a record the library can act on. Already held with that reason:
   `conflict`; held for another reason, it gains this one. Over the cap, or 100 videos held
   already: `over_cap`; nothing is evicted to make room. No relay has its manifest:
   `not_found`. No seeder served its hash list within the node's wait: `unavailable`.
@@ -363,6 +370,17 @@ All take `{"a": "<address>"}`.
   line's, and the library changes nothing of it: `add` answers `pinned`, and so do `pause`,
   `resume` and `remove` of one the library holds. The library never stops a job the command
   line runs, nor deletes the files it serves.
+
+The library's `kept.json` is the desktop viewer's list (NFX-18) with two more fields per
+video: `reasons`, written when they are not `watched` alone, and `paused`, written when
+true. A viewer built from this tree, started on a library's directory, honors both: it
+neither fetches nor seeds a paused video and no play of it keeps it again, it makes room
+only with videos kept for `watched` alone, and it keeps both fields whenever it writes the
+list. **Known limit:** a viewer built before them reads the list but does not know either
+field. It starts a paused video, and it drops `reasons` and `paused` from every entry it
+writes back, which then reads as watched and not paused. The list carries no version an
+older build checks, so it cannot be made to refuse the file without changing its format.
+Run no older viewer on a library's directory.
 
 ### 4.8 `remove` (destructive)
 

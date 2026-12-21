@@ -22,7 +22,10 @@
 //!   that serves nothing, never the one beacons name (NFX-18 §4: nutflixd's `keep_on_request`
 //!   does that). Kept videos share a disk cap (20 GiB unless set): the least recently
 //!   watched make room, never the one playing. A play that ends before the minute keeps
-//!   nothing: its files go when the next play starts, or at the next start.
+//!   nothing: its files go when the next play starts, or at the next start. A video paused in
+//!   a nutflixd library that wrote this `kept.json` (control.md §4.7) is neither fetched nor
+//!   seeded, and no play keeps it again; whenever the list is written, each entry keeps why it
+//!   is kept and whether it is paused.
 //! - **History**: what was watched, when, and where playback was, in `history.json` (at most
 //!   [`keep::MAX_HISTORY`] videos), shown with each one's kept and seeding state. Removing a
 //!   video from it deletes this computer's copy too. It never leaves this computer.
@@ -211,6 +214,10 @@ struct Play {
 const UNREADABLE: &str = "the list of kept videos (kept.json) cannot be read, so nothing is \
                           kept, let go or deleted until it can be";
 
+/// Why a video paused in a node's library that wrote `kept.json` ([`to_start`]) is not kept.
+const PAUSED: &str = "it was paused in a nutflixd library, so it is neither fetched nor \
+                      seeded here";
+
 /// What is kept and what was watched.
 struct Library {
     /// `kept.json`, or `None` while it cannot be read: it may name videos whose files are
@@ -334,9 +341,10 @@ impl AppState {
         FsStore::open(self.store_dir()).map_err(|e| e.to_string())
     }
 
-    /// A node for `settings`. While kept videos are seeded, each that is not `partial` is
+    /// A node for `settings`. While kept videos are seeded, each one [`to_start`] names is
     /// bound to its revision and renditions, and fetched first where the store lacks some of
-    /// it (the app closed while it was). The roots it seeds.
+    /// it (the app closed while it was). The roots it seeds: a paused video's tags are dropped
+    /// ([`AppState::settle`]), as a node's library drops them when it pauses one.
     async fn start(
         &self,
         settings: &Settings,
@@ -347,10 +355,7 @@ impl AppState {
         let (mut fetch, mut revisions, mut renditions) =
             (Vec::new(), BTreeMap::new(), BTreeMap::new());
         if settings.seeding() {
-            for v in kept
-                .iter()
-                .filter(|v| !v.partial && nfx_proto::beacon::parse_a_tag(&v.a).is_ok())
-            {
+            for v in to_start(kept) {
                 fetch.push(v.a.clone());
                 revisions.insert(v.a.clone(), v.root.clone());
                 if let Some(ids) = &v.renditions {
@@ -664,6 +669,15 @@ fn unix_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// The kept videos a node takes up when it starts with seeding on: each with an address,
+/// neither kept in part (it is not whole) nor paused. A video is paused by its user in a
+/// node's library (`nutflixd::library`), which may have written this `kept.json`: it is
+/// neither fetched nor seeded here either, and stays paused.
+fn to_start(kept: &[KeptVideo]) -> impl Iterator<Item = &KeptVideo> {
+    kept.iter()
+        .filter(|v| !v.partial && !v.paused && nfx_proto::beacon::parse_a_tag(&v.a).is_ok())
+}
+
 /// Delete the files of the video `root` but those a kept video or the one playing uses,
 /// whatever its address (two addresses may share a hash list). Nothing while `kept.json`
 /// cannot be read.
@@ -780,6 +794,16 @@ async fn keep_playing(
     let Some(play) = lib.play.clone() else {
         return Decision::Later;
     };
+    // Paused by its user in a node's library ([`to_start`]): nothing of it is kept, fetched or
+    // seeded, at any revision, and its entry stays as it is, paused.
+    if lib
+        .kept
+        .as_ref()
+        .and_then(|k| k.get(&play.a))
+        .is_some_and(|v| v.paused)
+    {
+        return Decision::Not(PAUSED.into());
+    }
     let before = lib.kept_at(&play.a, &play.root).cloned();
     if before.as_ref().is_some_and(|v| !v.partial) {
         return Decision::Kept;
@@ -1326,6 +1350,9 @@ fn keep_state(
             None => "not kept".into(),
         };
     };
+    if kept.paused {
+        return format!("kept; {PAUSED}");
+    }
     if kept.partial {
         return "kept as far as it played; the rest is not fetched and it is not seeded (a \
                 later minute of play may finish it)"
@@ -1713,9 +1740,9 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{
-        DEFAULT_CAP_GIB, Decision, Library, Play, SETTINGS_VERSION, Settings, SettingsForm,
+        DEFAULT_CAP_GIB, Decision, Library, PAUSED, Play, SETTINGS_VERSION, Settings, SettingsForm,
         UNREADABLE, checked, drop_video, end_play, history_items, keep_playing, keep_state,
-        load_settings, remove_video, served_file,
+        load_settings, remove_video, served_file, to_start,
     };
     use nutflixd::daemon::VideoState;
     use nutflixd::keep::{self, FsStore, History, Kept, KeptVideo};
@@ -2284,6 +2311,70 @@ mod tests {
             .await
             .unwrap();
         assert!(!store.dir().join(&root).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A video paused in a nutflixd library that wrote `kept.json` is not started, a minute of
+    /// it played keeps nothing (here a newer revision, kept in part with the budget spent,
+    /// would have taken its place), and a rewrite of the list keeps its reasons and its pause.
+    #[tokio::test]
+    async fn a_video_paused_in_a_library_is_neither_started_nor_kept_again() {
+        let dir = tmp("paused");
+        let store = FsStore::open(dir.join("store")).unwrap();
+        let (root, seg) = two_renditions(&store);
+        let (old, _) = small_video(&store, "old");
+        let a = |id: &str| format!("38504:{}:nfx:testnet:1:{id}", "a".repeat(64));
+        let (paused, on, part, fresh) = (
+            a("video-paused"),
+            a("video-on"),
+            a("video-part"),
+            a("video-fresh"),
+        );
+        let downloaded = keep::Reasons::of(keep::Reason::Downloaded);
+        let mut lib = library(&dir);
+        lib.commit_kept(&dir, |k| {
+            k.insert(KeptVideo {
+                paused: true,
+                reasons: downloaded.clone(),
+                ..kept_video(&paused, &old)
+            });
+            k.insert(kept_video(&on, &old));
+            k.insert(KeptVideo {
+                partial: true,
+                ..kept_video(&part, &old)
+            });
+        })
+        .unwrap();
+        let started: Vec<&str> = to_start(lib.kept.as_ref().unwrap().videos())
+            .map(|v| v.a.as_str())
+            .collect();
+        assert_eq!(started, [on.as_str()]);
+        let entry = lib.kept.as_ref().unwrap().get(&paused).cloned();
+        assert_eq!(
+            keep_state(entry.as_ref(), &sharing(), None, None),
+            format!("kept; {PAUSED}")
+        );
+
+        for _ in 0..keep::BUDGET_VIDEOS {
+            lib.budget.spend(super::unix_now(), 1);
+        }
+        let served = BTreeSet::from([seg]);
+        lib.play = playing(&paused, &root);
+        assert_eq!(
+            keep_playing(&mut lib, None, &sharing(), &store, &dir, &served).await,
+            Decision::Not(PAUSED.into())
+        );
+        // Another video kept in part rewrites the list: the paused one stays as it was.
+        lib.play = playing(&fresh, &root);
+        assert_eq!(
+            keep_playing(&mut lib, None, &sharing(), &store, &dir, &served).await,
+            Decision::Partly
+        );
+        let saved = Kept::load(&dir.join("kept.json")).unwrap();
+        let v = saved.get(&paused).unwrap();
+        assert!(v.paused && v.root == old, "{v:?}");
+        assert_eq!(v.reasons, downloaded);
+        assert!(saved.get(&fresh).is_some_and(|v| v.partial && !v.paused));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -402,12 +402,16 @@ impl Relays {
 
     /// [`Relays::manifests`], read through the bounded reader ([`Relays::matching`]), for a
     /// query whose answer has no bound of its own: every video of one creator (`authors`
-    /// alone). At most `cap` manifest events that pass NFX-02 and the query are read, whatever
-    /// a relay sends, so at most `cap` revisions come back. A revision no newer than one read
-    /// before at its address is not counted, so a relay that keeps every revision of a video
-    /// does not use up the read with them. Each relay is asked for one more than `cap` (a
-    /// NIP-01 `limit`), and its limit counts every event of the query it sends, one that fails
-    /// NFX-02 or an older revision too. When the read stops at `cap`, or a relay sent that many
+    /// alone). At most `cap` manifest events that pass NFX-02 and the query are taken, whatever
+    /// a relay sends, so at most `cap` revisions come back; one more is read, to know whether
+    /// there is more. A revision no newer than one read before at its address is not counted,
+    /// so a relay that keeps every revision of a video does not use up the read with them.
+    /// Every event read is ranked, that extra one too, before the read is cut to `cap`: a
+    /// newer revision it brings of an address read before replaces the older one, so a
+    /// revision the read knows to be superseded never comes back, and an address only it
+    /// names is left out. Each relay is asked for one more than `cap` (a NIP-01 `limit`), and
+    /// its limit counts every event of the query it sends, one that fails NFX-02 or an older
+    /// revision too. When the read stops at `cap`, or a relay sent that many
     /// of the query's events signed by their authors (it may hold more it did not send), the
     /// answer says so ([`ManifestsRead::incomplete`]). Then the deletions of what was read,
     /// asked for [`DELETION_ADDRS_PER_REQ`] addresses at a time: a deletion is read only when
@@ -438,7 +442,7 @@ impl Relays {
             e.kind == KIND_MANIFEST
                 && (query.authors.is_empty() || query.authors.contains(&e.pubkey))
         };
-        let mut events = self
+        let events = self
             .matching(filter, timeout, over, |e| {
                 let m = Manifest::from_event(e);
                 if sent.len() < over && asked(e) && (m.is_ok() || e.verify().is_ok()) {
@@ -462,8 +466,19 @@ impl Relays {
             .await?;
         // A relay that sent as many as it was asked for may hold more it did not send.
         let incomplete = events.len() > cap || sent.len() >= over;
-        events.truncate(cap);
-        let current = newest_admitted(events, query, horizon);
+        // The addresses of the first `cap` events: those the answer may hold. The one past
+        // the cap is ranked all the same, so that a newer revision it brings of one of them
+        // replaces the older one: what was read before it is never returned as current.
+        let within: BTreeSet<String> = events
+            .iter()
+            .take(cap)
+            .filter_map(|e| Manifest::from_event(e).ok())
+            .map(|m| m.a_tag())
+            .collect();
+        let current: Vec<Verified<Manifest>> = newest_admitted(events, query, horizon)
+            .into_iter()
+            .filter(|m| within.contains(&m.a_tag()))
+            .collect();
         let mut manifests = Vec::with_capacity(current.len());
         for chunk in current.chunks(DELETION_ADDRS_PER_REQ) {
             let named: Vec<&Manifest> = chunk.iter().map(|m| &**m).collect();

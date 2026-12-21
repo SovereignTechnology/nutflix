@@ -4003,7 +4003,7 @@ fn received(daemon: &Daemon, root: &str) -> u64 {
 }
 
 /// A video added by address: refused whole when the cap has no room for it (its hash list and
-/// playlists fetched to size it, no segment, nothing recorded); let go of when it cannot be
+/// playlists fetched to size it, no segment, nothing recorded); never taken on when it cannot be
 /// recorded; then recorded, fetched and seeded; paused, its files kept; resumed with no fetch
 /// (and let go of again, still paused, when that cannot be recorded); and removed with its
 /// files, finishing a deletion cut short.
@@ -4042,13 +4042,13 @@ async fn an_added_video_is_fetched_seeded_paused_resumed_and_removed() {
     assert!(library.list(&viewer).videos.is_empty());
     assert!(!viewer.state().contains_key(&a), "nothing runs");
 
-    // Taken on by the node but not recorded (a directory stands where `kept.json` goes): let
-    // go of, and a second add starts afresh.
+    // Not recorded (a directory stands where `kept.json` goes): the node never takes it on,
+    // and a second add starts afresh.
     library.set_cap(u64::MAX);
     std::fs::create_dir(&path).unwrap();
     let unrecorded = library.add(&viewer, &a, WAIT).await.unwrap_err();
     assert!(matches!(unrecorded, LibraryError::Io(_)), "{unrecorded}");
-    assert!(!viewer.state().contains_key(&a), "let go of");
+    assert!(!viewer.state().contains_key(&a), "nothing runs");
     assert!(viewer.held_roots().is_empty());
     assert!(library.list(&viewer).videos.is_empty());
     std::fs::remove_dir(&path).unwrap();

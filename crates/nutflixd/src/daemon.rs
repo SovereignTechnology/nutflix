@@ -445,6 +445,11 @@ struct Life {
     /// it, and left ending it to them: the last add or seed in it to fail ends it, if it holds
     /// nothing by then ([`Daemon::abandon`]).
     abandoned: bool,
+    /// A watch's admission admitted a revision of it ([`Daemon::watch`]), recorded before that
+    /// admission stops being under way, whether or not the watch's caller still waits: as a
+    /// watch that played, it holds the life against an add or a seed that fails
+    /// ([`Daemon::abandon`]), so what it admitted stays admitted until a release or shutdown.
+    admitted: bool,
 }
 
 /// A kept video's job.
@@ -471,6 +476,7 @@ impl Lives {
                 kept: None,
                 under_way: 0,
                 abandoned: false,
+                admitted: false,
             }
         });
         Some(life.generation)
@@ -2531,7 +2537,8 @@ impl Daemon {
     /// [`Daemon::keep`] says so; otherwise it is only served here and never announced. Returns
     /// the manifest once the origin holds it and its swarms are admitted, or an error after
     /// `timeout`; an admission under way then goes on, its deletions checked, until
-    /// [`Daemon::shutdown`] (or a [`Daemon::release`] withdraws what it admitted), and leaves the
+    /// [`Daemon::shutdown`] (or a [`Daemon::release`] withdraws what it admitted; an add or a seed
+    /// of the video that fails, before or after it is admitted, does not), and leaves the
     /// video's state as it would have (a plain watch's video served). An error too when the
     /// revision it resolved turns out withdrawn by a deletion by the time it is admitted (NFX-02
     /// §6): nothing of it is served. Once shutdown has started, nothing more is admitted. Watching
@@ -2700,10 +2707,15 @@ impl Daemon {
                 };
                 {
                     let mut lives = lives.lock().unwrap_or_else(PoisonError::into_inner);
-                    if lives.current(&a, generation).is_some() {
+                    if let Some(life) = lives.current(&a, generation) {
                         match admission {
                             Admission::Withdrawn => shared.deleted_while_fetching(&a),
                             Admission::Admitted => {
+                                // The life holds what was admitted before this admission stops
+                                // being under way (`deciding`, below): an add or seed that fails
+                                // after it never finds the life empty, whether this caller still
+                                // waits to commit or gave up.
+                                life.admitted = true;
                                 let first = plain
                                     && handled
                                         .lock()
@@ -3546,7 +3558,8 @@ impl Daemon {
 
     /// An add or a seed in `a`'s life `generation` failed, and is no longer under way in it:
     /// what [`Daemon::add`] or [`Daemon::seed`] began and could not start ends, if it holds
-    /// nothing (no kept job, no watch of it played) and nothing else is under way in it. The
+    /// nothing (no kept job, no watch of it played, and no watch's admission admitted it, though
+    /// that watch's caller gave up: [`Life::admitted`]) and nothing else is under way in it. The
     /// add or seed that `began` the life ends it; one that finds another watch, add or seed
     /// still under way leaves ending it to them ([`Life::abandoned`]), and the last add or seed
     /// in it to fail ends it then. A watch ends no life: one that was the last under way leaves
@@ -3566,7 +3579,7 @@ impl Daemon {
         let ended = {
             let mut lives = self.lives.lock().unwrap_or_else(PoisonError::into_inner);
             let empty = lives.current(a, generation).is_some_and(|life| {
-                let holds = life.kept.is_some() || life.watched.is_some();
+                let holds = life.kept.is_some() || life.watched.is_some() || life.admitted;
                 if holds || !(began || life.abandoned) {
                     return false;
                 }
@@ -4851,5 +4864,80 @@ mod tests {
         until("what they began let go of", || s.daemon.state().is_empty()).await;
         s.relays.shutdown().await;
         s.daemon.shutdown().await;
+    }
+
+    /// A watch whose caller gave up while its admission waited for its turn, in a life two adds
+    /// are under way in: the add that began the life fails, then the other one, before the
+    /// watch's admission is done (`after` false: the admission is under way then) or after it
+    /// (`after` true: the admission holds the life then). Either way what the watch admitted
+    /// stays admitted, and the life with it, until a release ends both.
+    async fn failed_adds_leave_what_a_watch_admits(name: &str, after: bool) {
+        let s = Served::start(name, unix_now() - 40).await;
+        let _dir = Scratch(s.dir.clone());
+        let (a, root) = (s.m.a_tag(), s.m.root_hex());
+        let life = || {
+            let lives = s.daemon.lives.lock().unwrap();
+            lives
+                .videos
+                .get(&a)
+                .map(|l| (l.under_way, l.admitted, l.abandoned))
+        };
+        let open = || s.open("720p") && s.open("360p");
+        let (generation, began, first) = s.daemon.begin_keeping(&a).unwrap();
+        assert!(began);
+        let (_, joined, second) = s.daemon.begin_keeping(&a).unwrap();
+        assert!(!joined);
+        let turn = s.daemon.shared.web.hold_turn().await;
+        let gave_up = s.daemon.watch(&a, Duration::from_secs(5)).await;
+        assert!(gave_up.is_err(), "{gave_up:?}");
+        assert!(!open(), "not admitted yet");
+
+        // The add that began the life fails while the other add and the admission are under way.
+        drop(first);
+        s.daemon.abandon(&a, generation, true, None).await;
+        assert_eq!(life(), Some((2, false, true)));
+        if after {
+            drop(turn);
+            until("admitted", open).await;
+            until("the admission no longer under way", || {
+                life() == Some((1, true, true))
+            })
+            .await;
+            drop(second);
+            s.daemon.abandon(&a, generation, false, None).await;
+        } else {
+            drop(second);
+            s.daemon.abandon(&a, generation, false, None).await;
+            assert_eq!(life(), Some((1, false, true)), "the admission is under way");
+            drop(turn);
+            until("admitted", open).await;
+        }
+        until("the admission no longer under way", || {
+            life() == Some((0, true, true))
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(life(), Some((0, true, true)), "the life goes on");
+        assert!(open(), "what the watch admitted stays admitted");
+        assert!(s.daemon.held_roots().contains(&root));
+
+        s.daemon.release(&a, &root).await.unwrap();
+        assert_eq!(life(), None);
+        until("a release withdrew it", || {
+            !s.open("720p") && !s.open("360p")
+        })
+        .await;
+        s.relays.shutdown().await;
+        s.daemon.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn adds_that_fail_before_a_watch_is_admitted_leave_what_it_admits() {
+        failed_adds_leave_what_a_watch_admits("admit-after-adds", false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn adds_that_fail_after_a_watch_is_admitted_leave_what_it_admitted() {
+        failed_adds_leave_what_a_watch_admits("admit-before-adds", true).await;
     }
 }

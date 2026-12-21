@@ -23,11 +23,15 @@
 //! ([`LibraryError::Pinned`]) and change nothing, so the library never stops a job the command
 //! line runs, nor deletes the files it serves.
 //!
-//! What starts a video (an add, a resume) is recorded in `kept.json` only once the node has
-//! taken it on, and when it cannot be recorded the node lets go of it again: a start that
-//! failed is never found recorded at the next start. What stops one (a pause, a removal) is
-//! recorded first, then done: one cut short leaves the video recorded paused, and a pause
-//! again finishes it ([`Library::pause`]).
+//! Nothing the node runs for the library is ever left unrecorded in `kept.json`, and a video
+//! whose start failed is never found recorded running at the next start: it is found paused,
+//! or not at all. An add records the video paused before the node takes it on, and resumed once
+//! the node has; a resume is recorded once the node has taken the video on again. When that
+//! last record cannot be written the node lets go of the video again, and it stays recorded
+//! paused, so that a pause or a removal finishes what the node could not let go of, and the
+//! next start does not start it. What stops one (a pause, a removal) is recorded first, then
+//! done: one cut short leaves the video recorded paused, and a pause again finishes it
+//! ([`Library::pause`]).
 //!
 //! What a node publishes is recorded apart from this list (control.md §4.8), in
 //! [`PUBLISHED_FILE`] beside `kept.json`: each address, and the files its hash lists name. The
@@ -255,6 +259,10 @@ struct Inner {
     /// The videos the node's command line names (`seed`, `fetch` or `pull`), as the last
     /// [`Library::configure`] found them: the command line's, which no change here touches.
     commanded: BTreeSet<String>,
+    /// How many more commits succeed before one fails (`Some(0)`: the next one): a test's way
+    /// to fail one write of `kept.json` among several.
+    #[cfg(test)]
+    fail_commit_after: Option<usize>,
 }
 
 impl Inner {
@@ -373,6 +381,8 @@ impl Library {
                 unreleased: BTreeSet::new(),
                 published,
                 commanded: BTreeSet::new(),
+                #[cfg(test)]
+                fail_commit_after: None,
             }),
             ops: tokio::sync::Mutex::new(()),
         })
@@ -430,6 +440,15 @@ impl Library {
     /// but perhaps not for good (its directory could not be synced, [`keep::renamed`]), the
     /// change stands: the file holds it.
     fn commit(&self, inner: &mut Inner, change: impl FnOnce(&mut Kept)) -> io::Result<()> {
+        #[cfg(test)]
+        match inner.fail_commit_after {
+            Some(0) => {
+                inner.fail_commit_after = None;
+                return Err(io::Error::other("a write made to fail"));
+            }
+            Some(n) => inner.fail_commit_after = Some(n - 1),
+            None => {}
+        }
         let before = inner.kept.clone();
         change(&mut inner.kept);
         match inner.kept.save(&self.path) {
@@ -449,13 +468,18 @@ impl Library {
     /// rendition, and seed it ([`Daemon::add`]). Before any segment is fetched, what it takes
     /// once whole is checked against what the cap leaves (the cap less what every kept video
     /// takes once whole, paused ones included): more is [`LibraryError::OverCap`], and nothing
-    /// is evicted for it. It is recorded once the node has taken it on; when it cannot be, the
-    /// node lets go of it again, and the error says why. A video in the library already gains
-    /// the reason (at the revision it is kept at, paused or not), and one that has it already
-    /// is [`LibraryError::Conflict`]. A library of [`MAX_KEPT`] videos is
-    /// [`LibraryError::Full`], and a video the command line names [`LibraryError::Pinned`].
-    /// `timeout` bounds the node's work for it ([`ADD_WAIT`]), and the wait for the node to let
-    /// go of one it could not record too: what is left of that then goes on in the node's own
+    /// is evicted for it. It is recorded paused once it fits, before the node takes it on (not
+    /// recorded, it is not taken on, and the error says why), and recorded resumed once the
+    /// node has. When it cannot be recorded resumed, the node lets go of it again, the error
+    /// says why, and it stays in the library paused: a resume starts it, a removal takes it
+    /// out, and what the node could not let go of yet a pause or a removal lets go of. When the
+    /// node takes nothing on after all (a release or shutdown came first), the record goes
+    /// again, or stays paused when it cannot. A video in the library already gains the reason
+    /// (at the revision it is kept at, paused or not), and one that has it already is
+    /// [`LibraryError::Conflict`]. A library of [`MAX_KEPT`] videos is [`LibraryError::Full`],
+    /// and a video the command line names [`LibraryError::Pinned`]. `timeout` bounds the node's
+    /// work for it ([`ADD_WAIT`]), and the wait for the node to let go of one it could not
+    /// record resumed too: what is left of that then goes on in the node's own
     /// task. What the video is now, as [`Library::list`] would show it, its held bytes counted.
     pub async fn add(
         &self,
@@ -485,10 +509,12 @@ impl Library {
             }
         }
         let mut refusal = None;
+        // Whether the admission recorded it paused.
+        let mut recorded = false;
         let deadline = tokio::time::Instant::now() + timeout;
         let added = daemon
-            .add(a, timeout, |_, size| {
-                let inner = self.lock();
+            .add(a, timeout, |manifest, size| {
+                let mut inner = self.lock();
                 let room = room(&inner.kept, inner.cap);
                 if u128::from(size) > room {
                     refusal = Some(LibraryError::OverCap {
@@ -497,6 +523,28 @@ impl Library {
                     });
                     return false;
                 }
+                // Recorded paused before the node takes it on: whatever comes of what follows,
+                // the library holds a record of it that a pause, a resume and a removal act on,
+                // and that the next start does not start. Not recorded, it is not taken on.
+                let now = unix_now();
+                let entry = KeptVideo {
+                    a: a.to_owned(),
+                    root: manifest.root_hex(),
+                    title: manifest.title.clone(),
+                    size,
+                    kept_at: now,
+                    last_watched: now,
+                    renditions: None,
+                    partial: false,
+                    reasons: Reasons::of(Reason::Downloaded),
+                    paused: true,
+                };
+                if let Err(e) = self.commit(&mut inner, |k| k.insert(entry)) {
+                    refusal = Some(LibraryError::Io(e));
+                    return false;
+                }
+                inner.renew(a);
+                recorded = true;
                 true
             })
             .await;
@@ -505,41 +553,50 @@ impl Library {
             Err(StartError::Refused) => {
                 return Err(refusal.unwrap_or(LibraryError::Conflict("refused")));
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => {
+                // Recorded paused, and then the node took nothing on (a release or shutdown came
+                // first): the record goes. When it cannot, it stays paused, and nothing runs.
+                if recorded {
+                    let mut inner = self.lock();
+                    let removed = self.commit(&mut inner, |k| {
+                        k.remove(a);
+                    });
+                    match removed {
+                        Ok(()) => inner.forget(a),
+                        Err(w) => crate::status!("nutflixd: add: kept.json: {w}"),
+                    }
+                }
+                return Err(e.into());
+            }
         };
         let root = added.manifest.root_hex();
-        let now = unix_now();
-        let entry = KeptVideo {
-            a: a.to_owned(),
-            root: root.clone(),
-            title: added.manifest.title.clone(),
-            size: added.size,
-            kept_at: now,
-            last_watched: now,
-            renditions: None,
-            partial: false,
-            reasons: Reasons::of(Reason::Downloaded),
-            paused: false,
-        };
         // Its hash list and playlists are here: what it holds is counted at once.
         let held = count(daemon.store(), &root, None);
-        let recorded = {
+        let resumed = {
             let mut inner = self.lock();
-            let recorded = self.commit(&mut inner, |k| k.insert(entry));
-            if recorded.is_ok() {
+            let resumed = self.commit(&mut inner, |k| {
+                if let Some(v) = k.get_mut(a) {
+                    v.paused = false;
+                }
+            });
+            if resumed.is_ok() {
                 inner.counted(a, held);
+            } else {
+                inner.renew(a);
             }
-            recorded
+            resumed
         };
-        if let Err(e) = recorded {
-            // Not recorded: nothing of it runs. Waited for until the add's deadline at most (a
-            // change waits for this one meanwhile); the node's own task finishes the release
-            // after that. The release error names the address, which is not logged (its video
-            // id may hold a key).
+        if let Err(e) = resumed {
+            // Recorded paused, not resumed: nothing of it runs, and it stays in the library,
+            // paused. Waited for until the add's deadline at most (a change waits for this one
+            // meanwhile); the node's own task finishes the release after that, and what it could
+            // not let go of a pause or a removal lets go of. The release error names the address,
+            // which is not logged (its video id may hold a key).
             let released = tokio::time::timeout_at(deadline, daemon.release(a, &root)).await;
             if !matches!(released, Ok(Ok(()))) {
+                self.lock().unreleased.insert(a.to_owned());
                 crate::status!(
-                    "nutflixd: add: the node has not let go of all of a video it could not record yet"
+                    "nutflixd: add: the node has not let go of all of a video it could not record resumed yet"
                 );
             }
             return Err(e.into());
@@ -1583,5 +1640,132 @@ mod tests {
             bounded(&"t".repeat(MAX_TITLE + 9)).chars().count(),
             MAX_TITLE
         );
+    }
+
+    /// An add is recorded paused before the node takes it on, and resumed once it has. Not
+    /// recorded at all, it is never taken on. Recorded paused but not resumed, the node lets go
+    /// of it and the library keeps it paused: the next start does not start it, a resume starts
+    /// it, and a removal takes it out, so nothing the node took on is left without a record.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_add_the_library_cannot_record_resumed_stays_in_it_paused() {
+        use nfx_node::nostr::{Relays, sign_manifest};
+
+        let dir = tmp("add-unrecorded");
+        let store = FsStore::open(dir.join("store")).unwrap();
+        let creator = Keys::generate();
+        let at = unix_now() - 40;
+        let (base, _) = crate::web_swarms::tests::revision(
+            &store,
+            &creator.public_key().to_hex(),
+            at,
+            &["720p", "360p"],
+            "a",
+        );
+        // Its hash list and playlists here, each playlist naming an init: an add sizes it from
+        // the store, with no seeder. Its inits and segments are not here.
+        let sha = |b: &str| hex::encode(nfx_proto::sha256(b.as_bytes()));
+        let file = |name: String, role: Role, b: &str| FileEntry {
+            name,
+            role,
+            sha256: sha(b),
+            size: b.len() as u64,
+            dur_ms: None,
+        };
+        let (mut files, mut renditions) = (Vec::new(), Vec::new());
+        for id in ["720p", "360p"] {
+            let (init, seg) = (format!("{id} init"), format!("{id} segment"));
+            let text = format!(
+                "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"{}.mp4\"\n#EXTINF:2.000,\n{}.m4s\n#EXT-X-ENDLIST\n",
+                sha(&init),
+                sha(&seg)
+            );
+            store.put(text.as_bytes()).unwrap();
+            files.push(file(format!("{id}.m3u8"), Role::Playlist, &text));
+            files.push(file(format!("init-{id}.mp4"), Role::Init, &init));
+            files.push(file(format!("{id}-seg0.m4s"), Role::Segment, &seg));
+            renditions.push(Rendition {
+                id: id.into(),
+                playlist: format!("{id}.m3u8"),
+                bandwidth: 1_000_000,
+                codecs: None,
+                resolution: None,
+            });
+        }
+        let list = HashList {
+            v: 1,
+            video: base.addr.to_string(),
+            files,
+            renditions,
+        };
+        let bytes = list.render();
+        store.put(&bytes).unwrap();
+        let m = nfx_proto::manifest::Manifest {
+            root: nfx_proto::sha256(&bytes),
+            segs: list.files.len() as u64,
+            ..base
+        };
+        let daemon = Daemon::start(Config {
+            keys: Some(Keys::generate()),
+            store: dir.join("store"),
+            namespaces: vec![m.addr.namespace().clone()],
+            internal_origin: true,
+            embed_relay: Some("127.0.0.1:0".parse().unwrap()),
+            no_portmapper: true,
+            ..Config::default()
+        })
+        .await
+        .unwrap();
+        let relays = Relays::connect(
+            std::slice::from_ref(daemon.relay_url.as_ref().unwrap()),
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+        let (event, m) = sign_manifest(&creator, &m, at).await.unwrap();
+        relays.publish(&event).await.unwrap();
+        let (a, root) = (m.a_tag(), m.root_hex());
+        let path = dir.join("kept.json");
+        let library = Library::open(&path, u64::MAX).unwrap();
+        let wait = Duration::from_secs(10);
+
+        library.lock().fail_commit_after = Some(0);
+        let refused = library.add(&daemon, &a, wait).await.unwrap_err();
+        assert!(matches!(refused, LibraryError::Io(_)), "{refused}");
+        assert!(!daemon.state().contains_key(&a), "never taken on");
+        assert!(daemon.held_roots().is_empty());
+        assert!(!path.exists(), "nothing recorded");
+
+        library.lock().fail_commit_after = Some(1);
+        let unrecorded = library.add(&daemon, &a, wait).await.unwrap_err();
+        assert!(matches!(unrecorded, LibraryError::Io(_)), "{unrecorded}");
+        assert!(!daemon.state().contains_key(&a), "let go of");
+        assert!(daemon.held_roots().is_empty());
+        let v = Kept::load(&path).unwrap().get(&a).cloned().unwrap();
+        assert!(v.paused && v.root == root, "{v:?}");
+        assert_eq!(v.reasons, Reasons::of(Reason::Downloaded));
+        assert!(library.list(&daemon).videos[0].paused);
+        let mut cfg = Config {
+            keys: Some(Keys::generate()),
+            ..Config::default()
+        };
+        library.configure(&mut cfg);
+        assert!(cfg.fetch.is_empty(), "the next start does not start it");
+        let again = library.add(&daemon, &a, wait).await.unwrap_err();
+        assert!(matches!(again, LibraryError::Conflict(_)), "{again}");
+        let paused = library.pause(&daemon, &a).await.unwrap_err();
+        assert!(
+            matches!(paused, LibraryError::Conflict(_)),
+            "nothing left to let go of: {paused}"
+        );
+
+        library.resume(&daemon, &a).await.unwrap();
+        assert!(daemon.state().contains_key(&a), "started");
+        assert!(!Kept::load(&path).unwrap().get(&a).unwrap().paused);
+        assert_eq!(library.remove(&daemon, &a, false).await.unwrap(), 0);
+        assert!(!daemon.state().contains_key(&a));
+        assert!(Kept::load(&path).unwrap().videos().is_empty());
+        relays.shutdown().await;
+        daemon.shutdown().await;
+        let _ = fs::remove_dir_all(&dir);
     }
 }
