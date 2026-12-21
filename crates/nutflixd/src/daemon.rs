@@ -4371,6 +4371,197 @@ mod tests {
         s.daemon.shutdown().await;
     }
 
+    /// A video paused whose release could not drop its tags, a watch of that revision since,
+    /// then this node publishes another revision of it ([`crate::library::Library::keep_published`]):
+    /// the keep finishes what the pause left and no more, as a pause tried again does. The
+    /// watch's life plays on, its revision served, and keeps the new revision beside it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_publish_over_a_paused_video_leaves_a_newer_watch_alive() {
+        use crate::keep::{Kept, KeptVideo, Reason, Reasons};
+        use crate::library::{Library, LibraryError};
+
+        let s =
+            Served::start_keyed("publish-paused", unix_now() - 40, Some(Keys::generate())).await;
+        let _dir = Scratch(s.dir.clone());
+        let (a, root) = (s.m.a_tag(), s.m.root_hex());
+        let origin = s.daemon.origin().unwrap();
+        let wait = Duration::from_secs(30);
+        let path = s.dir.join("kept.json");
+        let mut kept = Kept::default();
+        kept.insert(KeptVideo {
+            a: a.clone(),
+            root: root.clone(),
+            title: String::new(),
+            size: 1,
+            kept_at: 1,
+            last_watched: 1,
+            renditions: None,
+            partial: false,
+            reasons: Reasons::of(Reason::Downloaded),
+            paused: false,
+        });
+        kept.save(&path).unwrap();
+        let library = Library::open(&path, u64::MAX).unwrap();
+        let life = || {
+            let lives = s.daemon.lives.lock().unwrap();
+            lives.videos.get(&a).map(|l| l.generation)
+        };
+
+        // It plays; the pause ends that life, but its tags cannot be dropped. A watch of the
+        // same revision is admitted since.
+        assert_eq!(s.daemon.watch(&a, wait).await.unwrap().root_hex(), root);
+        let failing = &s.daemon.shared.fail_unseeds;
+        failing.store(1, std::sync::atomic::Ordering::SeqCst);
+        let cut = library.pause(&s.daemon, &a).await.unwrap_err();
+        assert!(matches!(cut, LibraryError::Node(_)), "{cut}");
+        assert_eq!(life(), None, "the paused life ended");
+        assert_eq!(s.daemon.watch(&a, wait).await.unwrap().root_hex(), root);
+        let watching = life().expect("a newer life");
+
+        // Another revision, whole here, published by this node and kept.
+        let (event, newer, _) = with_init(&s, unix_now() - 30, true).await;
+        s.relays.publish(&event).await.unwrap();
+        library.keep_published(&s.daemon, &newer).await.unwrap();
+        assert_eq!(life(), Some(watching), "the watch plays on");
+        assert!(origin.holds(&root), "its revision still served");
+        assert!(
+            s.daemon.lives.lock().unwrap().leaving.is_empty(),
+            "what the pause left is done"
+        );
+        assert!(s.daemon.held_roots().contains(&newer.root_hex()));
+        let v = Kept::load(&path).unwrap().get(&a).cloned().unwrap();
+        assert!(!v.paused && v.root == newer.root_hex(), "{v:?}");
+        assert!(
+            v.reasons.contains(&Reason::Published) && v.reasons.contains(&Reason::Downloaded),
+            "{v:?}"
+        );
+
+        s.relays.shutdown().await;
+        s.daemon.shutdown().await;
+    }
+
+    /// [`crate::library::Library::keep_published`] keeps a video for `published` only once its
+    /// hash list and every file that names are in the store, and changes nothing of a video the
+    /// command line names. A video kept for `published` that moves to another revision has the
+    /// one before recorded published first, its files marked unknown when its hash list is
+    /// gone; when that record cannot be written, nothing changes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_video_is_kept_published_only_whole_here_and_its_revision_before_recorded() {
+        use crate::keep::{Kept, Reason, video_files};
+        use crate::library::{Library, LibraryError, PUBLISHED_FILE, published_files};
+
+        let s =
+            Served::start_keyed("keep-published", unix_now() - 40, Some(Keys::generate())).await;
+        let _dir = Scratch(s.dir.clone());
+        let a = s.m.a_tag();
+        let path = s.dir.join("kept.json");
+        let record = s.dir.join(PUBLISHED_FILE);
+        let library = Library::open(&path, u64::MAX).unwrap();
+        let kept = || Kept::load(&path).unwrap().get(&a).cloned();
+
+        // Named by the command line: refused, and nothing changes.
+        let (event, first, media) = with_init(&s, unix_now() - 35, false).await;
+        s.relays.publish(&event).await.unwrap();
+        library.configure(&mut Config {
+            seed: vec![a.clone()],
+            ..Config::default()
+        });
+        let e = library.keep_published(&s.daemon, &first).await.unwrap_err();
+        assert!(matches!(e, LibraryError::Pinned), "{e}");
+        library.configure(&mut Config::default());
+
+        // Its hash list here, not its media: refused, and nothing kept. Nor with no hash list.
+        let e = library.keep_published(&s.daemon, &first).await.unwrap_err();
+        assert!(matches!(e, LibraryError::Invalid("package")), "{e}");
+        let absent = Manifest {
+            root: [7; 32],
+            ..(*first).clone()
+        };
+        let (_, absent) = sign_manifest(&s.creator, &absent, unix_now() - 34)
+            .await
+            .unwrap();
+        let e = library
+            .keep_published(&s.daemon, &absent)
+            .await
+            .unwrap_err();
+        assert!(matches!(e, LibraryError::Invalid("package")), "{e}");
+        assert!(!path.exists(), "nothing kept");
+        assert!(!s.daemon.state().contains_key(&a), "nothing started");
+
+        // Whole here: kept for `published`, and seeded.
+        for b in &media {
+            s.store.put(b.as_bytes()).unwrap();
+        }
+        library.keep_published(&s.daemon, &first).await.unwrap();
+        let v = kept().unwrap();
+        assert!(
+            v.root == first.root_hex() && !v.paused && v.reasons.contains(&Reason::Published),
+            "{v:?}"
+        );
+        assert!(s.daemon.held_roots().contains(&first.root_hex()));
+        assert!(!record.exists(), "the publish code records its own package");
+
+        // Another revision: the one before is recorded first. When that cannot be written,
+        // nothing changes.
+        // Its 720p alone: another hash list, whole here.
+        let at = unix_now() - 30;
+        let mut list: HashList =
+            serde_json::from_slice(&s.store.get(&first.root_hex()).unwrap()).unwrap();
+        list.files.retain(|f| !f.name.contains("360p"));
+        list.renditions.retain(|r| r.id != "360p");
+        let bytes = list.render();
+        s.store.put(&bytes).unwrap();
+        let second = Manifest {
+            created_at: at,
+            published_at: at,
+            root: nfx_proto::sha256(&bytes),
+            segs: list.files.len() as u64,
+            ..(*first).clone()
+        };
+        let (event, second) = sign_manifest(&s.creator, &second, at).await.unwrap();
+        s.relays.publish(&event).await.unwrap();
+        std::fs::create_dir(&record).unwrap();
+        let e = library
+            .keep_published(&s.daemon, &second)
+            .await
+            .unwrap_err();
+        assert!(matches!(e, LibraryError::Io(_)), "{e}");
+        let v = kept().unwrap();
+        assert!(v.root == first.root_hex() && !v.paused, "unchanged: {v:?}");
+        assert!(
+            s.daemon.held_roots().contains(&first.root_hex()),
+            "still kept"
+        );
+        std::fs::remove_dir(&record).unwrap();
+        library.keep_published(&s.daemon, &second).await.unwrap();
+        let v = kept().unwrap();
+        assert!(v.root == second.root_hex() && !v.paused, "{v:?}");
+        let (first_files, _) = video_files(&s.store, &first.root_hex()).unwrap();
+        assert_eq!(
+            published_files(&path, &Kept::default(), &s.store).unwrap(),
+            first_files
+        );
+
+        // The hash list of the one it moves off is gone: that one is recorded by its root, its
+        // files unknown, and nothing may be deleted until the hash list is back.
+        let second_list = s.store.get(&second.root_hex()).unwrap();
+        std::fs::remove_file(s.store.dir().join(second.root_hex())).unwrap();
+        library.keep_published(&s.daemon, &first).await.unwrap();
+        assert_eq!(kept().unwrap().root, first.root_hex());
+        let e = published_files(&path, &Kept::default(), &s.store).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidData, "{e}");
+        assert_eq!(s.store.put(&second_list).unwrap(), second.root_hex());
+        let (second_files, _) = video_files(&s.store, &second.root_hex()).unwrap();
+        let all = published_files(&path, &Kept::default(), &s.store).unwrap();
+        assert!(
+            all.is_superset(&first_files) && all.is_superset(&second_files),
+            "{all:?}"
+        );
+
+        s.relays.shutdown().await;
+        s.daemon.shutdown().await;
+    }
+
     /// A watch waits for the lock a release lets go under no longer than its deadline. What it
     /// held stays its life's; for a life a release ended meanwhile, a task of its own lets go of
     /// it once the lock is free.

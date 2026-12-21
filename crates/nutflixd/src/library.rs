@@ -17,10 +17,16 @@
 //!   store serve by revision (the hash list's root): while another video the node holds has
 //!   the same root, the origin goes on serving that root and its tags stay, so its media stays
 //!   fetchable, past any garbage collection, until that video is let go of too. Only the
-//!   paused address's own fetch, beacons and browser swarms stop.
+//!   paused address's own fetch, beacons and browser swarms stop. A pause lets go of the
+//!   revision the library keeps, and so of a watch of that revision. A watch already under way
+//!   of another revision of the same address (a player that resumed an older one) is a hold
+//!   of its own: it plays on, and the node goes on serving that revision to it, until it ends.
+//!   So does a watch begun after the pause. A pause that succeeded means the library's
+//!   revision is let go of, not that nothing of the address is served.
 //! - **Remove**: off the list. Its files are deleted only when asked, never those of a video
 //!   this node published ([`LibraryError::Denied`]), and never one another kept video, or a
-//!   video the node holds, still needs.
+//!   video the node holds, still needs. It lets go of the revision the library keeps as a
+//!   pause does: a watch of another revision of the address plays on, and keeps its files.
 //! - **List** ([`Library::list`]): a snapshot of every video, with what each holds in the store,
 //!   counted from a cache: a list never walks the store.
 //! - **Lookup** ([`Library::lookup`]): one creator's current videos on a network, newest first,
@@ -51,7 +57,10 @@
 //! A video kept for `published` is recorded there before it leaves `kept.json`. Removing an
 //! entry and adding it again does not lift that. A viewer that shares the directory records
 //! such an entry the same way ([`record_published_entry`]) before one leaves its list. A video
-//! this node published is kept here with the reason `published` ([`Library::keep_published`]).
+//! this node published is kept here with the reason `published` ([`Library::keep_published`]),
+//! and only once its hash list and every file it names are in the store: an entry kept so
+//! never begins without a hash list that can be read. One kept so at another revision is
+//! recorded there before it moves to the new one, as before it leaves `kept.json`.
 //!
 //! Which files such a video has is known only from its hash list. When that list cannot be
 //! read as the video leaves `kept.json` (it is gone, or damaged), the record names its root
@@ -632,15 +641,26 @@ impl Library {
     /// files are in the store already, for the reason `published` (NFX-18 §1), and seed it
     /// ([`Daemon::seed`]). Held already at that revision, it gains the reason; at another, it
     /// moves to this one with its reasons. Either way it is no longer paused, and it keeps the
-    /// place it had in the list. A creator's own video is not checked against the cap.
+    /// place it had in the list. A creator's own video is not checked against the cap. It is
+    /// kept only once the hash list `manifest` names and every file that names are in the
+    /// store, read off the runtime under the change lock: a video kept for `published` never
+    /// begins without a hash list that can be read ([`published_files`]).
     ///
-    /// In the order of every change (module docs): held at another revision, the entry is
-    /// recorded paused first and the node lets go of that revision; the node then takes this
-    /// one on, and only then is it recorded. When the node could not let go of the revision
-    /// before, the error says so, and the entry stays paused at it: a pause, a removal or
-    /// keeping it again finishes that. When the node cannot take this one on, or it cannot be
-    /// recorded (the node then lets go of it again), the error says why, and the entry stays
-    /// as it was, or paused at the revision before when it was held at another.
+    /// In the order of every change (module docs): held at another revision for the reason
+    /// `published`, that revision is recorded published first ([`PUBLISHED_FILE`]: its
+    /// address and the files its hash list names, or its root with its files marked unknown
+    /// when that list cannot be read), as a removal records it, since it leaves `kept.json`;
+    /// when that cannot be written, nothing changed. Held at another revision and not paused,
+    /// the entry is recorded paused and the node lets go of that revision; paused at it
+    /// already, only what an earlier release left there is let go of
+    /// ([`Daemon::release_leftovers`]), so that a watch of the video begun since plays on, as
+    /// after a pause tried again. The node then takes this one on, and only then is it
+    /// recorded. When the node could not let go of the revision before, the error says so,
+    /// and the entry stays paused at it: a pause, a removal or keeping it again finishes that.
+    /// When the node cannot take this one on, or it cannot be recorded (the node then lets go
+    /// of it again), the error says why, and the entry stays as it was, or paused at the
+    /// revision before when it was held at another; what the node could not let go of then a
+    /// pause or a removal of the entry lets go of.
     ///
     /// Not held, in a library of [`MAX_KEPT`] videos: [`LibraryError::Full`]
     /// ([`Library::has_room_for`] tells first). Named by the command line:
@@ -672,11 +692,26 @@ impl Library {
             }
             before
         };
+        let moved = before.as_ref().filter(|old| old.root != root);
+        // Kept for `published` at another revision: that one is recorded published before it
+        // leaves `kept.json`, as a removal records it; off the runtime.
+        if let Some(old) = moved.filter(|old| !old.files_deletable()) {
+            let (path, store, old) = (
+                self.published_path.clone(),
+                daemon.store().clone(),
+                old.clone(),
+            );
+            tokio::task::spawn_blocking(move || {
+                publish_at(&path, |p| match entry_files(&store, &old) {
+                    Some(files) => p.adding(&old.a, files),
+                    None => p.adding_unknown(&old.a, &old.root),
+                })
+            })
+            .await
+            .map_err(io::Error::other)??;
+        }
         // Held at another revision: that one stops, recorded first.
-        if before
-            .as_ref()
-            .is_some_and(|old| old.root != root && !old.paused)
-        {
+        if moved.is_some_and(|old| !old.paused) {
             let was = daemon.state().get(&a).cloned();
             self.commit_off(|k| {
                 if let Some(v) = k.get_mut(&a) {
@@ -690,11 +725,24 @@ impl Library {
             }
             inner.renew(&a);
         }
-        let moved = before.as_ref().filter(|old| old.root != root);
         if let Some(old) = moved {
-            if let Err(e) = daemon.release(&a, &old.root).await {
-                self.lock().unreleased.insert(a.clone(), old.root.clone());
-                return Err(e.into());
+            // Paused at it already: only what an earlier release left there, as a pause tried
+            // again; a watch of the video begun since is a life of its own, and plays on.
+            let left = if old.paused {
+                self.lock().unreleased.get(&a).cloned()
+            } else {
+                Some(old.root.clone())
+            };
+            if let Some(left) = left {
+                let released = if old.paused {
+                    daemon.release_leftovers(&a, &left).await
+                } else {
+                    daemon.release(&a, &left).await
+                };
+                if let Err(e) = released {
+                    self.lock().unreleased.insert(a.clone(), left);
+                    return Err(e.into());
+                }
             }
             self.lock().unreleased.remove(&a);
         }
@@ -722,8 +770,9 @@ impl Library {
         }
         if let Err(e) = recorded {
             if started && daemon.release(&a, &root).await.is_err() {
-                if before.is_some() && moved.is_none() {
-                    // Recorded at this revision still: a pause or a removal tries again.
+                if before.is_some() {
+                    // Recorded at this revision still, or paused at the one before: a pause
+                    // or a removal of the entry finishes letting go of this one.
                     self.lock().unreleased.insert(a.clone(), root.clone());
                 } else {
                     crate::status!(
@@ -793,22 +842,27 @@ impl Library {
     /// whatever their state. The import found each of them missing, but another fetch may
     /// have stored one since, and a video that counts on it then keeps it. Its hash list,
     /// and every file that names, counts for such a video. When the hash list of one of them
-    /// is not in the store yet, nothing is taken out: what it will name is not known. Under
-    /// the change lock, and off the runtime.
+    /// is not in the store yet, nothing is taken out: what it will name is not known. Nothing
+    /// is taken out either while what this node published is not all known
+    /// ([`published_files`]: the record cannot be read, or a video it published has a hash
+    /// list that cannot be read here), as no removal deletes anything then. Under the change
+    /// lock, and off the runtime; the record is read from disk.
     pub async fn forget_added(&self, store: FsStore, held: BTreeSet<String>, added: Vec<String>) {
         if added.is_empty() {
             return;
         }
         let _ops = self.ops.lock().await;
-        let mut roots: BTreeSet<String> = self
-            .lock()
-            .kept
-            .videos()
-            .iter()
-            .map(|v| v.root.clone())
-            .collect();
+        let list = self.lock().kept.clone();
+        let mut roots: BTreeSet<String> = list.videos().iter().map(|v| v.root.clone()).collect();
         roots.extend(held);
+        let path = self.published_path.clone();
         let done = tokio::task::spawn_blocking(move || {
+            if Published::load(&path)
+                .and_then(|p| p.files(&list, &store))
+                .is_err()
+            {
+                return false;
+            }
             let mut named = BTreeSet::new();
             for root in &roots {
                 let Some(files) = named_by(&store, root) else {
@@ -824,7 +878,7 @@ impl Library {
         .await;
         if !matches!(done, Ok(true)) {
             crate::status!(
-                "nutflixd: publish: the files it copied stay: what a video the node keeps names is not all known"
+                "nutflixd: publish: the files it copied stay: what a video the node keeps or published names is not all known"
             );
         }
     }
@@ -989,6 +1043,12 @@ impl Library {
     /// so its media stays fetchable after a pause that succeeded, past any garbage collection,
     /// until that video is let go of too ([`Daemon::release`]). Only `a`'s own fetch, beacons
     /// and browser swarms stop.
+    ///
+    /// A pause lets go of the revision the library keeps, and so of a watch of that revision.
+    /// A watch already under way of another revision of the same address (a player that
+    /// resumed an older one) is a hold of its own: it plays on, and the node goes on serving
+    /// that revision to it, until it ends. So does a watch begun after the pause. `Ok(())`
+    /// means the library's revision is let go of, not that nothing of `a` is served.
     ///
     /// What is left to let go of is known while the library is open, over a node started again
     /// too. A release cut short before the library was opened left tags at most: after a start
@@ -1887,6 +1947,43 @@ mod tests {
             .forget_added(store.clone(), held, vec![stray.clone()])
             .await;
         assert!(store.has(&stray));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A failed publish takes nothing back out while what the node published is not all known:
+    /// the record marks a root's files unknown and that root's hash list is not here, or the
+    /// record cannot be read. Once both are back, a file no one names goes.
+    #[tokio::test]
+    async fn a_failed_publish_takes_nothing_out_while_published_files_are_unknown() {
+        let dir = tmp("forget-unknown");
+        let store = FsStore::open(dir.join("store")).unwrap();
+        let library = Library::open(dir.join("kept.json"), 1 << 40).unwrap();
+        let record = dir.join(PUBLISHED_FILE);
+        let own = address(&Keys::generate().public_key().to_hex(), "own-video-1");
+        let segment = store.put(b"a published segment").unwrap();
+        let list = list_naming("own-video-1", &[&segment]);
+        let root = hex::encode(nfx_proto::sha256(&list));
+        let unknown = Published {
+            videos: BTreeMap::from([(own, BTreeSet::from([root.clone()]))]),
+            files_unknown: BTreeSet::from([root.clone()]),
+        };
+        unknown.write(&record).unwrap();
+        let stray = store.put(b"a file a failed publish copied").unwrap();
+        let forget = || library.forget_added(store.clone(), BTreeSet::new(), vec![stray.clone()]);
+
+        forget().await;
+        assert!(
+            store.has(&stray),
+            "the files of a published root are not known"
+        );
+        assert_eq!(store.put(&list).unwrap(), root);
+        fs::write(&record, b"[]").unwrap();
+        forget().await;
+        assert!(store.has(&stray), "the record cannot be read");
+
+        unknown.write(&record).unwrap();
+        forget().await;
+        assert!(!store.has(&stray));
         let _ = fs::remove_dir_all(&dir);
     }
 

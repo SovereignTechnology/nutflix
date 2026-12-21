@@ -974,7 +974,8 @@ impl Manager {
     }
 
     /// Take a failed publish's files back out of the store: those it copied in, but any a
-    /// video kept here names ([`Library::forget_added`]).
+    /// video kept here or a revision the node holds names, and none at all while what the
+    /// node published is not all known ([`Library::forget_added`]).
     async fn forget_added(&self, daemon: &Daemon, added: Vec<String>) {
         self.library
             .forget_added(daemon.store().clone(), daemon.held_roots(), added)
@@ -1286,6 +1287,16 @@ mod tests {
     /// A node whose library holds `n` videos, added a second apart, the newest last; with
     /// sharing as `seeding` says (off, none of them is started). No relay.
     async fn node(name: &str, n: usize, seeding: bool) -> (Manager, Vec<String>) {
+        node_seeding(name, n, seeding, &[]).await
+    }
+
+    /// [`node`], whose command line also seeds the videos `named` (by their place).
+    async fn node_seeding(
+        name: &str,
+        n: usize,
+        seeding: bool,
+        named: &[usize],
+    ) -> (Manager, Vec<String>) {
         let dir = scratch(name);
         let state = dir.join("state");
         std::fs::create_dir_all(&state).unwrap();
@@ -1320,6 +1331,7 @@ mod tests {
             store: dir.join("store"),
             state: Some(state),
             no_portmapper: true,
+            seed: named.iter().map(|i| addresses[*i].clone()).collect(),
             ..Config::default()
         };
         let manager = Manager::start(cfg, Pinned::default()).await.unwrap();
@@ -1594,6 +1606,76 @@ mod tests {
             assert_eq!(e.code, ErrorCode::Unavailable);
         }
         assert!(m.call(1, Call::SettingsGet).await.is_ok());
+        m.shutdown().await;
+    }
+
+    /// A video the node's command line names is the command line's, with sharing off too: the
+    /// library learns which at the start, and a pause or a removal of it is `pinned` and
+    /// changes nothing. Another video of the library is not.
+    #[tokio::test]
+    async fn a_video_the_command_line_names_is_pinned_with_sharing_off_too() {
+        let (m, a) = node_seeding("pinned-off", 2, false, &[0]).await;
+        let kept = m.state.join(KEPT_FILE);
+        let before = std::fs::read(&kept).unwrap();
+        let remove = |delete_files| {
+            Call::Remove(proto::Remove {
+                a: a[0].clone(),
+                delete_files,
+            })
+        };
+        for call in [
+            Call::Pause(proto::VideoRef { a: a[0].clone() }),
+            remove(false),
+            remove(true),
+        ] {
+            let e = m.call(1, call).await.unwrap_err();
+            assert_eq!(e, ErrorBody::new(ErrorCode::Pinned));
+        }
+        assert_eq!(std::fs::read(&kept).unwrap(), before, "nothing changed");
+        m.call(1, Call::Pause(proto::VideoRef { a: a[1].clone() }))
+            .await
+            .unwrap();
+        m.shutdown().await;
+    }
+
+    /// While the files of a video this node published are not known (the record marks them so
+    /// and the hash list is not here), and while the record cannot be read, `remove` with its
+    /// files answers `internal` and changes nothing: not `denied`, which says the video is a
+    /// published one, nor `not_found`. A removal that needs no record goes ahead.
+    #[tokio::test]
+    async fn a_removal_with_files_changes_nothing_while_published_files_are_unknown() {
+        let (m, a) = node("files-unknown", 2, false).await;
+        let kept = m.state.join(KEPT_FILE);
+        let record = m.state.join(library::PUBLISHED_FILE);
+        let root = "ab".repeat(32);
+        let unknown = serde_json::json!({
+            "videos": { a[1].clone(): [root.clone()] },
+            "files_unknown": [root],
+        });
+        std::fs::write(&record, unknown.to_string()).unwrap();
+        let before = std::fs::read(&kept).unwrap();
+        let remove = |delete_files| {
+            Call::Remove(proto::Remove {
+                a: a[0].clone(),
+                delete_files,
+            })
+        };
+        let e = m.call(1, remove(true)).await.unwrap_err();
+        assert_eq!(e, ErrorBody::new(ErrorCode::Internal));
+        std::fs::write(&record, b"[]").unwrap();
+        let e = m.call(1, remove(true)).await.unwrap_err();
+        assert_eq!(e, ErrorBody::new(ErrorCode::Internal));
+        assert_eq!(std::fs::read(&kept).unwrap(), before, "nothing changed");
+        let shown = listed(&m, 1, list(None, None)).await;
+        assert!(
+            shown.videos.iter().flatten().all(|v| !v.paused),
+            "{shown:?}"
+        );
+        m.call(1, remove(false)).await.unwrap();
+        assert_eq!(
+            addresses(&listed(&m, 1, list(None, None)).await),
+            [a[1].clone()]
+        );
         m.shutdown().await;
     }
 

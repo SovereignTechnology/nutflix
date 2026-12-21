@@ -390,7 +390,7 @@ async fn a_library_is_read_and_changed_over_the_socket() {
 /// A package published over the socket with a key the node made: once per attempt, its
 /// outcome kept; kept in the library, and its files never deleted over the socket. A
 /// package the node may not read as it is, and a key file it may not use, are refused
-/// without a word of where.
+/// without a word of where. A node whose command line names the address refuses it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_package_is_published_over_the_socket_once_per_attempt() {
     let relay = common::run_local_relay(ns::LocalRelay::builder()).await;
@@ -418,7 +418,7 @@ async fn a_package_is_published_over_the_socket_once_per_attempt() {
             keys: Some(Keys::generate()),
             store: dir.join("store"),
             state: Some(state.clone()),
-            relays: vec![relay_url],
+            relays: vec![relay_url.clone()],
             no_portmapper: true,
             public_addrs_only: true,
             ..Config::default()
@@ -556,6 +556,50 @@ async fn a_package_is_published_over_the_socket_once_per_attempt() {
     let kept: PublishStatusOk = c.call(&status(7)).await.unwrap();
     assert_eq!((kept.error, kept.field), (Some(ErrorCode::Internal), None));
     std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    drop(c);
+    served.shutdown().await.unwrap();
+
+    // The same state under a node whose command line seeds the address: a `publish` of it is
+    // `pinned` before anything is recorded, copied or sent, and the library changes nothing
+    // of it.
+    std::fs::create_dir(dir.join("pinned")).unwrap();
+    let options = ControlOptions {
+        socket: socket(&dir.join("pinned")),
+        pinned: Pinned {
+            relays: true,
+            iroh_relays: false,
+        },
+    };
+    let path = options.socket.path.clone();
+    let served = Served::start(
+        Config {
+            keys: Some(Keys::generate()),
+            store: dir.join("store"),
+            state: Some(state.clone()),
+            relays: vec![relay_url],
+            seed: vec![published.a.clone()],
+            no_portmapper: true,
+            public_addrs_only: true,
+            ..Config::default()
+        },
+        options,
+    )
+    .await
+    .unwrap();
+    let (mut c, _) = Client::connect(&path).await;
+    let files = |name: &str| std::fs::read(state.join(name)).unwrap();
+    let (record, list) = (files("published.json"), files("kept.json"));
+    assert_eq!(
+        c.refused(&publish(11, &package)).await,
+        (ErrorCode::Pinned, None)
+    );
+    assert_eq!(
+        c.refused(&Call::Pause(video(&published.a))).await.0,
+        ErrorCode::Pinned
+    );
+    assert_eq!(c.refused(&remove(false)).await.0, ErrorCode::Pinned);
+    assert_eq!(files("published.json"), record);
+    assert_eq!(files("kept.json"), list);
 
     drop(c);
     served.shutdown().await.unwrap();

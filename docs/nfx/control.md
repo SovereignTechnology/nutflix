@@ -449,7 +449,12 @@ All take `{"a": "<address>"}`.
   one the command line names), the origin goes on serving it and its iroh-blobs tags stay,
   so its media stays fetchable after a `pause` that answered `{}`, past any garbage
   collection, until the node lets go of that other video too. Only the paused address's
-  own fetch, beacons and browser swarms stop.
+  own fetch, beacons and browser swarms stop. A pause lets go of the revision the library
+  keeps, and so of a watch of that revision. A watch already under way of another revision
+  of the same address (a player that resumed an older one) is a hold of its own: it plays
+  on, and the node goes on serving that revision to it, until it ends. So does a watch
+  begun after the pause. `{}` means the library's revision is let go of, not that nothing
+  of the address is served.
 - `resume` undoes it: the node starts the video again, then it is recorded resumed. Reply
   `{}`. When the node cannot start it (`unavailable`) or the library cannot record it
   (`internal`), it stays paused. Not paused: `conflict`.
@@ -495,7 +500,11 @@ files stayed.
 
 The video is recorded paused first, then the node lets go of it, deletes its files, and
 forgets it last. A `remove` cut short answers `internal`: the video stays in the library,
-paused, and `remove` again finishes it.
+paused, and `remove` again finishes it. A `remove` lets go of the revision the library keeps
+as a `pause` does (§4.7): a watch of another revision of the same address, under way or
+begun since, plays on and is served until it ends, and `delete_files` leaves its files. A
+reply means the library's entry is gone and its revision let go of, not that nothing of the
+address is served.
 
 The node keeps a record of what it published, apart from the library
 (`<state>/published.json`, beside the library's `kept.json`): each address, and the files
@@ -508,8 +517,9 @@ own, and the shared ones are not counted. That copy may be the only one, and rem
 video and adding it again does not lift the refusal. (`nutflixd` on a terminal can still
 delete them.) A video kept with the reason `published` is added to the record (its
 address, and the files its hash list names) before anything else of a `remove` without its
-files: once it has left the library, the record keeps that protection. When the record
-cannot be written, the reply is `internal` and nothing changed. A desktop viewer built from
+files: once it has left the library, the record keeps that protection. So is one kept for
+`published` before it moves to another revision (§4.9). When the record cannot be written,
+the reply is `internal` and nothing changed. A desktop viewer built from
 this tree, started on the library's directory, never deletes a file the record names
 either (§4.7). A file there the node cannot read as a record (a JSON object of addresses
 and files) stops it at start; one that turns so later makes each change that reads it
@@ -570,16 +580,27 @@ what a viewer added since stays; no lock spans the two processes.
   files it copied out again, but those a video the library keeps names, or a revision the
   node holds: another fetch may have stored one of them since the copy found it missing.
   While the hash list of such a video is not in the store yet, what it names is not
-  known, and the copied files all stay (recorded, as above). The node runs one `publish`
-  at a time; a second while one runs: `conflict`.
+  known, and the copied files all stay (recorded, as above). They all stay too while the
+  record cannot be read, or the files of a video the node published are not known (§4.8),
+  as no `remove` deletes anything then. The node runs one `publish` at a time; a second
+  while one runs: `conflict`.
+
+  The library keeps the video with the reason `published` only once the package's hash
+  list and every file it names are in the store, after the copy: a `publish` that fails
+  before that adds no such entry, and so never leaves one whose files are not known.
 
   A video published again is kept at its new revision, and no longer paused. In the order
-  of §4.7: one held at another revision is recorded paused, and the node lets go of that
-  revision; the node then starts the new one, and the library records it only then. When
-  the node cannot let go of the old revision or start the new one, or the library cannot
-  record it, or an `add` took the library's last place meanwhile: `internal`. The manifest
-  is out by then (the node's stderr says which address went out), its files stay recorded,
-  and the video stays as it was, or paused at its old revision.
+  of §4.7: one kept for `published` at another revision is added to the record first, as a
+  `remove` adds it (§4.8), its files marked unknown when its hash list cannot be read; one
+  held at another revision is recorded paused, and the node lets go of that revision; one
+  paused at it already is not let go of again: only what a `pause` could not finish is, so
+  a watch of the video begun since plays on. The node then starts the new one, and the
+  library records it only then. When the record cannot be written, the node cannot let go
+  of the old revision or start the new one, or the library cannot record it, or an `add`
+  took the library's last place meanwhile: `internal`. The manifest is out by then (the
+  node's stderr says which address went out), its files stay recorded, and the video stays
+  as it was, or paused at its old revision; what the node could not let go of then,
+  `pause` or `remove` finishes.
 
   `key` is an npub, as in `lookup` (§4.6); hex is refused. `title` 1 to 200 characters;
   `description` at most 10000; `alt` at most 1000; at most 16 tags of at most 64

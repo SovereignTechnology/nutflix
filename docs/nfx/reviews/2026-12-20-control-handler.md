@@ -263,3 +263,34 @@ The VMs run the tests as root. The lock test runs itself again as an unprivilege
 when it is root, so the modes root opens anyway (0200, none at all) are tested too; a
 separate run with `--show-output` showed that neither it nor the default-ACL test skipped
 itself.
+
+## After the library's review rounds 2 to 6 (2026-12-21)
+
+The library's rounds 2 to 6 were merged in (`9dc026b`). Round 6 drops the library's copy of
+the published record (each change reads `published.json` from disk, as a viewer sharing the
+directory may add to it) and adds `files_unknown`: while a published root's files are not
+known, nothing is deleted. Round 2 adds videos the command line names (`pinned`). Where one
+of these met a handler rule, the library's rule won. What changed in the handler, and why:
+
+| Change | Why |
+|---|---|
+| `record_published` reads the record from disk and writes it back in `spawn_blocking`, under the change lock. | The cached copy is gone (round 6). L6's "copies the record under a short lock, installs it after" no longer applies: nothing is installed. |
+| `publish` of an address the command line names answers `pinned`, before anything is recorded, copied or sent; `keep_published` refuses it too (`Library::pinned`, `LibraryError::Pinned`). | Round 2: the library never stops a command-line job. A move off another revision would have released one. |
+| With `seeding` off the library still learns which videos the command line names. | `configure` sets them; the handler called it only with seeding on, so a node started with seeding off let `pause` and `remove` touch them. |
+| A failed `publish` takes nothing back out while the record cannot be read or a published root's files are not known (`Library::forget_added`). | Round 6: no deletion while what was published is not known. |
+| `keep_published` records a revision kept for `published` before it moves off it (its root, files unknown, when its hash list is gone); when that cannot be written, nothing changes. | The library records a video kept for `published` before it leaves `kept.json`. A move to another revision skipped that, so the old revision's files lost their protection. |
+| `keep_published` over a video paused at another revision lets go only of what its pause left (`Daemon::release_leftovers`); a failed release of the new revision after a failed record is left for a pause or a removal. | Round 4: a pause tried again never ends a watch begun since. A full release of the old revision ended such a watch. |
+
+A video is kept for `published` only once its hash list and every file it names are in the
+store (`keep_published` checks, off the runtime, under the change lock), so a `publish` that
+fails before that leaves no such entry; this was so already and is now tested. Handler
+`remove` maps the library's refusal while files are unknown to `internal`, with nothing
+changed.
+
+Tests: `a_video_is_kept_published_only_whole_here_and_its_revision_before_recorded`,
+`a_publish_over_a_paused_video_leaves_a_newer_watch_alive` (daemon),
+`a_failed_publish_takes_nothing_out_while_published_files_are_unknown` (library),
+`a_video_the_command_line_names_is_pinned_with_sharing_off_too`,
+`a_removal_with_files_changes_nothing_while_published_files_are_unknown` (handler), and a
+node seeding the published address from its command line in
+`a_package_is_published_over_the_socket_once_per_attempt`.

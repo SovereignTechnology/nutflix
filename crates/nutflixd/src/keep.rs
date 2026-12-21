@@ -172,7 +172,12 @@ pub struct KeptVideo {
     /// Paused by its user: neither fetched, announced nor seeded, and not started when the node
     /// starts. Its files stay (docs/nfx/control.md §4.7 says what a peer may still fetch). A
     /// pause is of this address only: while another video the node holds has the same `root`,
-    /// the node goes on serving that revision.
+    /// the node goes on serving that revision. A pause lets go of this revision (`root`), and
+    /// so of a watch of it. A watch already under way of another revision of the same address
+    /// (a player that resumed an older one) is a hold of its own: it plays on, and the node
+    /// goes on serving that revision to it, until it ends. So does a watch begun after the
+    /// pause. Paused means this revision is let go of, not that nothing of the address is
+    /// served.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub paused: bool,
 }
