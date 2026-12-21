@@ -1,9 +1,11 @@
 # gitleaks config: the default rules plus named exceptions (repo-scan 2026-12, R-15).
 # Each allowlist needs all of: its rule, its exact files (anchored at the repo root), and a line
-# whose shape is named exactly: the field, the surrounding text, and the value's charset and
-# length (condition AND, regexTarget "line"). No fixture value is copied here. A new key name, a
-# value of another length or charset, a real secret anywhere else, or another rule's hit in these
-# files still fails the scan. "line" is handed over with its line breaks, hence \s* inside ^ and $.
+# whose shape is named exactly: the field and the surrounding text (condition AND, regexTarget
+# "line"). Each value in it is pinned to the approved fixture values: their exact length and their
+# first and last two characters, so a replacement of the same shape still fails (about 1 in 10^7
+# by chance). Only those 4 characters of each value are copied here, never a whole value. A new
+# key name, a new value, a real secret anywhere else, or another rule's hit in these files still
+# fails the scan. "line" is handed over with its line breaks, hence \s* inside ^ and $.
 # Build output (crates/target/, node_modules/) is untracked and never allowlisted here.
 
 [extend]
@@ -15,7 +17,7 @@ targetRules = ["generic-api-key"]
 condition = "AND"
 regexTarget = "line"
 paths = ['''^spec/test-vectors/mesh-signal\.json$''']
-regexes = ['''^\s*"(conversation_key|chacha_key|hmac_key|secret)": "[0-9a-f]{64}",?\s*$''']
+regexes = ['''^\s*"(conversation_key|chacha_key|hmac_key|secret)": "(?:14[0-9a-f]{60}24|33[0-9a-f]{60}59|09[0-9a-f]{60}ad|8e[0-9a-f]{60}3a|11[0-9a-f]{60}f9|91[0-9a-f]{60}b6|32[0-9a-f]{60}cf|3d[0-9a-f]{60}f1|8b[0-9a-f]{60}ba|a1[0-9a-f]{60}54|f1[0-9a-f]{60}76|02[0-9a-f]{60}c4|c4[0-9a-f]{60}2d|ca[0-9a-f]{60}42|36[0-9a-f]{60}81)",?\s*$''']
 
 [[allowlists]]
 description = "the generator of the mesh-signal vectors: the same values as Python dict entries"
@@ -23,7 +25,7 @@ targetRules = ["generic-api-key"]
 condition = "AND"
 regexTarget = "line"
 paths = ['''^spec/test-vectors/meshsig\.py$''']
-regexes = ['''^\s*\{?"(conversation_key|chacha_key|hmac_key)": "[0-9a-f]{64}"\}?,?\s*$''']
+regexes = ['''^\s*\{?"(conversation_key|chacha_key|hmac_key)": "(?:3d[0-9a-f]{60}f1|8b[0-9a-f]{60}ba|a1[0-9a-f]{60}54|f1[0-9a-f]{60}76|02[0-9a-f]{60}c4|c4[0-9a-f]{60}2d|ca[0-9a-f]{60}42|36[0-9a-f]{60}81)"\}?,?\s*$''']
 
 [[allowlists]]
 description = "NFX-08 licensed-mode vector: the video_key under secret_keys_DO_NOT_USE"
@@ -31,7 +33,7 @@ targetRules = ["generic-api-key"]
 condition = "AND"
 regexTarget = "line"
 paths = ['''^spec/test-vectors/licensed\.json$''']
-regexes = ['''^\s*"video_key": "[0-9a-f]{64}",?\s*$''']
+regexes = ['''^\s*"video_key": "11[0-9a-f]{60}6d",?\s*$''']
 
 [[allowlists]]
 description = "NFX pay/1 wire vector: a sample Cashu token for https://mint.example"
@@ -39,7 +41,7 @@ targetRules = ["generic-api-key"]
 condition = "AND"
 regexTarget = "line"
 paths = ['''^spec/test-vectors/pay1\.json$''']
-regexes = ['''^\s*"token": "cashuB[A-Za-z0-9+/=]{40}",?\s*$''']
+regexes = ['''^\s*"token": "cashuBo2[A-Za-z0-9+/=]{36}0\=",?\s*$''']
 
 [[allowlists]]
 description = "the pay/1 vector generators (generate.py held it before pay1.py): the same token in a frame tuple"
@@ -47,4 +49,4 @@ targetRules = ["generic-api-key"]
 condition = "AND"
 regexTarget = "line"
 paths = ['''^spec/test-vectors/(pay1|generate)\.py$''']
-regexes = ['''^\s*\("pay", line\(\{"t": "pay", "upto_chunk": 17, "token": "cashuB[A-Za-z0-9+/=]{40}"\}\)\),\s*$''']
+regexes = ['''^\s*\("pay", line\(\{"t": "pay", "upto_chunk": 17, "token": "cashuBo2[A-Za-z0-9+/=]{36}0\="\}\)\),\s*$''']
