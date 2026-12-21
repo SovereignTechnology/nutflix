@@ -27,7 +27,7 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use nfx_proto::hashlist::HashList;
@@ -101,14 +101,22 @@ impl BridgeConfig {
 
 pub struct Bridge {
     control: mpsc::Sender<Control>,
-    task: JoinHandle<()>,
+    /// The task that holds the socket; `None` once [`Bridge::shutdown`] has stopped it.
+    task: Mutex<Option<JoinHandle<()>>>,
     local: SocketAddr,
     public: SocketAddr,
 }
 
 impl Drop for Bridge {
     fn drop(&mut self) {
-        self.task.abort();
+        if let Some(task) = self
+            .task
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            task.abort();
+        }
     }
 }
 
@@ -171,10 +179,28 @@ impl Bridge {
         let task = tokio::spawn(run(state, socket, commands, inbox));
         Ok(Self {
             control,
-            task,
+            task: Mutex::new(Some(task)),
             local,
             public,
         })
+    }
+
+    /// Stop the bridge: its connections are dropped, and its UDP socket is closed by the time
+    /// this returns, so its address can be bound again at once (a node started again on a
+    /// fixed `bind`). Dropping a bridge stops it too, but closes the socket only some time
+    /// after. A bridge stopped serves nothing more.
+    pub async fn shutdown(&self) {
+        let task = self
+            .task
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(task) = task {
+            task.abort();
+            // A task aborted has dropped what it held, its socket among it, once it is
+            // awaited.
+            let _ = task.await;
+        }
     }
 
     /// The UDP address the bridge is bound to.
@@ -193,7 +219,11 @@ impl Bridge {
     /// Whether the bridge is still running (a panic in its task would end it).
     #[must_use]
     pub fn is_running(&self) -> bool {
-        !self.task.is_finished()
+        self.task
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
     }
 
     /// Join the swarms of a verified hash list: one per rendition whose VOD playlist is in

@@ -8,7 +8,7 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The store a viewer's videos are in (`Config::store`).
@@ -765,11 +765,22 @@ pub fn renamed(e: &io::Error) -> bool {
 
 /// Write `bytes` to `path` so that a reader finds the old file or the whole new one: a
 /// temporary file of this write's own beside it (created exclusively, never shared with
-/// another write), synced, then renamed over it, and the directory synced so that the rename
-/// lasts. An error before the rename leaves the old file. One after it, when the directory
-/// cannot be synced, says so ([`renamed`]): the new file is in place, but may not last (on
-/// Windows, where a directory cannot be opened, the rename is all there is).
+/// another write, mode 0600 on Unix), synced, then renamed over it, and the directory synced
+/// so that the rename lasts. An error before the rename leaves the old file. One after it,
+/// when the directory cannot be synced, says so ([`renamed`]): the new file is in place, but
+/// may not last (on Windows, where a directory cannot be opened, the rename is all there is).
+///
+/// The file is its owner's alone whatever the umask: these files say what a user watches,
+/// keeps and publishes. [`stage`] and [`Staged::commit`] are the same write in two steps.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    stage(path, bytes)?.commit()
+}
+
+/// The first step of [`write_atomic`]: `bytes` written and synced to a temporary file of its
+/// own beside `path`, not yet in its place. [`Staged::commit`] puts it there; dropped
+/// uncommitted, it is removed, and `path` is as it was. A process that ends in between
+/// leaves `path` as it was too, and the temporary file (`.<name>.tmp-…`) beside it.
+pub fn stage(path: &Path, bytes: &[u8]) -> io::Result<Staged> {
     let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(io::Error::other(format!(
             "not a file path: {}",
@@ -782,19 +793,48 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         std::process::id(),
         WRITE_SEQ.fetch_add(1, Ordering::Relaxed)
     ));
-    let mut created = false;
-    let written = (|| {
-        let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-        created = true;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        fs::rename(&tmp, path)
-    })();
-    if written.is_err() && created {
-        let _ = fs::remove_file(&tmp);
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
     }
-    written?;
-    sync_dir(dir).map_err(|e| io::Error::other(NotDurable(e)))
+    let mut file = options.open(&tmp)?;
+    let staged = Staged {
+        tmp,
+        path: path.to_path_buf(),
+        done: false,
+    };
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(staged)
+}
+
+/// A file [`stage`] wrote beside its place and synced, not yet renamed over it.
+#[derive(Debug)]
+pub struct Staged {
+    tmp: PathBuf,
+    path: PathBuf,
+    done: bool,
+}
+
+impl Staged {
+    /// Rename it over its place, then sync the directory: as [`write_atomic`] after its write.
+    pub fn commit(mut self) -> io::Result<()> {
+        fs::rename(&self.tmp, &self.path)?;
+        self.done = true;
+        let dir = self.path.parent().unwrap_or(Path::new("."));
+        sync_dir(dir).map_err(|e| io::Error::other(NotDurable(e)))
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if !self.done {
+            let _ = fs::remove_file(&self.tmp);
+        }
+    }
 }
 
 /// Make a rename in `dir` durable.
@@ -1417,6 +1457,36 @@ mod tests {
         assert!(renamed(&io::Error::other(NotDurable(io::Error::other(
             "no sync"
         )))));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_written_is_its_owner_s_alone_and_a_staged_one_waits_for_its_commit() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tmp("atomic-mode");
+        let path = dir.join("f.json");
+        write_atomic(&path, b"one").unwrap();
+        // Whatever the umask, and over a file that was open to others.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        write_atomic(&path, b"two").unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&path), 0o600);
+        // Staged: the old file stays until the commit; dropped, nothing is left of it.
+        let staged = stage(&path, b"three").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"two");
+        drop(staged);
+        assert_eq!(fs::read(&path).unwrap(), b"two");
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            1,
+            "no temporary file left"
+        );
+        stage(&path, b"four").unwrap().commit().unwrap();
+        assert_eq!(
+            (fs::read(&path).unwrap(), mode(&path)),
+            (b"four".to_vec(), 0o600)
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

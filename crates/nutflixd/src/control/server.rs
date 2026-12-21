@@ -145,8 +145,9 @@ pub struct Listener {
     dir: crate::private::Private,
     /// The socket's name in `dir`.
     name: OsString,
-    /// Held for the listener's life: one node for a control directory.
-    _lock: File,
+    /// Held for the listener's life, and by any copy [`Listener::lock`] gave: one node for a
+    /// control directory.
+    lock: File,
     own_uid: u32,
     allow_uids: Vec<u32>,
     allow_shutdown: bool,
@@ -274,7 +275,7 @@ impl Listener {
             path,
             dir,
             name,
-            _lock: lock,
+            lock,
             own_uid,
             allow_uids,
             allow_shutdown,
@@ -317,6 +318,14 @@ impl Listener {
     /// The socket's path.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// The lock on the control directory, as another descriptor: the lock is held until the
+    /// listener and every such copy are gone. A node that keeps one until its process exits
+    /// keeps a second node off the directory while it still writes, after it stopped
+    /// serving.
+    pub fn lock(&self) -> std::io::Result<File> {
+        self.lock.try_clone()
     }
 
     /// Turns true once a client's `shutdown` has been answered. The node watches it and
@@ -825,7 +834,7 @@ fn made(reply: &Reply) -> String {
 /// is too, and a handler's address is no better known. Nor is an address that holds a key
 /// where the rest of it is: a video id may be a whole nsec, and a network may begin one.
 /// Both are checked as a `hello`'s client name is ([`proto::holds_key`]).
-fn address(a: &str) -> String {
+pub(super) fn address(a: &str) -> String {
     match nfx_proto::beacon::parse_a_tag(a) {
         Ok((_creator, video))
             if !proto::holds_key(video.namespace().network())

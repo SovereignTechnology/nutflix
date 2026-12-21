@@ -3624,7 +3624,12 @@ impl Daemon {
 
     /// Stop everything: tasks, the embedded relay, the relay clients and the node, whose
     /// blobs store is released even while a pending call still holds this daemon, so a
-    /// new daemon can open the same store at once.
+    /// new daemon can open the same store at once. So are the sockets it listens on (the
+    /// STUN responder, the tracker, the embedded relay, the origin, the bridge and the mesh
+    /// endpoint): their addresses can be bound again once this returns. The iroh endpoint's
+    /// own sockets are closed only once nothing holds this daemon any more (iroh closes them
+    /// when its last handle is dropped): a node started again on a fixed `iroh_bind` waits
+    /// for that first.
     pub async fn shutdown(&self) {
         // Taken under the lock `spawn` holds: from here on, nothing more is spawned.
         let mut tasks = self
@@ -3654,6 +3659,10 @@ impl Daemon {
         // Leave the mesh's rooms first: a `disconnect` to its relays, best effort, 2 s at most.
         if let Some(mesh) = &self.shared.mesh {
             mesh.shutdown().await;
+        }
+        // Its socket is closed here, not when the last holder of this daemon lets go.
+        if let Some(bridge) = &self.shared.bridge {
+            bridge.shutdown().await;
         }
         if let Some(lookup) = &self.shared.lookup {
             lookup.shutdown().await;

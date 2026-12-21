@@ -90,6 +90,13 @@ impl Stored {
         Ok(stored)
     }
 
+    /// [`Stored::save`] in two steps ([`keep::stage`]): written beside `path` and synced now,
+    /// and put in its place only by [`keep::Staged::commit`]. Dropped uncommitted, `path` is
+    /// as it was.
+    pub fn stage(&self, path: &Path) -> std::io::Result<keep::Staged> {
+        keep::stage(path, &serde_json::to_vec_pretty(self)?)
+    }
+
     /// Write it to `path` so that a reader finds the old file or the whole new one.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         match keep::write_atomic(path, &serde_json::to_vec_pretty(self)?) {
@@ -145,6 +152,31 @@ pub fn checked(url: &str, scheme: &str) -> Option<Url> {
         }
     };
     public.then_some(parsed)
+}
+
+/// A relay URL the command line gave, as `settings.get` reports it (§4.5): without its user
+/// info, query and fragment, any of which may carry a token. As given when it has none of
+/// them. `None` for one that is not a URL: it is not reported.
+#[must_use]
+pub fn shown(url: &str) -> Option<String> {
+    let mut parsed = Url::parse(url).ok()?;
+    if parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.query().is_none()
+        && parsed.fragment().is_none()
+    {
+        return Some(url.to_owned());
+    }
+    // Neither fails for a URL with a host, the only kind that has user info to take out;
+    // one it stayed in is not reported.
+    let _ = parsed.set_username("");
+    let _ = parsed.set_password(None);
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    Some(parsed.into())
 }
 
 /// Whether every address the host of `url` (an iroh relay's, already [`checked`]) resolves
@@ -219,6 +251,29 @@ mod tests {
         }
         assert!(checked("https://relay.example.org", "https").is_some());
         assert!(checked("https://[::1]", "https").is_none());
+    }
+
+    #[test]
+    fn a_relay_from_the_command_line_is_shown_without_what_may_carry_a_token() {
+        for (given, want) in [
+            ("wss://relay.example.org", Some("wss://relay.example.org")),
+            ("ws://127.0.0.1:7777", Some("ws://127.0.0.1:7777")),
+            (
+                "wss://user:pw@relay.example.org/nfx?token=x#top",
+                Some("wss://relay.example.org/nfx"),
+            ),
+            (
+                "wss://token@relay.example.org",
+                Some("wss://relay.example.org/"),
+            ),
+            (
+                "https://relay.example.org/?auth=x",
+                Some("https://relay.example.org/"),
+            ),
+            ("not a url", None),
+        ] {
+            assert_eq!(shown(given).as_deref(), want, "{given}");
+        }
     }
 
     #[tokio::test]

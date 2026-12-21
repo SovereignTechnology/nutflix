@@ -399,8 +399,11 @@ async fn a_package_is_published_over_the_socket_once_per_attempt() {
     let package = dir.join("package");
     std::fs::create_dir_all(&package).unwrap();
     let (_, vector) = vector_package(&package);
-    // Whatever the umask: a package writable by group or other is refused, as below.
+    // Whatever the umask: a package writable by group or other is refused, as below, and so
+    // is one whose store is.
     std::fs::set_permissions(&package, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let package_store = package.join("store");
+    std::fs::set_permissions(&package_store, std::fs::Permissions::from_mode(0o755)).unwrap();
     let options = ControlOptions {
         socket: socket(&dir),
         pinned: Pinned {
@@ -478,7 +481,11 @@ async fn a_package_is_published_over_the_socket_once_per_attempt() {
     assert!(v.held > 0 && v.held == v.size, "{v:?}");
     let store = FsStore::open(dir.join("store")).unwrap();
     assert!(store.has(&vector.root_hex()));
-    assert!(state.join("published.json").exists());
+    // The state directory and what is written there are the node's user's alone.
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&state), 0o700);
+    assert_eq!(mode(&state.join("published.json")), 0o600);
+    assert_eq!(mode(&state.join("kept.json")), 0o600);
     // Its files are never deleted over the socket; the entry may go.
     let remove = |delete_files| {
         Call::Remove(proto::Remove {
@@ -517,6 +524,9 @@ async fn a_package_is_published_over_the_socket_once_per_attempt() {
     std::fs::set_permissions(&package, std::fs::Permissions::from_mode(0o775)).unwrap();
     assert_eq!(c.refused(&publish(6, &package)).await, invalid);
     std::fs::set_permissions(&package, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&package_store, std::fs::Permissions::from_mode(0o775)).unwrap();
+    assert_eq!(c.refused(&publish(10, &package)).await, invalid);
+    std::fs::set_permissions(&package_store, std::fs::Permissions::from_mode(0o755)).unwrap();
     let kept: PublishStatusOk = c.call(&status(6)).await.unwrap();
     assert_eq!(
         (kept.error, kept.field.as_deref()),
@@ -561,6 +571,7 @@ async fn settings_the_node_would_not_start_on_are_undone() {
     let dir = Scratch::new("settings");
     let state = dir.join("state");
     std::fs::create_dir_all(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
     // One video in the library: what gives the embedded relay a namespace. Sharing off, the
     // node has none, and does not start.
     let creator = Keys::generate().public_key().to_hex();
@@ -580,19 +591,24 @@ async fn settings_the_node_would_not_start_on_are_undone() {
         pinned: Pinned::default(),
     };
     let path = options.socket.path.clone();
+    // On fixed ports: the start that fails binds some of them, and the old node, started
+    // again, binds them all again.
+    let fixed = Fixed::pick();
     let served = Served::start(
         Config {
             keys: Some(Keys::generate()),
             store: dir.join("store"),
             state: Some(state.clone()),
-            embed_relay: Some("127.0.0.1:0".parse().unwrap()),
+            embed_relay: Some(free_tcp()),
             no_portmapper: true,
-            ..Config::default()
+            ..fixed.config()
         },
         options,
     )
     .await
     .unwrap();
+    let relay_at = served.daemon().unwrap().relay_url.clone();
+    fixed.bound_by(&served.daemon().unwrap());
     let (mut c, hello) = Client::connect(&path).await;
     assert!(hello.pinned.is_empty());
     let relays = |urls: &[&str]| SettingsPatch {
@@ -650,8 +666,9 @@ async fn settings_the_node_would_not_start_on_are_undone() {
         SettingsSetOk { restarted: false }
     );
 
-    // Sharing off: the embedded relay has no namespace, so the node does not start. The old
-    // settings are written back and the node runs on them.
+    // Sharing off: the embedded relay has no namespace, so the node does not start. The
+    // settings file is never written, and the node runs on the old settings again, on the
+    // same addresses.
     let off = SettingsPatch {
         seeding: Some(false),
         ..SettingsPatch::default()
@@ -662,12 +679,30 @@ async fn settings_the_node_would_not_start_on_are_undone() {
     );
     let got: SettingsGetOk = c.call(&Call::SettingsGet).await.unwrap();
     assert!(got.settings.seeding);
-    let written: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-    assert_eq!(written["seeding"], Value::Bool(true));
+    assert!(
+        !file.exists(),
+        "only settings a node started on are written"
+    );
+    assert_eq!(
+        std::fs::read_dir(&state)
+            .unwrap()
+            .filter(|e| e
+                .as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".tmp-"))
+            .count(),
+        0,
+        "nothing staged is left"
+    );
     let status: StatusOk = c.call(&Call::Status).await.unwrap();
     assert!(status.seeding_on);
-    assert!(served.daemon().is_some());
-    // That one wrote the settings: another within 10 s is refused, whatever it asks.
+    let again = served.daemon().unwrap();
+    fixed.bound_by(&again);
+    assert_eq!(again.relay_url, relay_at);
+    drop(again);
+    // That one changed the settings: another within 10 s is refused, whatever it asks.
     let cap = SettingsPatch {
         cap_bytes: Some(1 << 40),
         ..SettingsPatch::default()
@@ -677,6 +712,121 @@ async fn settings_the_node_would_not_start_on_are_undone() {
         ErrorBody::new(ErrorCode::RateLimited)
     );
 
+    drop(c);
+    served.shutdown().await.unwrap();
+}
+
+/// An address no one holds now: bound to port 0 and let go of.
+fn free_tcp() -> std::net::SocketAddr {
+    std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+}
+
+fn free_udp() -> std::net::SocketAddr {
+    std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+}
+
+/// Fixed addresses for every socket of a node that has one (but the mesh, which needs a
+/// relay): what a restart must find free again.
+struct Fixed {
+    iroh: std::net::SocketAddr,
+    tracker: std::net::SocketAddr,
+    bridge: std::net::SocketAddr,
+    stun: std::net::SocketAddr,
+    origin: std::net::SocketAddr,
+}
+
+impl Fixed {
+    fn pick() -> Self {
+        Self {
+            iroh: free_udp(),
+            tracker: free_tcp(),
+            bridge: free_udp(),
+            stun: free_udp(),
+            origin: free_tcp(),
+        }
+    }
+
+    fn config(&self) -> Config {
+        Config {
+            iroh_bind: Some(self.iroh),
+            embed_tracker: Some(self.tracker),
+            bridge: Some(self.bridge),
+            stun: Some(self.stun),
+            origin: Some(self.origin),
+            ..Config::default()
+        }
+    }
+
+    /// `daemon` is bound on every one of them.
+    fn bound_by(&self, daemon: &Daemon) {
+        assert_eq!(
+            (
+                daemon.bridge_addr,
+                daemon.stun_addr,
+                daemon.origin_addr,
+                daemon.tracker_url.clone()
+            ),
+            (
+                Some(self.bridge),
+                Some(self.stun),
+                Some(self.origin),
+                Some(format!("ws://{}", self.tracker))
+            )
+        );
+        // The iroh socket is the one address that is not reported: it is taken.
+        assert!(std::net::UdpSocket::bind(self.iroh).is_err());
+    }
+}
+
+/// A restart finds the addresses the node it stopped had bound free again, though something
+/// still held that node for a while: every socket on a fixed port, the iroh one among them,
+/// is let go of before the new node binds it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_binds_the_same_fixed_ports_again() {
+    let dir = Scratch::new("fixed-ports");
+    let options = ControlOptions {
+        socket: socket(&dir),
+        pinned: Pinned::default(),
+    };
+    let path = options.socket.path.clone();
+    let fixed = Fixed::pick();
+    let served = Served::start(
+        Config {
+            keys: Some(Keys::generate()),
+            store: dir.join("store"),
+            no_portmapper: true,
+            ..fixed.config()
+        },
+        options,
+    )
+    .await
+    .unwrap();
+    let before = served.daemon().unwrap();
+    fixed.bound_by(&before);
+    // Held a second into the restart, as a read under way would hold it.
+    let holder = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        drop(before);
+    });
+    let (mut c, _) = Client::connect(&path).await;
+    let off = SettingsPatch {
+        seeding: Some(false),
+        ..SettingsPatch::default()
+    };
+    assert_eq!(
+        c.settings(off).await.unwrap(),
+        SettingsSetOk { restarted: true }
+    );
+    holder.await.unwrap();
+    fixed.bound_by(&served.daemon().unwrap());
+    let status: StatusOk = c.call(&Call::Status).await.unwrap();
+    assert!(!status.seeding_on);
     drop(c);
     served.shutdown().await.unwrap();
 }
@@ -819,6 +969,11 @@ async fn run_control_refuses_what_cannot_work_and_stops_when_asked() {
     let store = store.to_str().unwrap();
     let sock = dir.join("control").join("socket");
     let sock = sock.to_str().unwrap();
+    // A state directory open to group or others: `--control` refuses it, before it serves.
+    let open_state = dir.join("open-state");
+    std::fs::create_dir_all(&open_state).unwrap();
+    std::fs::set_permissions(&open_state, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let open_state = open_state.to_str().unwrap();
     for (args, says) in [
         (vec!["--control-allow-shutdown"], "needs --control"),
         (vec!["--control-group", "0"], "needs --control"),
@@ -836,6 +991,7 @@ async fn run_control_refuses_what_cannot_work_and_stops_when_asked() {
             vec!["--control", sock, "--control-allow-uid", "54321"],
             "--control-group",
         ),
+        (vec!["--control", sock, "--state", open_state], "chmod 700"),
     ] {
         let mut all = vec!["run", "--store", store];
         all.extend(&args);

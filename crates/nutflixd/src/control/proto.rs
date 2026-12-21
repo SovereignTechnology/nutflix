@@ -92,6 +92,23 @@ pub mod setting {
     pub const SEEDING: &str = "seeding";
 }
 
+/// Every text a `list` video's `detail` may carry (§4.3), one per cause. A node sends no
+/// other: the cause in full, which may name a path, a relay or a peer, goes to its stderr.
+pub mod detail {
+    /// `unannounced`: the library's videos are not started while sharing is off.
+    pub const SHARING_OFF: &str = "sharing is off";
+    /// `unannounced`: the node runs nothing for it (kept in part, or not started yet).
+    pub const NOT_STARTED: &str = "not started";
+    /// `unannounced`: its beacon was not taken by a relay it was due on.
+    pub const NO_BEACON: &str = "no relay took its beacon";
+    /// `awaiting_relay`: no iroh relay is reached yet, so its beacons would name none.
+    pub const AWAITING_RELAY: &str = "waiting for an iroh relay";
+    /// `failed`: the node's stderr says why.
+    pub const FAILED: &str = "failed; the node's log says why";
+    /// All of them.
+    pub const ALL: &[&str] = &[SHARING_OFF, NOT_STARTED, NO_BEACON, AWAITING_RELAY, FAILED];
+}
+
 /// Every name an error's `field` may carry (§3): the parameters of the methods, and the
 /// settings. A node sends no other.
 pub const FIELDS: &[&str] = &[

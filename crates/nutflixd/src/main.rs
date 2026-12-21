@@ -294,8 +294,32 @@ fn usage() -> ExitCode {
     ExitCode::from(2)
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+/// How long the exit waits for work a stop cut off and that still runs off the runtime (a
+/// `publish` copying a package stops at its next file or mebibyte): past it, the process ends
+/// anyway.
+const EXIT_WAIT: Duration = Duration::from_secs(5);
+
+/// The control directory's lock (`run --control`), kept until the process exits: never
+/// dropped, so no second node takes the directory while this one still writes.
+static CONTROL_LOCK: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
+
+fn main() -> ExitCode {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            status!("nutflixd: no runtime: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let code = runtime.block_on(main_on_runtime());
+    runtime.shutdown_timeout(EXIT_WAIT);
+    code
+}
+
+async fn main_on_runtime() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("key") => key_cmd(&args[1..]),
@@ -676,6 +700,12 @@ async fn run(args: &[String]) -> Result<()> {
     let (daemon, mut served) = match control {
         Some(options) => {
             let served = Served::start(cfg, options).await?;
+            match served.lock() {
+                Ok(lock) => {
+                    let _ = CONTROL_LOCK.set(lock);
+                }
+                Err(e) => status!("control: the lock is held until the stop only: {e}"),
+            }
             let daemon = served
                 .daemon()
                 .ok_or_else(|| Error::Config("the node did not start".into()))?;
@@ -733,25 +763,21 @@ async fn run(args: &[String]) -> Result<()> {
     // `disconnect`, and the relays and the node close.
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     // Behind the socket the daemon changes when its settings do: each tick reads the one
-    // running.
+    // running, and lets go of it before the next wait, since a restart waits until nothing
+    // holds the daemon it stopped.
     let plain = served.is_none().then_some(daemon);
     loop {
-        let Some(daemon) = plain
-            .clone()
-            .or_else(|| served.as_ref().and_then(Served::daemon))
-        else {
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => break,
-                _ = term.recv() => break,
-                () = stopped(&mut served) => break,
-                _ = tick.tick() => continue,
-            }
-        };
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
             _ = term.recv() => break,
             () = stopped(&mut served) => break,
             _ = tick.tick() => {
+                let Some(daemon) = plain
+                    .clone()
+                    .or_else(|| served.as_ref().and_then(Served::daemon))
+                else {
+                    continue;
+                };
                 let now = daemon.state();
                 for (a, s) in &now {
                     if last.get(a) != Some(s) {

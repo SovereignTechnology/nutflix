@@ -14,13 +14,25 @@
 //! - **The published record** is the library's ([`library::PUBLISHED_FILE`], beside its
 //!   `kept.json`): a `publish` records the address and the files of its hash list before it
 //!   copies them into the store, and the library's `remove` keeps to it.
+//! - **The settings file holds settings a node started on.** A `settings.set` that restarts
+//!   writes the new file beside the old one first, and puts it in its place only once the
+//!   node started on it: a stop or a crash in between leaves the old file, which the next
+//!   start reads (§4.5).
+//! - **A restart finds the old node's addresses free.** The old daemon is stopped, which
+//!   closes what it listens on, and the new one is started only once nothing holds the old
+//!   one any more and every fixed address it bound can be bound again, waiting at most
+//!   [`RELEASE_WAIT`].
+//! - **The state directory and its files are the user's alone**: the directory is made
+//!   0700, and `settings.json`, `kept.json` and `published.json` are written 0600.
 //!
 //! Every call to the library and the daemon is made here, in the methods below, and through
 //! nothing else: a change to either one's interface touches this file only.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use nfx_proto::beacon::parse_a_tag;
@@ -32,11 +44,11 @@ use super::proto::{
     LookupOk, PathKind, Peer, PublishOk, PublishStatusOk, RemoveOk, Route, RoutesOk, Settings,
     SettingsGetOk, SettingsPatch, SettingsSetOk, SourcesOk, State, StatusOk, Video, cap, setting,
 };
-use super::server::{Answer, Handler, answer};
+use super::server::{self, Answer, Handler, answer};
 use super::settings::{self, Stored};
 use crate::Result;
 use crate::daemon::{Config, Daemon, VideoState};
-use crate::keep::Reason as Kept;
+use crate::keep::{self, Reason as Kept};
 use crate::key::KeyDir;
 use crate::library::{self, Library, LibraryError, Listed};
 use crate::package::{self, ImportError};
@@ -55,6 +67,10 @@ const MAX_PEERS: usize = 100;
 /// What a `list` page may take of a frame for its videos: the rest is ample for the reply
 /// around them, its numbers and its cursor.
 const PAGE_ROOM: usize = proto::MAX_FRAME - 2048;
+/// How long a restart waits for the daemon it stopped to be let go of (a read under way holds
+/// it, a `lookup` up to [`library::LOOKUP_WAIT`]) and for the fixed addresses it bound to be
+/// free, before it starts the next one anyway.
+pub const RELEASE_WAIT: Duration = Duration::from_secs(15);
 
 /// Which settings the node's command line fixed (§4.5): `--relay`, `--iroh-relay`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -86,6 +102,9 @@ pub struct Manager {
     creating: tokio::sync::Mutex<()>,
     /// Turns true when the daemon could not be started again at all.
     broken: watch::Sender<bool>,
+    /// Set when the node stops: a `publish` still copying a package stops at its next file
+    /// or chunk ([`package::import`]).
+    cut: Arc<AtomicBool>,
 }
 
 /// The daemon, while one runs, and what holds it.
@@ -163,7 +182,7 @@ impl Manager {
     /// set; `pinned`, which of the settings it fixed.
     pub async fn start(base: Config, pinned: Pinned) -> Result<Arc<Self>> {
         let state = state_dir(&base);
-        std::fs::create_dir_all(&state)?;
+        make_state(&state)?;
         let keys = KeyDir::open(&state.join(KEYS_DIR))?;
         let settings = Stored::load(&state.join(settings::FILE))?;
         let library = Library::open(state.join(KEPT_FILE), settings.cap_bytes)?;
@@ -185,6 +204,7 @@ impl Manager {
             attempts: Mutex::new(Attempts::default()),
             creating: tokio::sync::Mutex::new(()),
             broken: watch::channel(false).0,
+            cut: Arc::new(AtomicBool::new(false)),
         };
         let daemon = manager.start_daemon(&settings).await?;
         lock(&manager.node).daemon = Some(daemon);
@@ -209,6 +229,12 @@ impl Manager {
         if let Some(daemon) = daemon {
             daemon.shutdown().await;
         }
+    }
+
+    /// The node stops: a `publish` copying a package gives up at its next file, or at the
+    /// next mebibyte of one, and what it copied so far stays (§4.9). Nothing else changes.
+    pub fn cut_off(&self) {
+        self.cut.store(true, Ordering::Relaxed);
     }
 
     fn has_key(&self) -> bool {
@@ -254,12 +280,18 @@ impl Manager {
         lock(&self.node).settings.seeding
     }
 
-    /// The settings in force: the command line's where it fixed them, else the file's.
+    /// The settings in force: the command line's where it fixed them, else the file's. A
+    /// relay of the command line's is reported without its user info, query and fragment
+    /// ([`settings::shown`]).
     fn settings_now(&self) -> Settings {
         let stored = lock(&self.node).settings.clone();
         Settings {
             relays: if self.pinned.relays {
-                self.base.relays.clone()
+                self.base
+                    .relays
+                    .iter()
+                    .filter_map(|u| settings::shown(u.as_str()))
+                    .collect()
             } else {
                 stored.relays
             },
@@ -267,7 +299,7 @@ impl Manager {
                 self.base
                     .iroh_relays
                     .iter()
-                    .map(ToString::to_string)
+                    .filter_map(|u| settings::shown(&u.to_string()))
                     .collect()
             } else {
                 stored.iroh_relays
@@ -582,7 +614,9 @@ impl Manager {
             != (&old.relays, &old.iroh_relays, old.seeding);
         let path = self.state.join(settings::FILE);
         if !restart {
-            new.save(&path).map_err(|e| failed("settings.set", &e))?;
+            save_off(new.clone(), path)
+                .await
+                .map_err(|e| failed("settings.set", &e))?;
             self.library.set_cap(new.cap_bytes);
             lock(&self.node).settings = new;
             *last = Some(Instant::now());
@@ -599,39 +633,91 @@ impl Manager {
         let Some(old_daemon) = old_daemon else {
             return Err(refused(ErrorCode::Unavailable));
         };
-        if let Err(e) = new.save(&path) {
-            lock(&self.node).daemon = Some(old_daemon);
-            return Err(failed("settings.set", &e));
-        }
-        *last = Some(Instant::now());
-        old_daemon.shutdown().await;
-        drop(old_daemon);
-        crate::status!("control: settings: starting the node again");
-        match self.start_daemon(&new).await {
-            Ok(daemon) => {
-                self.library.set_cap(new.cap_bytes);
-                let mut node = lock(&self.node);
-                node.settings = new;
-                node.daemon = Some(daemon);
-                answer(&SettingsSetOk { restarted: true })
+        // Written beside the old file now, and put in its place only once a node started on
+        // it: the file a start reads always holds settings a node started on. A stop or a
+        // crash before then leaves the old one.
+        let staged = match stage_off(new.clone(), path).await {
+            Ok(staged) => staged,
+            Err(e) => {
+                lock(&self.node).daemon = Some(old_daemon);
+                return Err(failed("settings.set", &e));
             }
+        };
+        *last = Some(Instant::now());
+        self.stop_daemon(old_daemon).await;
+        crate::status!("control: settings: starting the node again");
+        let started = match self.start_daemon(&new).await {
+            Ok(daemon) => match commit_off(staged).await {
+                Ok(()) => Some(daemon),
+                Err(e) => {
+                    crate::status!(
+                        "control: settings: the node started on them, but they could not be \
+                         written, so it goes back to the old ones: {e}"
+                    );
+                    self.stop_daemon(daemon).await;
+                    None
+                }
+            },
             Err(e) => {
                 crate::status!("control: settings: the node did not start on them: {e}");
-                // Nothing changed: the old file, and a node on it.
-                if let Err(e) = old.save(&path) {
-                    crate::status!(
-                        "control: settings: the old ones could not be written back: {e}"
-                    );
-                }
-                match self.start_daemon(&old).await {
-                    Ok(daemon) => lock(&self.node).daemon = Some(daemon),
-                    Err(e) => {
-                        crate::status!("control: settings: nor on the old ones, so it stops: {e}");
-                        self.broken.send_replace(true);
-                    }
-                }
-                Err(ErrorBody::about(ErrorCode::Internal, "settings"))
+                drop(staged);
+                // What the failed start bound is let go of in its own time.
+                self.settle(None).await;
+                None
             }
+        };
+        if let Some(daemon) = started {
+            self.library.set_cap(new.cap_bytes);
+            let mut node = lock(&self.node);
+            node.settings = new;
+            node.daemon = Some(daemon);
+            return answer(&SettingsSetOk { restarted: true });
+        }
+        // Nothing changed: the old file, never replaced, and a node on it.
+        match self.start_daemon(&old).await {
+            Ok(daemon) => lock(&self.node).daemon = Some(daemon),
+            Err(e) => {
+                crate::status!("control: settings: nor on the old ones, so it stops: {e}");
+                self.broken.send_replace(true);
+            }
+        }
+        Err(ErrorBody::about(ErrorCode::Internal, "settings"))
+    }
+
+    /// Stop `daemon`, let go of it, and wait until it is let go of everywhere and its fixed
+    /// addresses are free ([`Manager::settle`]).
+    async fn stop_daemon(&self, daemon: Arc<Daemon>) {
+        daemon.shutdown().await;
+        let gone = Arc::downgrade(&daemon);
+        drop(daemon);
+        self.settle(Some(gone)).await;
+    }
+
+    /// Wait, at most [`RELEASE_WAIT`], until nothing holds the daemon `gone` any more (iroh
+    /// closes its sockets only then) and every fixed address a daemon on the command line
+    /// binds can be bound again: one stopped, or a start that failed part way, has let go of
+    /// them all. Past the wait the next start goes ahead, and fails if one is still taken.
+    async fn settle(&self, gone: Option<Weak<Daemon>>) {
+        let fixed = fixed_addrs(&self.base);
+        let by = tokio::time::Instant::now() + RELEASE_WAIT;
+        loop {
+            let held = gone.as_ref().is_some_and(|g| g.strong_count() > 0);
+            if !held && fixed.iter().all(bindable) {
+                return;
+            }
+            if tokio::time::Instant::now() >= by {
+                crate::status!(
+                    "control: settings: {} after {} s; starting the node anyway",
+                    if held {
+                        "the node stopped is still held"
+                    } else {
+                        "an address it bound is still taken"
+                    },
+                    RELEASE_WAIT.as_secs()
+                );
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 
@@ -788,6 +874,7 @@ impl Manager {
                 return Err(invalid("package"));
             }
             Ok(Err(ImportError::Store(e))) => return Err(failed("publish", &e)),
+            Ok(Err(ImportError::Cut)) => return Err(refused(ErrorCode::Unavailable)),
             Err(e) => return Err(failed("publish", &e)),
         };
         let a = format!(
@@ -807,19 +894,28 @@ impl Manager {
             .await
             .map_err(|e| failed("publish", &e))?;
         let store = daemon.store().clone();
-        let imported =
-            match tokio::task::spawn_blocking(move || package::import(inspected, &store)).await {
-                Ok(Ok(imported)) => imported,
-                Ok(Err(ImportError::Refused(why))) => {
-                    crate::status!("control: publish: {why}");
-                    return Err(invalid("package"));
-                }
-                Ok(Err(ImportError::Store(e))) => return Err(failed("publish", &e)),
-                Err(e) => return Err(failed("publish", &e)),
-            };
-        let forget = |why: ErrorBody| {
-            package::forget(daemon.store(), &imported.added);
-            why
+        let cut = Arc::clone(&self.cut);
+        let copied =
+            tokio::task::spawn_blocking(move || package::import(inspected, &store, &cut)).await;
+        let imported = match copied {
+            Ok(Ok(imported)) => imported,
+            Ok(Err(package::ImportFailed { error, added })) => {
+                let told = match error {
+                    // The node stops: what was copied stays, recorded above (§4.9).
+                    ImportError::Cut => {
+                        crate::status!("control: publish: cut off, the node stops");
+                        return Err(refused(ErrorCode::Unavailable));
+                    }
+                    ImportError::Refused(why) => {
+                        crate::status!("control: publish: {why}");
+                        invalid("package")
+                    }
+                    ImportError::Store(e) => failed("publish", &e),
+                };
+                self.forget_added(&daemon, added).await;
+                return Err(told);
+            }
+            Err(e) => return Err(failed("publish", &e)),
         };
         let about = About {
             title: &asked.title,
@@ -827,34 +923,51 @@ impl Manager {
             alt: asked.alt.as_deref(),
             tags: &asked.tags,
         };
-        let (event, manifest) = match sign_package(&creator, &imported.package, about).await {
-            Ok(signed) => signed,
+        let told = match sign_package(&creator, &imported.package, about).await {
+            Ok((event, manifest)) if manifest.a_tag() == a => {
+                match daemon.relays().publish(&event).await {
+                    Ok(n) => Ok((n, manifest)),
+                    Err(e) => {
+                        crate::status!("control: publish: no relay took it: {e}");
+                        Err(refused(ErrorCode::Unavailable))
+                    }
+                }
+            }
+            Ok(_) => Err(failed("publish", &"signed for another address")),
             Err(e) => {
                 crate::status!("control: publish: no manifest could be made of it: {e}");
-                return Err(forget(invalid("package")));
+                Err(invalid("package"))
             }
         };
-        if manifest.a_tag() != a {
-            return Err(forget(failed("publish", &"signed for another address")));
-        }
-        let accepted = match daemon.relays().publish(&event).await {
-            Ok(n) => n,
-            Err(e) => {
-                crate::status!("control: publish: no relay took it: {e}");
-                return Err(forget(refused(ErrorCode::Unavailable)));
+        let (accepted, manifest) = match told {
+            Ok(sent) => sent,
+            Err(told) => {
+                self.forget_added(&daemon, imported.added).await;
+                return Err(told);
             }
         };
         // Out already: a refusal now (an `add` took the last place since the check above)
         // would say nothing was sent. The client hears `internal`; stderr says what is out.
         // Its files stay, and stay recorded.
         if let Err(e) = self.library.keep_published(&daemon, &manifest).await {
-            crate::status!("control: publish: {a} went out to {accepted} relays but is not kept");
+            crate::status!(
+                "control: publish:{} went out to {accepted} relays but is not kept",
+                server::address(&a)
+            );
             return Err(failed("publish", &e));
         }
         Ok(PublishOk {
             a,
             relays: count(accepted),
         })
+    }
+
+    /// Take a failed publish's files back out of the store: those it copied in, but any a
+    /// video kept here names ([`Library::forget_added`]).
+    async fn forget_added(&self, daemon: &Daemon, added: Vec<String>) {
+        self.library
+            .forget_added(daemon.store().clone(), daemon.held_roots(), added)
+            .await;
     }
 
     fn publish_status(&self, attempt: &str) -> Answer {
@@ -957,6 +1070,81 @@ pub fn state_dir(cfg: &Config) -> PathBuf {
         .unwrap_or_else(|| crate::daemon::default_state(&cfg.store))
 }
 
+/// Make the state directory `dir` if it is missing: its parents as any directory, and itself
+/// 0700 on Unix, the user's alone. One that is there is left as it is: `run --control` checks
+/// it ([`super::run`]).
+fn make_state(dir: &Path) -> std::io::Result<()> {
+    if dir.is_dir() {
+        return Ok(());
+    }
+    if let Some(parent) = dir.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    match builder.create(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => Ok(()),
+        made => made,
+    }
+}
+
+/// [`Stored::save`], off the runtime.
+async fn save_off(stored: Stored, path: PathBuf) -> std::io::Result<()> {
+    tokio::task::spawn_blocking(move || stored.save(&path))
+        .await
+        .map_err(std::io::Error::other)?
+}
+
+/// [`Stored::stage`], off the runtime.
+async fn stage_off(stored: Stored, path: PathBuf) -> std::io::Result<keep::Staged> {
+    tokio::task::spawn_blocking(move || stored.stage(&path))
+        .await
+        .map_err(std::io::Error::other)?
+}
+
+/// [`keep::Staged::commit`], off the runtime. In place but perhaps not for good (the directory
+/// could not be synced) is in place: what every reader finds now, so not an error.
+async fn commit_off(staged: keep::Staged) -> std::io::Result<()> {
+    match tokio::task::spawn_blocking(move || staged.commit())
+        .await
+        .map_err(std::io::Error::other)?
+    {
+        Err(e) if keep::renamed(&e) => {
+            crate::status!("control: settings: {e}");
+            Ok(())
+        }
+        committed => committed,
+    }
+}
+
+/// The addresses of fixed port a daemon on `cfg` binds, `true` for TCP: what a restart waits
+/// to be free ([`Manager::settle`]). A port of 0 is any port, and never waited for.
+fn fixed_addrs(cfg: &Config) -> Vec<(bool, SocketAddr)> {
+    let udp = [cfg.iroh_bind, cfg.bridge, cfg.mesh_bind, cfg.stun];
+    let tcp = [cfg.embed_tracker, cfg.embed_relay, cfg.origin];
+    udp.into_iter()
+        .map(|a| (false, a))
+        .chain(tcp.into_iter().map(|a| (true, a)))
+        .filter_map(|(tcp, a)| a.filter(|a| a.port() != 0).map(|a| (tcp, a)))
+        .collect()
+}
+
+/// Whether `addr` can be bound now: bound and let go of at once. A TCP listener is bound as the
+/// daemon binds one, past a closed connection's wait.
+fn bindable(&(tcp, addr): &(bool, SocketAddr)) -> bool {
+    if tcp {
+        std::net::TcpListener::bind(addr).is_ok()
+    } else {
+        std::net::UdpSocket::bind(addr).is_ok()
+    }
+}
+
 /// The iroh relays of the settings file that resolve to public addresses only now; any
 /// other is left out, and said so on stderr (§4.5: checked at each start).
 async fn iroh_relays(urls: &[String]) -> Vec<iroh::RelayUrl> {
@@ -988,16 +1176,18 @@ fn short(peer: &str) -> String {
 }
 
 /// A state as the protocol says it, and the reason it carries.
-fn state(s: &VideoState) -> (State, Option<String>) {
+/// A video's state as `list` reports it, and its `detail`: one of [`proto::detail`]'s texts,
+/// never the cause in full (it may name a path, a relay or a peer; stderr has it).
+fn state(s: &VideoState) -> (State, Option<&'static str>) {
     match s {
         VideoState::Resolving => (State::Resolving, None),
         VideoState::Fetching => (State::Fetching, None),
         VideoState::Seeding => (State::Seeding, None),
         VideoState::Serving => (State::Serving, None),
         VideoState::Deleted => (State::Deleted, None),
-        VideoState::Unannounced(why) => (State::Unannounced, Some(why.clone())),
-        VideoState::AwaitingRelay(why) => (State::AwaitingRelay, Some(why.clone())),
-        VideoState::Failed(why) => (State::Failed, Some(why.clone())),
+        VideoState::Unannounced(_) => (State::Unannounced, Some(proto::detail::NO_BEACON)),
+        VideoState::AwaitingRelay(_) => (State::AwaitingRelay, Some(proto::detail::AWAITING_RELAY)),
+        VideoState::Failed(_) => (State::Failed, Some(proto::detail::FAILED)),
     }
 }
 
@@ -1006,14 +1196,14 @@ fn state(s: &VideoState) -> (State, Option<String>) {
 fn video(v: &Listed, seeding: bool) -> Video {
     let (state, detail) = match &v.state {
         Some(s) => state(s),
-        None if !seeding => (State::Unannounced, Some("sharing is off".to_owned())),
-        None => (State::Unannounced, Some("not started".to_owned())),
+        None if !seeding => (State::Unannounced, Some(proto::detail::SHARING_OFF)),
+        None => (State::Unannounced, Some(proto::detail::NOT_STARTED)),
     };
     Video {
         a: v.a.clone(),
         title: v.title.clone(),
         state,
-        detail: detail.map(|d| d.chars().take(proto::limit::DETAIL).collect()),
+        detail: detail.map(str::to_owned),
         paused: v.paused,
         // A reason a newer build wrote is not one this protocol names.
         reasons: v
@@ -1394,5 +1584,114 @@ mod tests {
         }
         assert!(m.call(1, Call::SettingsGet).await.is_ok());
         m.shutdown().await;
+    }
+
+    /// A video's `detail` is one of the fixed texts, never the cause in full, which may name
+    /// a path, a relay or a peer.
+    #[test]
+    fn a_detail_is_one_of_the_fixed_texts_and_never_the_cause() {
+        let cause = "wss://user:pw@relay.example.org refused /home/someone/store".to_owned();
+        for s in [
+            VideoState::Unannounced(cause.clone()),
+            VideoState::AwaitingRelay(cause.clone()),
+            VideoState::Failed(cause),
+        ] {
+            let detail = state(&s).1.unwrap();
+            assert!(proto::detail::ALL.contains(&detail), "{detail}");
+        }
+        for text in proto::detail::ALL {
+            assert!(text.chars().count() <= proto::limit::DETAIL);
+        }
+    }
+
+    /// The state directory a node makes is its user's alone, and so is each file it writes
+    /// there; a relay the command line fixed is echoed without what may carry a token.
+    #[tokio::test]
+    async fn the_state_is_the_user_s_alone_and_a_pinned_relay_echoes_no_token() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = scratch("modes");
+        let state = dir.join("deep").join("state");
+        let cfg = Config {
+            keys: Some(Keys::generate()),
+            store: dir.join("store"),
+            state: Some(state.clone()),
+            no_portmapper: true,
+            ..Config::default()
+        };
+        let mut m = Arc::into_inner(Manager::start(cfg, Pinned::default()).await.unwrap()).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&state), 0o700);
+        let cap = SettingsPatch {
+            cap_bytes: Some(1 << 30),
+            ..SettingsPatch::default()
+        };
+        let set = Call::SettingsSet(proto::SettingsSet { settings: cap });
+        m.call(1, set).await.unwrap();
+        assert_eq!(mode(&state.join(settings::FILE)), 0o600);
+        let a = address(&Keys::generate().public_key().to_hex(), 1);
+        m.library
+            .record_published(&a, [format!("{:064x}", 7)])
+            .await
+            .unwrap();
+        assert_eq!(mode(&state.join(library::PUBLISHED_FILE)), 0o600);
+
+        m.pinned = Pinned {
+            relays: true,
+            iroh_relays: true,
+        };
+        m.base.relays = vec![
+            "wss://user:pw@relay.example.org/nfx?token=x".into(),
+            "ws://127.0.0.1:7777".into(),
+        ];
+        m.base.iroh_relays = vec!["https://user:pw@iroh.example.org/?t=1".parse().unwrap()];
+        let got: proto::SettingsGetOk =
+            serde_json::from_value(m.call(1, Call::SettingsGet).await.unwrap()).unwrap();
+        assert_eq!(
+            got.settings.relays,
+            ["wss://relay.example.org/nfx", "ws://127.0.0.1:7777"]
+        );
+        assert_eq!(got.settings.iroh_relays, ["https://iroh.example.org/"]);
+        m.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The settings file holds settings a node started on: a restart cut off before its new
+    /// node started (here the call is dropped while it waits for the old node, still held, to
+    /// be let go of; a crash would be the same) leaves the old file, and the next start reads
+    /// it.
+    #[tokio::test]
+    async fn a_restart_cut_off_before_its_node_started_leaves_the_old_settings() {
+        let (m, _) = node("staged", 0, true).await;
+        let path = m.state.join(settings::FILE);
+        let held = m.daemon().unwrap();
+        let off = SettingsPatch {
+            seeding: Some(false),
+            ..SettingsPatch::default()
+        };
+        let set = Call::SettingsSet(proto::SettingsSet { settings: off });
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), m.call(1, set))
+                .await
+                .is_err(),
+            "the restart waits for the old node"
+        );
+        assert!(Stored::load(&path).unwrap().seeding, "the old file stays");
+        let left = std::fs::read_dir(&m.state)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".tmp-")
+            })
+            .count();
+        assert_eq!(left, 0, "a staged file dropped is removed");
+        drop(held);
+        let cfg = m.base.clone();
+        drop(m);
+        let again = Manager::start(cfg, Pinned::default()).await.unwrap();
+        assert!(again.settings_now().seeding, "started on the old settings");
+        again.shutdown().await;
     }
 }

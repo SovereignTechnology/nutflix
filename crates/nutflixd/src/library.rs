@@ -33,10 +33,10 @@
 //! Removing an entry and adding it again does not lift that. A video this node published is
 //! kept here with the reason `published` ([`Library::keep_published`]).
 //!
-//! One change runs at a time (add, pause, resume, remove, a record of what was published, and
-//! keeping it), held across the daemon's work for it, so a slow add holds up a pause by as
-//! long as its timeout at most, and a removal never deletes a file recorded published while it
-//! ran. A list or a lookup waits for none.
+//! One change runs at a time (add, pause, resume, remove, a record of what was published,
+//! keeping it, and taking a failed publish's files back out), held across the daemon's work
+//! for it, so a slow add holds up a pause by as long as its timeout at most, and a removal
+//! never deletes a file recorded published while it ran. A list or a lookup waits for none.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -430,35 +430,42 @@ impl Library {
     ) -> Result<(), LibraryError> {
         let (a, root) = (manifest.a_tag(), manifest.root_hex());
         let _ops = self.ops.lock().await;
-        let Some((files, size)) = keep::kept_files(daemon.store(), &root, None) else {
-            return Err(LibraryError::Invalid("package"));
-        };
-        if !files.iter().all(|f| daemon.store().has(f)) {
-            return Err(LibraryError::Invalid("package"));
-        }
+        // The store is read off the runtime.
+        let store = daemon.store().clone();
+        let at = root.clone();
+        let size = tokio::task::spawn_blocking(move || {
+            let (files, size) = keep::kept_files(&store, &at, None)?;
+            files.iter().all(|f| store.has(f)).then_some(size)
+        })
+        .await
+        .map_err(|e| LibraryError::Io(io::Error::other(e)))?
+        .ok_or(LibraryError::Invalid("package"))?;
         let before = {
-            let mut inner = self.lock();
+            let inner = self.lock();
             let before = inner.kept.get(&a).cloned();
             if before.is_none() && inner.kept.videos().len() >= MAX_KEPT {
                 return Err(LibraryError::Full);
             }
-            // Held at another revision: that one stops, recorded first.
-            if before
-                .as_ref()
-                .is_some_and(|old| old.root != root && !old.paused)
-            {
-                self.commit(&mut inner, |k| {
-                    if let Some(v) = k.get_mut(&a) {
-                        v.paused = true;
-                    }
-                })?;
-                if let Some(s) = daemon.state().get(&a) {
-                    inner.paused_in.insert(a.clone(), s.clone());
-                }
-                inner.renew(&a);
-            }
             before
         };
+        // Held at another revision: that one stops, recorded first.
+        if before
+            .as_ref()
+            .is_some_and(|old| old.root != root && !old.paused)
+        {
+            let was = daemon.state().get(&a).cloned();
+            self.commit_off(|k| {
+                if let Some(v) = k.get_mut(&a) {
+                    v.paused = true;
+                }
+            })
+            .await?;
+            let mut inner = self.lock();
+            if let Some(s) = was {
+                inner.paused_in.insert(a.clone(), s);
+            }
+            inner.renew(&a);
+        }
         let moved = before.as_ref().filter(|old| old.root != root);
         if let Some(old) = moved {
             if let Err(e) = daemon.release(&a, &old.root).await {
@@ -468,30 +475,27 @@ impl Library {
             self.lock().unreleased.remove(&a);
         }
         let started = daemon.seed(&a, &root, None).await?;
-        let recorded = {
-            let mut inner = self.lock();
-            let now = unix_now();
-            let entry = KeptVideo {
-                a: a.clone(),
-                root: root.clone(),
-                title: manifest.title.clone(),
-                size,
-                kept_at: before.as_ref().map_or(now, |b| b.kept_at),
-                last_watched: now,
-                renditions: None,
-                partial: false,
-                // `insert` keeps the reasons it had beside this one.
-                reasons: Reasons::of(Reason::Published),
-                paused: false,
-            };
-            let recorded = self.commit(&mut inner, |k| k.insert(entry));
-            if recorded.is_ok() {
-                inner.paused_in.remove(&a);
-                inner.unreleased.remove(&a);
-                inner.renew(&a);
-            }
-            recorded
+        let now = unix_now();
+        let entry = KeptVideo {
+            a: a.clone(),
+            root: root.clone(),
+            title: manifest.title.clone(),
+            size,
+            kept_at: before.as_ref().map_or(now, |b| b.kept_at),
+            last_watched: now,
+            renditions: None,
+            partial: false,
+            // `insert` keeps the reasons it had beside this one.
+            reasons: Reasons::of(Reason::Published),
+            paused: false,
         };
+        let recorded = self.commit_off(|k| k.insert(entry)).await;
+        if recorded.is_ok() {
+            let mut inner = self.lock();
+            inner.paused_in.remove(&a);
+            inner.unreleased.remove(&a);
+            inner.renew(&a);
+        }
         if let Err(e) = recorded {
             if started && daemon.release(&a, &root).await.is_err() {
                 if before.is_some() && moved.is_none() {
@@ -524,6 +528,71 @@ impl Library {
                 inner.kept = before;
                 Err(e)
             }
+        }
+    }
+
+    /// [`Library::commit`], for a change that holds the change lock (`ops`), which every change
+    /// of the list holds: the list is changed in a copy, written off the runtime with no lock a
+    /// list or a lookup takes held, and then it is the list. Until then a list shows it as it
+    /// was. When it cannot be saved nothing changed: an error.
+    async fn commit_off(&self, change: impl FnOnce(&mut Kept)) -> io::Result<()> {
+        let mut next = self.lock().kept.clone();
+        change(&mut next);
+        let path = self.path.clone();
+        let (next, saved) = tokio::task::spawn_blocking(move || {
+            let saved = next.save(&path);
+            (next, saved)
+        })
+        .await
+        .map_err(io::Error::other)?;
+        match saved {
+            Ok(()) => {}
+            Err(e) if keep::renamed(&e) => crate::status!("nutflixd: kept.json: {e}"),
+            Err(e) => return Err(e),
+        }
+        self.lock().kept = next;
+        Ok(())
+    }
+
+    /// Take back out of `store` the files a publish copied in that the store did not hold
+    /// before (`added`), when it went no further: each but those a video the library keeps
+    /// names, or a revision in `held` (the roots the node holds now, [`Daemon::held_roots`]),
+    /// whatever their state. The import found each of them missing, but another fetch may
+    /// have stored one since, and a video that counts on it then keeps it. Its hash list,
+    /// and every file that names, counts for such a video. When the hash list of one of them
+    /// is not in the store yet, nothing is taken out: what it will name is not known. Under
+    /// the change lock, and off the runtime.
+    pub async fn forget_added(&self, store: FsStore, held: BTreeSet<String>, added: Vec<String>) {
+        if added.is_empty() {
+            return;
+        }
+        let _ops = self.ops.lock().await;
+        let mut roots: BTreeSet<String> = self
+            .lock()
+            .kept
+            .videos()
+            .iter()
+            .map(|v| v.root.clone())
+            .collect();
+        roots.extend(held);
+        let done = tokio::task::spawn_blocking(move || {
+            let mut named = BTreeSet::new();
+            for root in &roots {
+                let Some(files) = named_by(&store, root) else {
+                    return false;
+                };
+                named.extend(files);
+            }
+            for sha in added.iter().filter(|sha| !named.contains(*sha)) {
+                let _ = store.remove(sha);
+            }
+            true
+        })
+        .await;
+        if !matches!(done, Ok(true)) {
+            crate::status!(
+                "nutflixd: publish: the files it copied stay: what a video the node keeps names is not all known"
+            );
         }
     }
 
@@ -812,25 +881,38 @@ impl Library {
         if files.is_empty() || !files.iter().all(|f| is_sha256_name(f)) {
             return Err(LibraryError::Invalid("files"));
         }
+        // Every change of the record holds the change lock: the record is not changed between
+        // the copy taken here and its write.
         let _ops = self.ops.lock().await;
-        let mut inner = self.lock();
-        if inner
-            .published
-            .videos
-            .get(a)
-            .is_some_and(|named| named.is_superset(&files))
-        {
-            return Ok(());
-        }
-        let mut next = inner.published.clone();
+        let mut next = {
+            let inner = self.lock();
+            if inner
+                .published
+                .videos
+                .get(a)
+                .is_some_and(|named| named.is_superset(&files))
+            {
+                return Ok(());
+            }
+            inner.published.clone()
+        };
         next.videos.entry(a.to_owned()).or_default().extend(files);
-        let bytes = serde_json::to_vec_pretty(&next).map_err(io::Error::from)?;
-        match keep::write_atomic(&self.published_path, &bytes) {
+        // Written off the runtime, with no lock a list or a removal's look takes held.
+        let path = self.published_path.clone();
+        let (next, written) = tokio::task::spawn_blocking(move || {
+            let written = serde_json::to_vec_pretty(&next)
+                .map_err(io::Error::from)
+                .and_then(|bytes| keep::write_atomic(&path, &bytes));
+            (next, written)
+        })
+        .await
+        .map_err(io::Error::other)?;
+        match written {
             Ok(()) => {}
             Err(e) if keep::renamed(&e) => crate::status!("nutflixd: {PUBLISHED_FILE}: {e}"),
             Err(e) => return Err(e.into()),
         }
-        inner.published = next;
+        self.lock().published = next;
         Ok(())
     }
 
@@ -1073,6 +1155,20 @@ impl Library {
 }
 
 /// What the cap leaves once every kept video is whole, exactly.
+/// The files the hash list `root` names, the hash list included, when it is in `store`: all
+/// of them, in every rendition, whatever the store holds of them yet.
+fn named_by(store: &FsStore, root: &str) -> Option<BTreeSet<String>> {
+    let bytes = store.get(root).ok()?;
+    let list: nfx_proto::hashlist::HashList = serde_json::from_slice(&bytes).ok()?;
+    Some(
+        list.files
+            .into_iter()
+            .map(|f| f.sha256)
+            .chain([root.to_owned()])
+            .collect(),
+    )
+}
+
 fn room(kept: &Kept, cap: u64) -> u128 {
     u128::from(cap).saturating_sub(kept.total())
 }
@@ -1404,6 +1500,57 @@ mod tests {
             };
             assert!(e.to_string().contains("not a record"), "{e}");
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A failed publish's files go back out of the store, but one a kept video names: a fetch
+    /// may have stored it since the import found it missing. While the hash list of a revision
+    /// the node holds is not here, nothing goes.
+    #[tokio::test]
+    async fn a_failed_publish_takes_out_only_what_no_kept_video_names() {
+        use base64::Engine as _;
+        let dir = tmp("forget");
+        let store = FsStore::open(dir.join("store")).unwrap();
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("../../../spec/test-vectors/hashlist.json")).unwrap();
+        let list: nfx_proto::hashlist::HashList =
+            serde_json::from_value(vectors["hashlist"].clone()).unwrap();
+        let root = store.put(&list.render()).unwrap();
+        let mut named = Vec::new();
+        for b64 in vectors["fabricated"].as_object().unwrap().values() {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(b64.as_str().unwrap())
+                .unwrap();
+            named.push(store.put(&bytes).unwrap());
+        }
+        assert!(
+            named
+                .iter()
+                .all(|sha| list.files.iter().any(|f| &f.sha256 == sha))
+        );
+        let path = dir.join("kept.json");
+        let creator = Keys::generate().public_key().to_hex();
+        let mut kept = Kept::default();
+        kept.insert(entry(&address(&creator, "kept-1"), &root, 1, 1));
+        kept.save(&path).unwrap();
+        let library = Library::open(&path, 1 << 40).unwrap();
+
+        let stray = store.put(b"a file no hash list names").unwrap();
+        let added = vec![named[0].clone(), stray.clone()];
+        library
+            .forget_added(store.clone(), BTreeSet::new(), added)
+            .await;
+        assert!(store.has(&named[0]), "a kept video names it");
+        assert!(!store.has(&stray));
+        assert!(store.has(&root));
+
+        // A revision the node holds whose hash list is not here yet: nothing goes.
+        let stray = store.put(b"another file no hash list names").unwrap();
+        let held = BTreeSet::from(["cd".repeat(32)]);
+        library
+            .forget_added(store.clone(), held, vec![stray.clone()])
+            .await;
+        assert!(store.has(&stray));
         let _ = fs::remove_dir_all(&dir);
     }
 
