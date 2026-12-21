@@ -169,8 +169,10 @@ pub struct KeptVideo {
     /// writes back, which is then kept for `watched` alone.
     #[serde(default, skip_serializing_if = "Reasons::watched_only")]
     pub reasons: Reasons,
-    /// Paused by its user: neither fetched, seeded nor served, and not started when the node
-    /// starts. Its files stay.
+    /// Paused by its user: neither fetched, announced nor seeded, and not started when the node
+    /// starts. Its files stay (docs/nfx/control.md §4.7 says what a peer may still fetch). A
+    /// pause is of this address only: while another video the node holds has the same `root`,
+    /// the node goes on serving that revision.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub paused: bool,
 }
@@ -503,6 +505,23 @@ pub fn held_bytes(
     )
 }
 
+/// How many bytes of the video `root`'s files are in the store: its hash list, and each file it
+/// names that is here, at the size the hash list declares (counted as often as it is named).
+/// Which files a rendition has is not read, so a playlist that is gone (a deletion cut short)
+/// hides none of the files left. `None` when the store lacks the hash list or it is not one.
+#[must_use]
+pub(crate) fn stored_bytes(store: &FsStore, root: &str) -> Option<u64> {
+    let bytes = store.get(root).ok()?;
+    let list: HashList = serde_json::from_slice(&bytes).ok()?;
+    Some(
+        list.files
+            .iter()
+            .filter(|f| is_sha256_name(&f.sha256) && store.has(&f.sha256))
+            .map(|f| f.size)
+            .fold(bytes.len() as u64, u64::saturating_add),
+    )
+}
+
 /// The hash list's length and the files [`kept_files`] counts with their declared sizes, the
 /// hash list itself left out. A file the hash list names twice is counted twice, as declared.
 fn kept_entries(
@@ -699,7 +718,18 @@ fn remove_file_of(store: &FsStore, sha: &str) -> io::Result<Option<u64>> {
 /// list of a video in `keep` is here but cannot be read ([`delete_video`]). Run it only while
 /// nothing else plays from the store.
 pub fn sweep(store: &FsStore, keep: &[&str]) -> io::Result<usize> {
-    let kept = files_of(store, keep)?;
+    sweep_sparing(store, keep, &BTreeSet::new())
+}
+
+/// [`sweep`], sparing the files named in `spare` as well, whatever video they are of: what a
+/// node published (docs/nfx/control.md §4.8), which no kept video may name any more.
+pub fn sweep_sparing(
+    store: &FsStore,
+    keep: &[&str],
+    spare: &BTreeSet<String>,
+) -> io::Result<usize> {
+    let mut kept = files_of(store, keep)?;
+    kept.extend(spare.iter().cloned());
     let ours = format!("-{}-", std::process::id());
     let mut deleted = 0;
     let mut failed = None;
@@ -1432,6 +1462,23 @@ mod tests {
         assert!(store.dir().join(".nfxd").join("blobs.db").exists());
         assert!(store.dir().join(&mine).exists(), "a write in flight");
         assert!(store.dir().join("notes.txt").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A file named in `spare` stays though no kept video uses it: a published video's, whose
+    /// entry left the list.
+    #[test]
+    fn a_sweep_spares_what_it_is_told_to() {
+        let dir = tmp("sweep-sparing");
+        let store = FsStore::open(dir.join("store")).unwrap();
+        let x = put_video(&store, "x", &[b"x one"], true);
+        let y = put_video(&store, "y", &[b"y one", b"y two"], true);
+        let stray = store.put(b"a file nobody names").unwrap();
+        let (spare, _) = video_files(&store, &y).unwrap();
+
+        assert_eq!(sweep_sparing(&store, &[&x], &spare).unwrap(), 1);
+        assert!(is_whole(&store, &x) && is_whole(&store, &y));
+        assert!(!store.has(&stray));
         let _ = fs::remove_dir_all(&dir);
     }
 

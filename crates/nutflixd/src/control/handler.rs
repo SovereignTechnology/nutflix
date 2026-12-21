@@ -319,9 +319,17 @@ impl Manager {
         if !self.pinned.iroh_relays {
             cfg.iroh_relays = iroh_relays(&stored.iroh_relays).await;
         }
-        // Sharing off, the library's videos are not started: neither fetched nor seeded.
+        // Sharing off, the library's videos are not started: neither fetched nor seeded. Either
+        // way the library learns which videos the command line names, and leaves them to it.
         if stored.seeding {
             self.library.configure(&mut cfg);
+        } else {
+            self.library.configure(&mut Config {
+                seed: cfg.seed.clone(),
+                fetch: cfg.fetch.clone(),
+                pull: cfg.pull.clone(),
+                ..Config::default()
+            });
         }
         Ok(Arc::new(Daemon::start(cfg).await?))
     }
@@ -883,6 +891,9 @@ impl Manager {
             creator.public_key().to_hex(),
             inspected.video()
         );
+        if self.library.pinned(&a) {
+            return Err(refused(ErrorCode::Pinned));
+        }
         if !self.library.has_room_for(&a) {
             return Err(refused(ErrorCode::OverCap));
         }
