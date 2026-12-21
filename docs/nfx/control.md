@@ -131,7 +131,7 @@ OpenSSH sets the socket's mode, not the directory's.
 | `not_found` | No such video, key or page |
 | `conflict` | Already so: the video is already held, already paused, a `publish` is running, and so on |
 | `invalid` | A value was refused (an address, a relay URL, an npub, a path, a length) |
-| `pinned` | The setting is fixed by the node's command line |
+| `pinned` | The setting, or the video, is fixed by the node's command line |
 | `over_cap` | Adding this would pass the storage cap |
 | `rate_limited` | Too many requests, or `settings.set` again inside 10 s |
 | `too_large` | The frame is over the limit |
@@ -326,6 +326,14 @@ The node asks its relays for that creator's manifests in that namespace, verifie
 - A page holds at most 100 videos, and fewer when one more would take the reply past the
   frame limit (§2), as in `list`; `next` is absent on the last page. `title` is at most
   200 characters; the node caps it.
+- The node reads at most 1000 of the creator's manifests. When its relays may have more,
+  every page of that lookup says `"incomplete": true`: the creator may have videos the pages
+  do not show. That is so when the read stops at 1000, and also when a relay sent as many
+  of the creator's manifest events as the node asked it for, counting those that fail
+  verification: a relay's limit counts them too, so it may hold more it did not send. A
+  deletion is read once per address, so deletions never crowd out the manifests left. A
+  video shows at the newest revision the node read, the last one read included: never at
+  one it read a newer revision of.
 - Only an npub is accepted: `npub1` and 58 characters of the bech32 alphabet, lowercase.
   Hex is refused: a pasted secret key would pass for a public key and go out to relays as
   a filter. An nsec is refused as one. Anything else: `invalid`, field `npub`.
@@ -335,13 +343,63 @@ The node asks its relays for that creator's manifests in that namespace, verifie
 
 All take `{"a": "<address>"}`.
 
-- `add` resolves the video, checks its size against the cap before any segment is
-  fetched, fetches it, and seeds it, with the reason `downloaded`. Reply:
-  `{"state": "resolving"}`. Already held with that reason: `conflict`. Over the cap:
-  `over_cap`; nothing is evicted to make room.
-- `pause` stops fetching, announcing and serving one video. Its files stay, and it stays
-  paused across a restart. Reply `{}`.
-- `resume` undoes it. Reply `{}`.
+- `add` resolves the video, fetches its hash list and playlists, checks its size (every
+  rendition) against the cap before any segment is fetched, fetches it, and seeds it, with
+  the reason `downloaded`. The reply comes once the fetch has begun and gives the video's
+  state then: `{"state": "fetching"}`. The library records it twice: paused once it fits
+  the cap, before the node takes it on, and resumed once the fetch has begun. When the first
+  record cannot be written, nothing starts: `internal`. When the second cannot, the node
+  lets go of the video again, waiting for that no longer than the add's own wait, and the
+  reply is `internal`; the video stays in the library, paused, as after a `pause`: `resume`
+  starts it, `remove` takes it out, `pause` (after a restart, `remove`) finishes letting go
+  of what the node could not, and a restart does not start it. So nothing the node takes on
+  is ever left without a record the library can act on. Already held with that reason:
+  `conflict`; held for another reason, it gains this one. Over the cap, or 100 videos held
+  already: `over_cap`; nothing is evicted to make room. No relay has its manifest:
+  `not_found`. No seeder served its hash list within the node's wait: `unavailable`.
+- `pause` stops fetching, announcing and seeding one video at once, and the node stops
+  serving it from its origin and to browsers. Its iroh-blobs tags are dropped too, but its
+  blobs leave the node's blob store only at the next garbage collection (one runs every
+  minute): until then a peer that has their hashes (from a beacon published before the
+  pause, say) may still fetch them over iroh. It is recorded paused first, so it stays
+  paused across a restart. Its files stay in the store. Reply `{}` once the node has let go
+  of it. When the node could not let go of all of it, `internal`: the video stays paused,
+  and `pause` again finishes that job and no more, so a watch of the video begun meanwhile
+  plays on. Paused already, with nothing left to let go of: `conflict`.
+  **Known limit:** a pause is by address, but the node serves by revision (the hash list's
+  root). While another video the node holds has the same hash list (another address, or
+  one the command line names), the origin goes on serving it and its iroh-blobs tags stay,
+  so its media stays fetchable after a `pause` that answered `{}`, past any garbage
+  collection, until the node lets go of that other video too. Only the paused address's
+  own fetch, beacons and browser swarms stop.
+- `resume` undoes it: the node starts the video again, then it is recorded resumed. Reply
+  `{}`. When the node cannot start it (`unavailable`) or the library cannot record it
+  (`internal`), it stays paused. Not paused: `conflict`.
+- An address the library does not hold: `not_found`, for `pause`, `resume` and `remove`.
+- A video the node's command line names (`--seed`, `--fetch` or `--pull`) is the command
+  line's, and the library changes nothing of it: `add` answers `pinned`, and so do `pause`,
+  `resume` and `remove` of one the library holds. The library never stops a job the command
+  line runs, nor deletes the files it serves.
+
+The library's `kept.json` is the desktop viewer's list (NFX-18) with two more fields per
+video: `reasons`, written when they are not `watched` alone, and `paused`, written when
+true. A viewer built from this tree, started on a library's directory, honors both: it
+neither fetches nor seeds a paused video and no play of it keeps it again, it makes room
+only with videos kept for `watched` alone, and it keeps both fields whenever it writes the
+list. It also reads the record of what the node published (`published.json`, §4.8) and
+never deletes a file the record names: not in the sweep of the store at its start, nor when
+a play ends or a video is removed. While the record is there but cannot be read, it deletes
+nothing at all, and says so on stderr. Before an entry kept for `published` leaves the list
+(a removal) or makes way for another revision (a play kept), it adds that entry to the
+record, as `remove` does (§4.8); when the record cannot be written, the entry stays as it
+is, and nothing of it is deleted. **Known limit:** a viewer built before them reads
+the list but knows neither field, nor the record. It starts a paused video, and it drops
+`reasons` and `paused` from every entry it writes back, which then reads as watched and not
+paused. At its start (with relays set) it deletes every file in the store that no entry of
+the list names, so the files of a published video removed without its files, which may be
+the only copy, are lost. The list carries no version an older build checks, so it cannot
+be made to refuse the file without changing its format. Run no older viewer on a library's
+directory.
 
 ### 4.8 `remove` (destructive)
 
@@ -350,15 +408,27 @@ All take `{"a": "<address>"}`.
 ```
 
 The node stops the video and forgets it. `delete_files` defaults to false. With true it
-also deletes the video's files that no other kept video shares. Reply:
-`{"deleted_bytes": 276134947}`, with 0 when the files stayed.
+also deletes the video's files that no other kept video, and no video the node holds now
+(one playing, say), shares. Reply: `{"deleted_bytes": 276134947}`: the bytes of the files
+deleted, as the deletion measured them, so a file that stays is not counted; 0 when the
+files stayed.
 
-The node keeps a record of what it published, apart from the library: each address, and
-the files its hash list names. `remove` never takes anything out of it. `delete_files` is
-refused with `denied` for a published address, and a file the record names is never
-deleted over the socket, whatever reasons the video has now: that copy may be the only
-one, and removing a video and adding it again does not lift the refusal. (`nutflixd` on a
-terminal can still delete them.)
+The video is recorded paused first, then the node lets go of it, deletes its files, and
+forgets it last. A `remove` cut short answers `internal`: the video stays in the library,
+paused, and `remove` again finishes it.
+
+The node keeps a record of what it published, apart from the library (`published.json`
+beside the library's `kept.json`): each address, and the files its hash list names.
+`remove` never takes anything out of it. `delete_files` is refused with `denied` for a
+published address, and a file the record names is never deleted over the socket,
+whatever reasons the video has now; another video's files it names stay and are not
+counted. That copy may be the only one, and removing a video and adding it again does not
+lift the refusal. (`nutflixd` on a terminal can still delete them.) A video kept with the
+reason `published` is added to the record (its address, and the files its hash list
+names) before anything else of a `remove` without its files: once it has left the
+library, the record keeps that protection. When the record cannot be written, the reply is
+`internal` and nothing changed. A desktop viewer built from this tree, started on the
+library's directory, never deletes a file the record names either (§4.7).
 
 ### 4.9 `keys` and `publish.status` (read), `key.create` and `publish` (change)
 

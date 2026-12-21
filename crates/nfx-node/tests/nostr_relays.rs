@@ -335,3 +335,215 @@ async fn readers_honour_deletions_even_on_a_relay_that_keeps_the_manifest() {
     client.shutdown().await;
     relay.shutdown();
 }
+
+/// A bounded read of a creator's videos reads a deletion per address: many deletions of one
+/// video, sent first, never leave another's unread (each counts only when it withdraws an
+/// address none before did). A read that stops at its cap says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bounded_read_settles_every_address_and_says_when_it_stopped_at_its_cap() {
+    let db = nostr_memory::MemoryDatabase::builder()
+        .process_nip09(false)
+        .build();
+    let relay =
+        common::run_local_relay(nostr_sdk::prelude::LocalRelay::builder().database(db)).await;
+    let url = relay.url().await.to_string();
+    let (vector, creator, _) = vector();
+    let client = Relays::connect(std::slice::from_ref(&url), WAIT)
+        .await
+        .unwrap();
+    let now = unix_now();
+    let at = |id: &str| Manifest {
+        addr: nfx_proto::namespace::VideoAddr::new(vector.addr.namespace().clone(), id).unwrap(),
+        ..vector.clone().into_inner()
+    };
+    let (x, y, z) = (
+        vector.clone().into_inner(),
+        at("salt-flats-y"),
+        at("salt-flats-z"),
+    );
+    for m in [&x, &y] {
+        let (ev, _) = sign_manifest(&creator, m, now - 100).await.unwrap();
+        client.publish(&ev).await.unwrap();
+    }
+    // Five deletions of X, newer than Y's, so a relay sends them first.
+    for i in 0..5 {
+        let del = sign_deletion(&creator, &[x.a_tag()], now - 50 + i)
+            .await
+            .unwrap();
+        client.publish(&del).await.unwrap();
+    }
+    let del = sign_deletion(&creator, &[y.a_tag()], now - 90)
+        .await
+        .unwrap();
+    client.publish(&del).await.unwrap();
+    let query = ManifestQuery {
+        namespace: vector.addr.namespace().clone(),
+        authors: vec![creator.public_key().to_hex()],
+        videos: vec![],
+    };
+    let read = client.manifests_at_most(&query, WAIT, 2).await.unwrap();
+    assert!(
+        read.manifests.is_empty(),
+        "both withdrawn: {:?}",
+        read.manifests
+    );
+    assert!(!read.incomplete);
+
+    // Three videos and a cap of two: the read stops there, and says so.
+    let (ev, z) = sign_manifest(&creator, &z, now - 100).await.unwrap();
+    client.publish(&ev).await.unwrap();
+    let read = client.manifests_at_most(&query, WAIT, 2).await.unwrap();
+    assert!(read.incomplete && read.manifests.len() <= 1, "{read:?}");
+    let read = client.manifests_at_most(&query, WAIT, 3).await.unwrap();
+    assert!(!read.incomplete);
+    assert_eq!(read.manifests, vec![z]);
+    client.shutdown().await;
+    relay.shutdown();
+}
+
+/// A relay's limit counts every event of the creator it sends, one that fails NFX-02 too: a
+/// bounded read that got as many as it asked a relay for says it may be incomplete, though
+/// validation left no more than its cap. One that got fewer is complete.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bounded_read_counts_what_a_relay_sent_not_what_passed() {
+    let relay = MockRelay::run().await.unwrap();
+    let url = relay.url().await.to_string();
+    let (vector, creator, _) = vector();
+    let client = Relays::connect(std::slice::from_ref(&url), WAIT)
+        .await
+        .unwrap();
+    let namespace = vector.addr.namespace().clone();
+    let now = unix_now();
+    // X, Y and Z, oldest first.
+    for (at, id) in [
+        (now - 30, "salt-flats-x"),
+        (now - 20, "salt-flats-y"),
+        (now - 10, "salt-flats-z"),
+    ] {
+        let m = Manifest {
+            addr: nfx_proto::namespace::VideoAddr::new(namespace.clone(), id).unwrap(),
+            ..vector.clone().into_inner()
+        };
+        let (ev, _) = sign_manifest(&creator, &m, at).await.unwrap();
+        client.publish(&ev).await.unwrap();
+    }
+    // Newer than all three, the creator's, in the namespace, and no NFX-02 manifest (no `root`).
+    let (d, n) = (format!("{namespace}:broken"), namespace.to_string());
+    let broken = EventBuilder::new(Kind::from(38504u16), "")
+        .tags([
+            Tag::parse(["d", d.as_str()]).unwrap(),
+            Tag::parse(["n", n.as_str()]).unwrap(),
+            Tag::parse(["title", "x"]).unwrap(),
+        ])
+        .custom_created_at(Timestamp::from(now))
+        .finalize(&creator)
+        .unwrap();
+    let broken: Event = serde_json::from_str(&broken.as_json()).unwrap();
+    assert_eq!(client.publish(&broken).await.unwrap(), 1);
+    let query = ManifestQuery {
+        namespace,
+        authors: vec![creator.public_key().to_hex()],
+        videos: vec![],
+    };
+    // A cap of two asks for three: the relay sends the broken one, Z and Y, and X stays unread
+    // though only two passed.
+    let read = client.manifests_at_most(&query, WAIT, 2).await.unwrap();
+    assert!(read.incomplete, "{read:?}");
+    assert_eq!(read.manifests.len(), 2, "{read:?}");
+    // A cap of four asks for five: the relay sends all four, and the read is complete.
+    let read = client.manifests_at_most(&query, WAIT, 4).await.unwrap();
+    assert!(!read.incomplete, "{read:?}");
+    assert_eq!(read.manifests.len(), 3, "{read:?}");
+    client.shutdown().await;
+}
+
+/// A relay of one script: it answers a request for manifests with `events`, in that order, then
+/// EOSE, and any other request (a deletion check) with EOSE alone. Its URL.
+async fn scripted_relay(events: Vec<Value>) -> String {
+    use n0_future::{SinkExt as _, StreamExt as _};
+    use tungstenite::Message;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let events = events.clone();
+            tokio::spawn(async move {
+                let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await else {
+                    return;
+                };
+                while let Some(Ok(message)) = ws.next().await {
+                    let Message::Text(text) = message else {
+                        continue;
+                    };
+                    let Ok(Value::Array(req)) = serde_json::from_str::<Value>(text.as_str()) else {
+                        continue;
+                    };
+                    if req.first().and_then(Value::as_str) != Some("REQ") || req.len() < 2 {
+                        continue;
+                    }
+                    let sub = req[1].clone();
+                    let manifests = req[2..].iter().any(|f| {
+                        f["kinds"]
+                            .as_array()
+                            .is_some_and(|k| k.contains(&serde_json::json!(38504)))
+                    });
+                    if manifests {
+                        for e in &events {
+                            let sent = serde_json::json!(["EVENT", sub, e]).to_string();
+                            if ws.send(Message::text(sent)).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    let eose = serde_json::json!(["EOSE", sub]).to_string();
+                    if ws.send(Message::text(eose)).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    url
+}
+
+/// A bounded read ranks every event it read, the one past its cap too: a relay that sends a
+/// video's older revision first, and its newer one as the extra event that tells the read there
+/// is more, never has the older one taken for current. An address only that extra event names
+/// is past the cap, and left out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bounded_read_never_returns_a_revision_it_read_a_newer_one_of() {
+    let (vector, creator, _) = vector();
+    let now = unix_now();
+    let x = vector.clone().into_inner();
+    let y = Manifest {
+        addr: nfx_proto::namespace::VideoAddr::new(vector.addr.namespace().clone(), "salt-flats-y")
+            .unwrap(),
+        ..x.clone()
+    };
+    let (old, older) = sign_manifest(&creator, &x, now - 100).await.unwrap();
+    let (new, newer) = sign_manifest(&creator, &x, now - 50).await.unwrap();
+    let (other, _) = sign_manifest(&creator, &y, now - 10).await.unwrap();
+    let json = |e: &Event| serde_json::to_value(e).unwrap();
+    let query = ManifestQuery {
+        namespace: vector.addr.namespace().clone(),
+        authors: vec![creator.public_key().to_hex()],
+        videos: vec![],
+    };
+
+    // A cap of one reads two: X's older revision, then its newer one.
+    let url = scripted_relay(vec![json(&old), json(&new)]).await;
+    let client = Relays::connect(&[url], WAIT).await.unwrap();
+    let read = client.manifests_at_most(&query, WAIT, 1).await.unwrap();
+    assert_eq!(read.manifests, vec![newer], "{read:?}");
+    assert!(read.incomplete, "it stopped at its cap");
+    client.shutdown().await;
+
+    // X's older revision, then Y: Y alone is past the cap, and X is as read.
+    let url = scripted_relay(vec![json(&old), json(&other)]).await;
+    let client = Relays::connect(&[url], WAIT).await.unwrap();
+    let read = client.manifests_at_most(&query, WAIT, 1).await.unwrap();
+    assert_eq!(read.manifests, vec![older], "{read:?}");
+    assert!(read.incomplete);
+    client.shutdown().await;
+}

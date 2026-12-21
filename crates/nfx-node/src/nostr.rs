@@ -47,6 +47,12 @@ const RATING_AUTHORS_PER_REQ: usize = 256;
 /// Most follow and mute lists kept from one answer: an honest relay holds one of each.
 const MAX_LISTS: usize = 64;
 
+/// Addresses per deletion request of [`Relays::manifests_at_most`]; relays cap a filter's size.
+pub const DELETION_ADDRS_PER_REQ: usize = 100;
+
+/// Least time [`Relays::manifests_at_most`] gives a deletion request.
+const DELETION_WAIT_MIN: Duration = Duration::from_secs(1);
+
 /// What NFX-16 §4 scores: who is admitted, and the ratings fetched from them, unscored
 /// (`nfx_proto::rating::score` decides which count).
 #[derive(Debug, Clone, Default)]
@@ -194,6 +200,18 @@ pub struct ManifestQuery {
     pub namespace: Namespace,
     pub authors: Vec<String>,
     pub videos: Vec<VideoAddr>,
+}
+
+/// What [`Relays::manifests_at_most`] read.
+#[derive(Debug, Clone, Default)]
+pub struct ManifestsRead {
+    /// The current revision of each manifest read that no deletion read withdrew.
+    pub manifests: Vec<Verified<Manifest>>,
+    /// The read of manifests stopped at its cap, or a relay sent as many of the creator's
+    /// events as it was asked for, whether they passed NFX-02 or not: the relays may hold more
+    /// of them than were read, and the current revision of a video may be among those left
+    /// unread.
+    pub incomplete: bool,
 }
 
 impl ManifestQuery {
@@ -361,51 +379,15 @@ impl Relays {
         timeout: Duration,
     ) -> Result<Vec<Verified<Manifest>>> {
         self.require_connected().await?;
-        // A revision dated beyond the clock-skew window is ignored: it would outrank every
-        // honest revision until real time caught up with it.
         let horizon = unix_now().saturating_add(nfx_proto::MAX_CLOCK_SKEW);
-        let mut filter = ns::Filter::new()
-            .kind(ns::Kind::from(KIND_MANIFEST))
-            .custom_tag(n_tag(), query.namespace.to_string());
-        if !query.authors.is_empty() {
-            let authors = query
-                .authors
-                .iter()
-                .map(|a| ns::PublicKey::parse(a))
-                .collect::<core::result::Result<Vec<_>, _>>()
-                .map_err(NodeError::relay)?;
-            filter = filter.authors(authors);
-        }
-        if !query.videos.is_empty() {
-            filter = filter.identifiers(query.videos.iter().map(ToString::to_string));
-        }
         let events = self
             .client
-            .fetch_events(filter)
+            .fetch_events(manifest_filter(query)?)
             .timeout(timeout)
             .await
             .map_err(NodeError::relay)?;
-        let mut newest: BTreeMap<(String, String), (u64, String, Verified<Manifest>)> =
-            BTreeMap::new();
-        for event in &events {
-            let Ok(event) = from_nostr(event) else {
-                continue;
-            };
-            let Ok(m) = Manifest::from_event(&event) else {
-                continue;
-            };
-            if !query.admits(&m) || m.created_at > horizon {
-                continue;
-            }
-            let key = (m.author.clone(), m.addr.to_string());
-            let replace = newest.get(&key).is_none_or(|(at, id, _)| {
-                (m.created_at, std::cmp::Reverse(&event.id)) > (*at, std::cmp::Reverse(id))
-            });
-            if replace {
-                newest.insert(key, (m.created_at, event.id.clone(), m));
-            }
-        }
-        let current: Vec<Verified<Manifest>> = newest.into_values().map(|(_, _, m)| m).collect();
+        let parsed = events.iter().filter_map(|e| from_nostr(e).ok());
+        let current = newest_admitted(parsed, query, horizon);
         if current.is_empty() {
             return Ok(current);
         }
@@ -416,6 +398,125 @@ impl Relays {
             .into_iter()
             .filter(|m| !deletions.iter().any(|d| d.deletes(m)))
             .collect())
+    }
+
+    /// [`Relays::manifests`], read through the bounded reader ([`Relays::matching`]), for a
+    /// query whose answer has no bound of its own: every video of one creator (`authors`
+    /// alone). At most `cap` manifest events that pass NFX-02 and the query are taken, whatever
+    /// a relay sends, so at most `cap` revisions come back; one more is read, to know whether
+    /// there is more. A revision no newer than one read before at its address is not counted,
+    /// so a relay that keeps every revision of a video does not use up the read with them.
+    /// Every event read is ranked, that extra one too, before the read is cut to `cap`: a
+    /// newer revision it brings of an address read before replaces the older one, so a
+    /// revision the read knows to be superseded never comes back, and an address only it
+    /// names is left out. Each relay is asked for one more than `cap` (a NIP-01 `limit`), and
+    /// its limit counts every event of the query it sends, one that fails NFX-02 or an older
+    /// revision too. When the read stops at `cap`, or a relay sent that many
+    /// of the query's events signed by their authors (it may hold more it did not send), the
+    /// answer says so ([`ManifestsRead::incomplete`]). Then the deletions of what was read,
+    /// asked for [`DELETION_ADDRS_PER_REQ`] addresses at a time: a deletion is read only when
+    /// it withdraws an address of its request that none read before did, so at most one is
+    /// read per address, and a relay that sends many deletions of one address never leaves
+    /// another's unread. That check never stops at a cap before every address is settled. The
+    /// whole call takes about `timeout` at most, and a second more for each deletion request
+    /// past the first that `timeout` left no time for.
+    pub async fn manifests_at_most(
+        &self,
+        query: &ManifestQuery,
+        timeout: Duration,
+        cap: usize,
+    ) -> Result<ManifestsRead> {
+        self.require_connected().await?;
+        let deadline = tokio::time::Instant::now() + timeout;
+        let horizon = unix_now().saturating_add(nfx_proto::MAX_CLOCK_SKEW);
+        // One more than `cap` is asked for and read: whether there is more is then known.
+        let over = cap.saturating_add(1);
+        let filter = manifest_filter(query)?.limit(over);
+        // The newest revision read at each address, ranked as `newest_admitted` ranks them.
+        let mut read: BTreeMap<String, (u64, String)> = BTreeMap::new();
+        // Every event of the query's kind and authors a relay sent, signed by its author, up to
+        // `over`: what a relay's `limit` counts. One that fails NFX-02, or an older revision,
+        // counts there too, so what is kept cannot tell whether a relay stopped at its limit.
+        let mut sent: BTreeSet<String> = BTreeSet::new();
+        let asked = |e: &Event| {
+            e.kind == KIND_MANIFEST
+                && (query.authors.is_empty() || query.authors.contains(&e.pubkey))
+        };
+        let events = self
+            .matching(filter, timeout, over, |e| {
+                let m = Manifest::from_event(e);
+                if sent.len() < over && asked(e) && (m.is_ok() || e.verify().is_ok()) {
+                    sent.insert(e.id.clone());
+                }
+                let Ok(m) = m else {
+                    return false;
+                };
+                if !query.admits(&m) || m.created_at > horizon {
+                    return false;
+                }
+                let a = m.a_tag();
+                let newer = read.get(&a).is_none_or(|(at, id)| {
+                    (m.created_at, std::cmp::Reverse(&e.id)) > (*at, std::cmp::Reverse(id))
+                });
+                if newer {
+                    read.insert(a, (m.created_at, e.id.clone()));
+                }
+                newer
+            })
+            .await?;
+        // A relay that sent as many as it was asked for may hold more it did not send.
+        let incomplete = events.len() > cap || sent.len() >= over;
+        // The addresses of the first `cap` events: those the answer may hold. The one past
+        // the cap is ranked all the same, so that a newer revision it brings of one of them
+        // replaces the older one: what was read before it is never returned as current.
+        let within: BTreeSet<String> = events
+            .iter()
+            .take(cap)
+            .filter_map(|e| Manifest::from_event(e).ok())
+            .map(|m| m.a_tag())
+            .collect();
+        let current: Vec<Verified<Manifest>> = newest_admitted(events, query, horizon)
+            .into_iter()
+            .filter(|m| within.contains(&m.a_tag()))
+            .collect();
+        let mut manifests = Vec::with_capacity(current.len());
+        for chunk in current.chunks(DELETION_ADDRS_PER_REQ) {
+            let named: Vec<&Manifest> = chunk.iter().map(|m| &**m).collect();
+            // Each request waits a moment at least: one left no time would take every
+            // revision for one no deletion withdrew.
+            let left = deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .max(DELETION_WAIT_MIN);
+            let filter = deletion_filter(&named)?;
+            // Whether each address is still unwithdrawn. Every deletion read withdraws one more,
+            // so the read stops at `named.len()` only once none is left.
+            let mut open = vec![true; named.len()];
+            self.matching(filter, left, named.len(), |e| {
+                let Ok(d) = Deletion::from_event(e) else {
+                    return false;
+                };
+                let mut withdrew = false;
+                for (open, m) in open.iter_mut().zip(&named) {
+                    if *open && d.deletes(m) {
+                        *open = false;
+                        withdrew = true;
+                    }
+                }
+                withdrew
+            })
+            .await?;
+            manifests.extend(
+                chunk
+                    .iter()
+                    .zip(&open)
+                    .filter(|(_, open)| **open)
+                    .map(|(m, _)| m.clone()),
+            );
+        }
+        Ok(ManifestsRead {
+            manifests,
+            incomplete,
+        })
     }
 
     /// When `manifest` was withdrawn by a valid deletion from its author: the `created_at` of
@@ -455,21 +556,9 @@ impl Relays {
 
     /// Valid NFX deletions by the authors of `manifests`, naming their addresses.
     async fn deletions(&self, manifests: &[&Manifest], timeout: Duration) -> Result<Vec<Deletion>> {
-        let authors = manifests
-            .iter()
-            .map(|m| ns::PublicKey::parse(&m.author))
-            .collect::<core::result::Result<Vec<_>, _>>()
-            .map_err(NodeError::relay)?;
-        let filter = ns::Filter::new()
-            .kind(ns::Kind::from(nfx_proto::KIND_DELETION))
-            .authors(authors)
-            .custom_tags(
-                ns::SingleLetterTag::LOWERCASE_A,
-                manifests.iter().map(|m| m.a_tag()),
-            );
         let events = self
             .client
-            .fetch_events(filter)
+            .fetch_events(deletion_filter(manifests)?)
             .timeout(timeout)
             .await
             .map_err(NodeError::relay)?;
@@ -541,7 +630,7 @@ impl Relays {
         filter: ns::Filter,
         timeout: Duration,
         cap: usize,
-        keep: impl Fn(&Event) -> bool,
+        mut keep: impl FnMut(&Event) -> bool,
     ) -> Result<Vec<Event>> {
         let mut stream = self
             .client
@@ -663,6 +752,70 @@ impl Relays {
 
 fn n_tag() -> ns::SingleLetterTag {
     ns::SingleLetterTag::LOWERCASE_N
+}
+
+/// The filter of the manifests `query` asks for.
+fn manifest_filter(query: &ManifestQuery) -> Result<ns::Filter> {
+    let mut filter = ns::Filter::new()
+        .kind(ns::Kind::from(KIND_MANIFEST))
+        .custom_tag(n_tag(), query.namespace.to_string());
+    if !query.authors.is_empty() {
+        let authors = query
+            .authors
+            .iter()
+            .map(|a| ns::PublicKey::parse(a))
+            .collect::<core::result::Result<Vec<_>, _>>()
+            .map_err(NodeError::relay)?;
+        filter = filter.authors(authors);
+    }
+    if !query.videos.is_empty() {
+        filter = filter.identifiers(query.videos.iter().map(ToString::to_string));
+    }
+    Ok(filter)
+}
+
+/// The filter of the deletions by the authors of `manifests` that name their addresses.
+fn deletion_filter(manifests: &[&Manifest]) -> Result<ns::Filter> {
+    let authors = manifests
+        .iter()
+        .map(|m| ns::PublicKey::parse(&m.author))
+        .collect::<core::result::Result<Vec<_>, _>>()
+        .map_err(NodeError::relay)?;
+    Ok(ns::Filter::new()
+        .kind(ns::Kind::from(nfx_proto::KIND_DELETION))
+        .authors(authors)
+        .custom_tags(
+            ns::SingleLetterTag::LOWERCASE_A,
+            manifests.iter().map(|m| m.a_tag()),
+        ))
+}
+
+/// The current revision of each manifest among `events` that passes NFX-02 and `query` (NIP-01
+/// addressable events: the highest `created_at` per author and `d`, ties to the lowest id). A
+/// revision dated beyond `horizon` (the clock-skew window) is ignored: it would outrank every
+/// honest revision until real time caught up with it.
+fn newest_admitted(
+    events: impl IntoIterator<Item = Event>,
+    query: &ManifestQuery,
+    horizon: u64,
+) -> Vec<Verified<Manifest>> {
+    let mut newest: BTreeMap<(String, String), (u64, String, Verified<Manifest>)> = BTreeMap::new();
+    for event in events {
+        let Ok(m) = Manifest::from_event(&event) else {
+            continue;
+        };
+        if !query.admits(&m) || m.created_at > horizon {
+            continue;
+        }
+        let key = (m.author.clone(), m.addr.to_string());
+        let replace = newest.get(&key).is_none_or(|(at, id, _)| {
+            (m.created_at, std::cmp::Reverse(&event.id)) > (*at, std::cmp::Reverse(id))
+        });
+        if replace {
+            newest.insert(key, (m.created_at, event.id, m));
+        }
+    }
+    newest.into_values().map(|(_, _, m)| m).collect()
 }
 
 /// A live beacon table fed by one subscription (NFX-03 §5).

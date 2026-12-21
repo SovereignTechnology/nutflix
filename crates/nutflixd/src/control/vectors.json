@@ -1999,6 +1999,17 @@
       }
     },
     {
+      "name": "lookup, last page of an incomplete read",
+      "of": "lookup",
+      "json": {
+        "id": 1,
+        "result": {
+          "videos": [],
+          "incomplete": true
+        }
+      }
+    },
+    {
       "name": "add",
       "of": "add",
       "json": {

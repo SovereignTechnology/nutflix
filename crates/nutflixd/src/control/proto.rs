@@ -1262,6 +1262,10 @@ pub struct LookupOk {
         skip_serializing_if = "Option::is_none"
     )]
     pub next: Option<String>,
+    /// The node stopped reading the creator's manifests at its limit: the creator may have
+    /// more videos than the pages show (on every page of such a lookup).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub incomplete: bool,
 }
 
 /// One video a lookup found.
