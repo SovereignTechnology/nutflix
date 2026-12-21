@@ -120,10 +120,12 @@ Optional, recommended for warm swarms:
 
 ## 5. Pinned versions
 
-The iroh/iroh-blobs/iroh-gossip series pin lives in NFX-11 (single place to bump). A
-client MUST NOT assume wire compatibility outside the pinned series; mismatched
-series simply fail to connect (ALPN mismatch is the designed no-cross-talk
-mechanism).
+The iroh/iroh-blobs/iroh-gossip series pin lives in NFX-11 (single place to bump).
+Series compatibility is what NFX-11 §4 declares: an entry that moves the pin MAY declare
+the previous series wire-compatible with the new one, when the ALPNs are unchanged and the
+entry states why the wire still agrees. A client MUST NOT assume wire compatibility
+outside the pinned series and a previous series so declared; mismatched series simply
+fail to connect (ALPN mismatch is the designed no-cross-talk mechanism).
 
 ## 6. Failure and fallback ladder (normative order)
 
@@ -166,3 +168,8 @@ lands on 2/3 and verifies NFX-05 §4.
   document is frozen again, a change to it is an edit in place with a line in this changelog,
   and a regenerated vector where it touches one; the freeze gate of NFX-01 §4 does not apply
   to it until then.
+- Draft 2026-12-20 (nutflix #101) — §5: series compatibility is what NFX-11 §4 declares. An
+  entry that moves the pin may declare the previous series wire-compatible, when the ALPNs
+  are unchanged and it says why the wire still agrees; NFX-11's 2026-12-20 entry does so for
+  iroh-blobs 0.103.x and iroh-gossip 0.101.x. Outside the pin and such a declaration, the
+  rule is unchanged.
