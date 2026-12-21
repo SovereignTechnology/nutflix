@@ -9,6 +9,7 @@ mod common;
 use std::net::Ipv4Addr;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -872,6 +873,77 @@ async fn a_restart_binds_the_same_fixed_ports_again() {
     let status: StatusOk = c.call(&Call::Status).await.unwrap();
     assert!(!status.seeding_on);
     drop(c);
+    served.shutdown().await.unwrap();
+}
+
+/// What a node bound is said before its socket serves anything: a client connected already,
+/// whose `settings.set` starts the node again, is answered only after, so the report is always
+/// of the node first started, and a restart that begins at once ends nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_node_is_reported_before_any_request_is_served() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = Scratch::new("reported");
+    let options = ControlOptions {
+        socket: socket(&dir),
+        pinned: Pinned::default(),
+    };
+    let path = options.socket.path.clone();
+    let (connected, answered) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    // Connects as soon as the socket is bound, before the node behind it runs.
+    let client = tokio::spawn({
+        let (connected, answered) = (connected.clone(), answered.clone());
+        async move {
+            let stream = loop {
+                match UnixStream::connect(&path).await {
+                    Ok(stream) => break stream,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+                }
+            };
+            connected.store(true, Ordering::SeqCst);
+            let mut c = Client { stream, id: 0 };
+            let hello = Call::Hello(proto::Hello {
+                proto: proto::PROTO,
+                client: "control-test/1".to_owned(),
+            });
+            let _: HelloOk = c.call(&hello).await.unwrap();
+            answered.store(true, Ordering::SeqCst);
+            let off = SettingsPatch {
+                seeding: Some(false),
+                ..SettingsPatch::default()
+            };
+            c.settings(off).await.unwrap()
+        }
+    });
+    let mut reported = 0;
+    let served = Served::start_with(
+        Config {
+            keys: Some(Keys::generate()),
+            store: dir.join("store"),
+            no_portmapper: true,
+            origin: Some("127.0.0.1:0".parse().unwrap()),
+            ..Config::default()
+        },
+        options,
+        |daemon| {
+            reported += 1;
+            assert!(daemon.origin_addr.is_some(), "a node that runs");
+            let by = std::time::Instant::now() + Duration::from_secs(10);
+            while !connected.load(Ordering::SeqCst) && std::time::Instant::now() < by {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(connected.load(Ordering::SeqCst), "a client is waiting");
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(!answered.load(Ordering::SeqCst), "nothing is served yet");
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(client.await.unwrap(), SettingsSetOk { restarted: true });
+    assert_eq!(reported, 1, "the first node alone");
     served.shutdown().await.unwrap();
 }
 

@@ -48,6 +48,18 @@ impl Served {
     /// it is a symlink, another user's, or open to group or others. (`run` without
     /// `--control` neither checks it nor writes in it.)
     pub async fn start(base: Config, options: ControlOptions) -> Result<Self> {
+        Self::start_with(base, options, |_| {}).await
+    }
+
+    /// [`Served::start`], with `started` called once, on the node first started, before any
+    /// request is served: from then on a `settings.set` may stop that node at any moment, and
+    /// [`Served::daemon`] is `None` until the next one runs. A caller that says what the node
+    /// bound says it there.
+    pub async fn start_with(
+        base: Config,
+        options: ControlOptions,
+        started: impl FnOnce(&Daemon),
+    ) -> Result<Self> {
         let state = handler::state_dir(&base);
         if let Some(parent) = state.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
@@ -63,6 +75,10 @@ impl Served {
         let listener = Listener::bind(options.socket)?;
         let lock = listener.lock()?;
         let manager = Manager::start(base, options.pinned).await?;
+        // Nothing serves a request yet, so nothing takes the node away meanwhile.
+        if let Some(daemon) = manager.daemon() {
+            started(&daemon);
+        }
         let quit = listener.quit();
         let broken = manager.broken();
         let (stop, stopping) = watch::channel(false);

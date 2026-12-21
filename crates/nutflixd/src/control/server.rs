@@ -34,7 +34,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use rustix::fs::{AtFlags, FileType, Gid, Mode, OFlags};
+use rustix::fs::{AtFlags, FileType, Gid, Mode};
 use serde::Serialize;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{UnixListener, UnixStream};
@@ -202,32 +202,13 @@ impl Listener {
         // leads to the directory held.
         let at = held_path(&dir, &name).map_err(|why| refuse(&why))?;
 
-        // A flock needs no write access, so the lock is opened for reading: a lock file left
-        // 0400 by a start killed before it set the mode below (under a umask that takes the
-        // owner's write, 0200) still opens, and is set right this time. One left 0200 (a
-        // umask that takes the owner's read) opens for writing. NONBLOCK: a FIFO here opens
-        // at once instead of waiting, and is then refused as not a regular file. It has no
-        // effect on a regular file or its lock.
-        let open_lock = |access: OFlags| {
-            rustix::fs::openat(
-                &dir,
-                LOCK_NAME,
-                access | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-                Mode::RUSR | Mode::WUSR,
-            )
-        };
-        let lock = match open_lock(OFlags::RDONLY) {
-            Err(rustix::io::Errno::ACCESS) => open_lock(OFlags::WRONLY),
-            opened => opened,
-        }
-        .map_err(|e| {
+        let lock = crate::private::open_lock(&dir, LOCK_NAME).map_err(|e| {
             if e == rustix::io::Errno::ACCESS {
                 refuse("its control.lock cannot be opened; chmod 600 it")
             } else {
                 io(e)
             }
         })?;
-        let lock = File::from(lock);
         if !FileType::from_raw_mode(rustix::fs::fstat(&lock).map_err(io)?.st_mode).is_file() {
             return Err(refuse("its control.lock is not a regular file"));
         }
@@ -238,12 +219,7 @@ impl Listener {
             }
             Err(TryLockError::Error(e)) => return Err(e.into()),
         }
-        // Made under a umask that takes the owner's read or write, the lock is 0200 or 0400.
-        // Set by the node that holds it, so a start refused above changes nothing.
-        let st = rustix::fs::fstat(&lock).map_err(io)?;
-        if st.st_mode & 0o7777 != 0o600 {
-            rustix::fs::fchmod(&lock, Mode::from_raw_mode(0o600)).map_err(io)?;
-        }
+        crate::private::own_alone(&lock).map_err(io)?;
         // The lock is ours, so no node is listening on a socket file left here. Something
         // that takes no lock still may: the file is removed only when it is this user's
         // and nothing is bound to it. Anything that is not a socket is not ours to remove.

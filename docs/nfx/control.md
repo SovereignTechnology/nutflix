@@ -497,6 +497,25 @@ be made to refuse the file without changing its format. Run no older viewer on a
 directory. The two share `kept.json` and `published.json` only: each keeps its settings in a
 file of its own (§4.5).
 
+Both may run at once. Each changes the two files, and deletes files of the store, only while
+it holds a lock on the directory: an exclusive `flock` of `library.lock` there (mode 0600,
+always empty, made when it is missing and never removed). It reads a file and writes it back
+under one hold, and changes only the entry it means to, so neither writes over what the
+other wrote meanwhile: a file one recorded published stays recorded, and an entry one removed
+or paused is not brought back, nor resumed, by the other's next write. A deletion reads both
+files under the same hold and spares what either names; one that takes longer than a second
+lets go of the lock between steps, and each step reads them again. Neither holds it while it
+waits for the network or for a job to stop. Whichever finds it held waits, 10 seconds at
+most; past that the change is refused (`internal` here, a line on stderr or an error in the
+viewer) and neither file has changed. The kernel lets go of the lock when its holder ends,
+however it ends. Neither program refuses to start because the other runs, and each still
+shows and seeds what its own list named when it started, with its own changes since.
+**Known limits:** a viewer built before the lock takes none, so what it writes may still undo
+a change made meanwhile (another reason to run none there). And the lock covers only what the
+two files name: the sweep at a viewer's start deletes the files of a video that only
+`nutflixd`'s command line names (`--seed`, `--fetch`, `--pull`) from a store the two share, and
+those of one only being watched there.
+
 ### 4.8 `remove` (destructive)
 
 ```json
@@ -544,7 +563,8 @@ or one still kept for `published`, has a hash list that cannot be read, no file 
 `delete_files` answers `internal` and nothing changes, and the viewer deletes nothing either.
 Once that hash list is back in the store (publishing the package again puts it there), its
 files are spared like any other published file. Each change reads the record from disk, so
-what a viewer added since stays; no lock spans the two processes.
+what a viewer added since stays, and writes it back under the lock the two share (§4.7), so
+neither loses what the other recorded.
 
 ### 4.9 `keys` and `publish.status` (read), `key.create` and `publish` (change)
 

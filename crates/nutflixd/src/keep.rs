@@ -10,6 +10,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 /// The store a viewer's videos are in (`Config::store`).
 pub use nfx_node::store::FsStore;
@@ -276,6 +277,17 @@ impl Kept {
     pub fn remove(&mut self, a: &str) -> Option<KeptVideo> {
         let i = self.videos.iter().position(|v| v.a == a)?;
         Some(self.videos.remove(i))
+    }
+
+    /// Undo a change of the entries `addresses`: each as it is in `before`, in its place there,
+    /// or gone when it is not in it. Every other entry stays as it is now.
+    pub fn restore(&mut self, before: &Self, addresses: &BTreeSet<String>) {
+        self.videos.retain(|v| !addresses.contains(&v.a));
+        for (i, v) in before.videos.iter().enumerate() {
+            if addresses.contains(&v.a) {
+                self.videos.insert(i.min(self.videos.len()), v.clone());
+            }
+        }
     }
 
     /// `a` was watched again, so it is the last to make room. Whether it is kept.
@@ -653,6 +665,16 @@ pub struct Deleted {
     pub bytes: u64,
 }
 
+impl Deleted {
+    /// One more file: the bytes it took, or `None` when it was gone already.
+    fn went(&mut self, bytes: Option<u64>) {
+        if let Some(bytes) = bytes {
+            self.files += 1;
+            self.bytes = self.bytes.saturating_add(bytes);
+        }
+    }
+}
+
 /// [`delete_video`], sparing the files named in `spare` as well, whatever video they are
 /// of: what a node published (docs/nfx/control.md §4.8), whose hash list may be gone. What
 /// went: as many files and bytes as were deleted (an error when one could not be, after the
@@ -663,8 +685,22 @@ pub fn delete_video_sparing(
     keep: &[&str],
     spare: &BTreeSet<String>,
 ) -> io::Result<Deleted> {
+    delete_video_until(store, root, keep, spare, None).map(|(deleted, _)| deleted)
+}
+
+/// [`delete_video_sparing`], ended early once a file is gone and `until` has passed: what
+/// went, and whether nothing is left to do. While something is, its hash list is here, and
+/// calling again goes on from there, with whatever is to be spared by then. A file that cannot
+/// be deleted is an error of the call that tries every file left.
+pub fn delete_video_until(
+    store: &FsStore,
+    root: &str,
+    keep: &[&str],
+    spare: &BTreeSet<String>,
+    until: Option<Instant>,
+) -> io::Result<(Deleted, bool)> {
     let Some(files) = owned_files(store, root)? else {
-        return Ok(Deleted::default());
+        return Ok((Deleted::default(), true));
     };
     let mut kept = files_of(store, keep)?;
     kept.extend(spare.iter().cloned());
@@ -674,16 +710,13 @@ pub fn delete_video_sparing(
         .filter(|f| *f != root)
         .collect();
     let mut deleted = Deleted::default();
-    let mut went = |bytes: Option<u64>| {
-        if let Some(bytes) = bytes {
-            deleted.files += 1;
-            deleted.bytes = deleted.bytes.saturating_add(bytes);
-        }
-    };
     let mut failed = None;
     for f in members {
+        if deleted.files > 0 && until.is_some_and(|by| Instant::now() >= by) {
+            return Ok((deleted, false));
+        }
         match remove_file_of(store, f) {
-            Ok(bytes) => went(bytes),
+            Ok(bytes) => deleted.went(bytes),
             Err(e) => failed = failed.or(Some(e)),
         }
     }
@@ -694,9 +727,9 @@ pub fn delete_video_sparing(
         ));
     }
     if !kept.contains(root) {
-        went(remove_file_of(store, root)?);
+        deleted.went(remove_file_of(store, root)?);
     }
-    Ok(deleted)
+    Ok((deleted, true))
 }
 
 /// Delete the store's file `sha`: the bytes it took, or `None` when it was not there. One
@@ -733,6 +766,18 @@ pub fn sweep_sparing(
     keep: &[&str],
     spare: &BTreeSet<String>,
 ) -> io::Result<usize> {
+    sweep_until(store, keep, spare, None).map(|(deleted, _)| deleted)
+}
+
+/// [`sweep_sparing`], ended early once a file is gone and `until` has passed: how many went,
+/// and whether nothing is left to do. Calling again goes on with what is left, and with
+/// whatever is to be spared by then.
+pub fn sweep_until(
+    store: &FsStore,
+    keep: &[&str],
+    spare: &BTreeSet<String>,
+    until: Option<Instant>,
+) -> io::Result<(usize, bool)> {
     let mut kept = files_of(store, keep)?;
     kept.extend(spare.iter().cloned());
     let ours = format!("-{}-", std::process::id());
@@ -754,6 +799,9 @@ pub fn sweep_sparing(
             .is_some_and(|rest| !rest.get(64..).is_some_and(|t| t.starts_with(&ours)));
         let unused = is_sha256_name(name) && !kept.contains(name);
         if leftover || unused {
+            if deleted > 0 && until.is_some_and(|by| Instant::now() >= by) {
+                return Ok((deleted, false));
+            }
             match fs::remove_file(entry.path()) {
                 Ok(()) => deleted += 1,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -766,7 +814,7 @@ pub fn sweep_sparing(
     }
     match failed {
         Some(e) => Err(e),
-        None => Ok(deleted),
+        None => Ok((deleted, true)),
     }
 }
 
@@ -806,7 +854,8 @@ pub fn renamed(e: &io::Error) -> bool {
 /// may not last (on Windows, where a directory cannot be opened, the rename is all there is).
 ///
 /// The file is its owner's alone whatever the umask (its mode is set on the open file, which
-/// the umask does not filter): these files say what a user watches, keeps and publishes. [`stage`] and [`Staged::commit`] are the same write in two steps.
+/// the umask does not filter): these files say what a user watches, keeps and publishes.
+/// [`stage`] and [`Staged::commit`] are the same write in two steps.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     stage(path, bytes)?.commit()
 }
@@ -1492,6 +1541,67 @@ mod tests {
         assert!(is_whole(&store, &x) && is_whole(&store, &y));
         assert!(!store.has(&stray));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A deletion or a sweep ended early has taken one file at least, says that it is not done,
+    /// and goes on where it was: a video's hash list goes last, and what is to be spared by then
+    /// is spared.
+    #[test]
+    fn a_deletion_in_steps_goes_on_and_spares_what_it_is_told_meanwhile() {
+        let dir = tmp("steps");
+        let store = FsStore::open(dir.join("store")).unwrap();
+        let x = put_video(&store, "x", &[b"one", b"two", b"three"], true);
+        let (files, _) = video_files(&store, &x).unwrap();
+        let there = || files.iter().filter(|f| store.has(f)).count();
+        let (all, now) = (there(), Instant::now());
+        let none = BTreeSet::new();
+        let step = |spare: &BTreeSet<String>| {
+            delete_video_until(&store, &x, &[], spare, Some(now)).unwrap()
+        };
+        let (first, done) = step(&none);
+        assert!(first.files == 1 && !done && there() == all - 1);
+        assert!(store.has(&x), "its hash list goes last");
+        // One of those left is to be spared from now on.
+        let spare: BTreeSet<String> = files
+            .iter()
+            .find(|f| **f != x && store.has(f))
+            .cloned()
+            .into_iter()
+            .collect();
+        let mut steps = 1;
+        while !step(&spare).1 {
+            steps += 1;
+            assert!(steps <= all, "each step takes a file");
+        }
+        assert!(!store.has(&x));
+        assert_eq!(there(), 1, "the one spared");
+
+        let (first, done) = sweep_until(&store, &[], &none, Some(now)).unwrap();
+        assert_eq!((first, there()), (1, 0));
+        assert!(done || sweep_until(&store, &[], &none, Some(now)).unwrap() == (0, true));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An undone change puts each entry it names back as it was, where it was, and leaves every
+    /// other as it is now.
+    #[test]
+    fn an_undone_change_touches_only_the_entries_it_names() {
+        let before = list_of(vec![kept("a", 1, 4), kept("b", 1, 3), kept("c", 1, 2)]);
+        let named = |a: &[&str]| a.iter().map(|a| (*a).to_owned()).collect::<BTreeSet<_>>();
+        let mut now = before.clone();
+        now.remove("b");
+        now.insert(kept("d", 1, 9));
+        now.insert(KeptVideo {
+            title: "another".into(),
+            ..kept("c", 1, 9)
+        });
+        let mut all = now.clone();
+        all.restore(&before, &named(&["b", "c", "d"]));
+        assert_eq!(all, before);
+        now.restore(&before, &named(&["b", "d"]));
+        assert_eq!(now.get("b"), before.get("b"));
+        assert!(!now.contains("d"));
+        assert_eq!(now.get("c").unwrap().title, "another");
     }
 
     #[test]

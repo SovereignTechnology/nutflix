@@ -310,3 +310,31 @@ Each finding was checked against the code before any change, and each held.
 The note that a viewer built before the library's round 6 refuses a record with
 `files_unknown` is answered, not changed: no viewer that reads `published.json` has been
 released.
+
+## The pull request's second review (2026-12-21)
+
+Each finding was checked against the code before any change. All held but the last, which is
+answered.
+
+| # | Finding | Severity | Resolution |
+|---|---|---|---|
+| S1 | **Two writers of one record.** The node and a viewer on its directory each read `published.json`, added to it and wrote it back, with nothing between them: a viewer with an older copy could write over the mark that a root's files are unknown, and a deletion could then take the only copy of a published video. Found on checking: `kept.json` had the same race and a worse one, as each program wrote its whole list from memory. An entry the other had removed came back, and a pause was undone. | Major | **Fixed.** Both hold a lock on the directory (`library.lock`, `nutflixd::shared::Held`) from a file's read to its write, and each write changes only its own entry in what the file says then (`library::change_kept`). A deletion reads both files and deletes under one hold, in steps of a second, each reading them again. The wait is 10 s at most; then the change is refused and nothing has changed. `control.md` §4.7 says what is left: an older viewer takes no lock, and a viewer's sweep at its start knows nothing of videos only `nutflixd`'s command line names. |
+| S2 | **The startup report could end the node.** `main` took the first daemon after the socket was already served; a `settings.set` that came at once left it none to report ("the node did not start"), or was itself held up by the report's hold on that daemon. | Major | **Fixed.** The report runs before any request is served (`Served::start_with`), and `main` keeps no hold on the first daemon. |
+| S3 | **A stop during the way back to the old settings answered `internal`.** | Minor | **Fixed.** Any stop that cuts a restart off answers `unavailable` (§4.10), and no node is started after it. |
+| S4 | **`Bridge::is_running` read not running while a shutdown was only waiting its turn, or running after one was asked for.** | Minor | **Fixed.** It says whether the task has ended or a shutdown was asked for, and waits for no lock. |
+| S5 | A handler test left its scratch directory behind. | Low | **Fixed.** |
+| S6 | An iroh endpoint made by a start that a stop cuts off is dropped, not closed. | Low | **Left.** It goes as a failed start's does. No later start runs in that process, and its exit frees the sockets; a peer that connected in that window waits out its idle timeout. |
+
+Tests: `one_holds_it_at_a_time_and_a_waiter_gets_it_once_it_is_free`,
+`a_wait_ends_and_what_cannot_be_locked_is_refused_at_once`,
+`the_file_there_now_is_the_one_locked` (the lock);
+`a_deletion_in_steps_goes_on_and_spares_what_it_is_told_meanwhile`,
+`an_undone_change_touches_only_the_entries_it_names` (keep);
+`a_viewer_s_older_copy_of_the_record_never_replaces_what_a_removal_wrote`,
+`what_a_viewer_changed_in_the_list_since_stays_changed`,
+`a_change_that_cannot_have_the_lock_changes_nothing` (library);
+`what_a_node_changed_in_the_list_since_stays_changed`,
+`an_undone_keep_leaves_what_a_node_did_meanwhile` (desktop);
+`a_stop_on_the_way_back_to_the_old_settings_answers_unavailable` (handler);
+`the_first_node_is_reported_before_any_request_is_served` (control); and
+`every_shutdown_returns_with_the_socket_closed` (bridge), extended.

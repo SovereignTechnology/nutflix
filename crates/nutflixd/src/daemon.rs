@@ -42,7 +42,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use iroh::RelayUrl;
 use nfx_node::bridge::{Bridge, BridgeConfig, MAX_PEERS_LIMIT, dialable};
@@ -347,6 +347,12 @@ pub enum StartError {
     /// A [`Daemon::release`] of the video ended the life this began meanwhile.
     #[error("released while it was being started")]
     Released,
+}
+
+/// The lock a release lets go under, held ([`Daemon::letting_go`]).
+pub struct LettingGo<'a> {
+    daemon: &'a Daemon,
+    _held: tokio::sync::MutexGuard<'a, ()>,
 }
 
 /// What [`Daemon::add`] started: the revision kept, and the bytes it takes once whole, in
@@ -3125,6 +3131,21 @@ impl Daemon {
         timeout: Duration,
         admit: impl FnOnce(&Verified<Manifest>, u64) -> bool,
     ) -> core::result::Result<Added, StartError> {
+        self.add_when(a, timeout, |manifest, size| {
+            std::future::ready(admit(&manifest, size))
+        })
+        .await
+    }
+
+    /// [`Daemon::add`], whose `admit` may wait before it answers: for a lock another program
+    /// holds, say. A release waits for it, and so does any other video's: it must end soon, by
+    /// the add's deadline at the latest.
+    pub async fn add_when<F: Future<Output = bool>>(
+        &self,
+        a: &str,
+        timeout: Duration,
+        admit: impl FnOnce(Verified<Manifest>, u64) -> F,
+    ) -> core::result::Result<Added, StartError> {
         let (_, video) = parse_a_tag(a).map_err(|_| StartError::Address)?;
         if self.shared.keys.is_none() {
             return Err(StartError::NoKey);
@@ -3139,14 +3160,14 @@ impl Daemon {
         added
     }
 
-    /// [`Daemon::add`], in `a`'s life `generation`.
-    async fn add_in(
+    /// [`Daemon::add_when`], in `a`'s life `generation`.
+    async fn add_in<F: Future<Output = bool>>(
         &self,
         a: &str,
         video: &VideoAddr,
         generation: u64,
         deadline: tokio::time::Instant,
-        admit: impl FnOnce(&Verified<Manifest>, u64) -> bool,
+        admit: impl FnOnce(Verified<Manifest>, u64) -> F,
     ) -> core::result::Result<Added, StartError> {
         let late = || StartError::Unavailable("the add's time ran out".into());
         let learning = tokio::time::timeout_at(deadline, self.learn_sources(a, video, generation))
@@ -3191,7 +3212,7 @@ impl Daemon {
         if self.keeps_in(a, generation)? {
             return Err(StartError::Kept);
         }
-        if !admit(&manifest, size) {
+        if !admit(manifest.clone(), size).await {
             return Err(StartError::Refused);
         }
         let mut lives = self.lives.lock().unwrap_or_else(PoisonError::into_inner);
@@ -3448,27 +3469,41 @@ impl Daemon {
         &self.shared.store
     }
 
+    /// The lock a release lets go under, for a caller that deletes files
+    /// ([`Daemon::delete_files`]): while it is held no keep starts and no watch commits. It may
+    /// wait for as long as a watch's admission does. The lock on the library's directory
+    /// ([`crate::shared::Held`]) is taken after it, never before, so that no other program
+    /// waits out that wait.
+    pub async fn letting_go(&self) -> LettingGo<'_> {
+        LettingGo {
+            daemon: self,
+            _held: self.letting_go.lock().await,
+        }
+    }
+
     /// Delete the files of the video `root` but those a video in `keep` (roots) uses, those
-    /// of every revision a life here holds ([`Daemon::held_roots`]), and those named in `spare`
-    /// ([`crate::keep::delete_video_sparing`]): what went. Under the lock a release lets go
-    /// under, so that no keep starts and no watch commits between the look at what is held and
-    /// the last file deleted. (A watch that resolves the video meanwhile finds its files gone
-    /// and fetches them again, as from a store that never had them.) An error as for
-    /// [`crate::keep::delete_video_sparing`]: calling again finishes it.
-    pub async fn delete_files(
-        &self,
+    /// of every revision a life here holds ([`Daemon::held_roots`]), and those named in `spare`,
+    /// ended early once `until` has passed ([`crate::keep::delete_video_until`]): what went,
+    /// and whether nothing is left to do. Under the lock a release lets go under
+    /// ([`Daemon::letting_go`]), so that no keep starts and no watch commits between the look
+    /// at what is held and the last file this call deletes. (A watch that resolves the video
+    /// meanwhile finds its files gone and fetches them again, as from a store that never had
+    /// them.) An error as for [`crate::keep::delete_video_sparing`]: calling again finishes it.
+    pub fn delete_files(
+        letting_go: &LettingGo<'_>,
         root: &str,
         keep: &[&str],
         spare: &BTreeSet<String>,
-    ) -> std::io::Result<crate::keep::Deleted> {
-        let _letting_go = self.letting_go.lock().await;
-        let held = self.held_roots();
+        until: Instant,
+    ) -> std::io::Result<(crate::keep::Deleted, bool)> {
+        let daemon = letting_go.daemon;
+        let held = daemon.held_roots();
         let keep: Vec<&str> = keep
             .iter()
             .copied()
             .chain(held.iter().map(String::as_str))
             .collect();
-        crate::keep::delete_video_sparing(&self.shared.store, root, &keep, spare)
+        crate::keep::delete_video_until(&daemon.shared.store, root, &keep, spare, Some(until))
     }
 
     /// Let go of the revision of the video `a` whose hash list is `root`. What of `a`'s life
@@ -4448,7 +4483,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_video_is_kept_published_only_whole_here_and_its_revision_before_recorded() {
         use crate::keep::{Kept, Reason, video_files};
-        use crate::library::{Library, LibraryError, PUBLISHED_FILE, published_files};
+        use crate::library::{Library, LibraryError, PUBLISHED_FILE, protected};
+        use crate::shared::Held;
 
         let s =
             Served::start_keyed("keep-published", unix_now() - 40, Some(Keys::generate())).await;
@@ -4458,6 +4494,10 @@ mod tests {
         let record = s.dir.join(PUBLISHED_FILE);
         let library = Library::open(&path, u64::MAX).unwrap();
         let kept = || Kept::load(&path).unwrap().get(&a).cloned();
+        let published = || {
+            let held = Held::try_take(&s.dir).unwrap().expect("no one holds it");
+            protected(&held, &Kept::default(), &s.store)
+        };
 
         // Named by the command line: refused, and nothing changes.
         let (event, first, media) = with_init(&s, unix_now() - 35, false).await;
@@ -4537,10 +4577,9 @@ mod tests {
         let v = kept().unwrap();
         assert!(v.root == second.root_hex() && !v.paused, "{v:?}");
         let (first_files, _) = video_files(&s.store, &first.root_hex()).unwrap();
-        assert_eq!(
-            published_files(&path, &Kept::default(), &s.store).unwrap(),
-            first_files
-        );
+        // The one before is recorded; the one kept now is `kept.json`'s.
+        let (second_files, _) = video_files(&s.store, &second.root_hex()).unwrap();
+        assert_eq!(published().unwrap().files, &first_files | &second_files);
 
         // The hash list of the one it moves off is gone: that one is recorded by its root, its
         // files unknown, and nothing may be deleted until the hash list is back.
@@ -4548,11 +4587,10 @@ mod tests {
         std::fs::remove_file(s.store.dir().join(second.root_hex())).unwrap();
         library.keep_published(&s.daemon, &first).await.unwrap();
         assert_eq!(kept().unwrap().root, first.root_hex());
-        let e = published_files(&path, &Kept::default(), &s.store).unwrap_err();
+        let e = published().unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::InvalidData, "{e}");
         assert_eq!(s.store.put(&second_list).unwrap(), second.root_hex());
-        let (second_files, _) = video_files(&s.store, &second.root_hex()).unwrap();
-        let all = published_files(&path, &Kept::default(), &s.store).unwrap();
+        let all = published().unwrap().files;
         assert!(
             all.is_superset(&first_files) && all.is_superset(&second_files),
             "{all:?}"
@@ -5147,7 +5185,7 @@ mod tests {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         let added = s
             .daemon
-            .add_in(&a, &video, old, deadline, |_, _| true)
+            .add_in(&a, &video, old, deadline, |_, _| std::future::ready(true))
             .await;
         assert!(matches!(added, Err(StartError::Released)), "{added:?}");
         assert!(

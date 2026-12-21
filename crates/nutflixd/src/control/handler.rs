@@ -60,7 +60,7 @@ use crate::package::{self, ImportError};
 use crate::publish::{About, sign_package};
 
 /// The library's list, in the node's state directory.
-pub const KEPT_FILE: &str = "kept.json";
+pub use crate::library::KEPT_FILE;
 /// The creator keys' directory (§4.9), in the node's state directory.
 pub const KEYS_DIR: &str = "creator-keys";
 
@@ -747,18 +747,28 @@ impl Manager {
             return answer(&SettingsSetOk { restarted: true });
         }
         // Nothing changed: the old file, never replaced, and a node on it, unless the node
-        // stops.
+        // stops. Then none is started, and the answer is the stop's (§4.10), not the failure's.
+        if self.is_stopping() {
+            return cut_short();
+        }
         let back = tokio::select! {
-            back = self.start_daemon(&old) => Some(back),
-            () = self.stopped() => None,
+            back = self.start_daemon(&old) => back,
+            () = self.stopped() => return cut_short(),
         };
         match back {
-            Some(Ok(daemon)) => lock(&self.node).daemon = Some(daemon),
-            Some(Err(e)) => {
+            Ok(daemon) if self.is_stopping() => daemon.shutdown().await,
+            // A stop that comes past this check waits for this call to end, then stops it.
+            Ok(daemon) => {
+                lock(&self.node).daemon = Some(daemon);
+                return Err(ErrorBody::about(ErrorCode::Internal, "settings"));
+            }
+            Err(e) => {
                 crate::status!("control: settings: nor on the old ones, so it stops: {e}");
                 self.broken.send_replace(true);
             }
-            None => {}
+        }
+        if self.is_stopping() {
+            return cut_short();
         }
         Err(ErrorBody::about(ErrorCode::Internal, "settings"))
     }
@@ -1937,9 +1947,71 @@ mod tests {
         assert_eq!(e, ErrorBody::new(ErrorCode::Unavailable));
         unchanged("a change after the stop");
         let cfg = m.base.clone();
+        let dir = m.state.parent().unwrap().to_path_buf();
         let again = Manager::start(cfg, Pinned::default()).await.unwrap();
         assert!(again.settings_now().seeding, "started on the old settings");
         again.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stop is the answer of a restart it cuts off wherever that is, the way back to the old
+    /// settings included: `unavailable`, not the failure of the new ones. Here the new
+    /// settings start no node (an embedded relay with nothing to serve), and the start on the
+    /// old ones waits for an iroh relay that is not there when the stop comes.
+    #[tokio::test]
+    async fn a_stop_on_the_way_back_to_the_old_settings_answers_unavailable() {
+        let (m, a) = node("stop-back", 1, false).await;
+        let dir = m.state.parent().unwrap().to_path_buf();
+        let mut cfg = m.base.clone();
+        m.shutdown().await;
+        // Sharing on: the embedded relay below then has the library's video to serve.
+        Stored {
+            seeding: true,
+            ..Stored::default()
+        }
+        .save(&m.state.join(settings::FILE))
+        .unwrap();
+        drop(m);
+        cfg.embed_relay = Some("127.0.0.1:0".parse().unwrap());
+        cfg.iroh_relays = vec!["https://127.0.0.1:1/".parse().unwrap()];
+        let pinned = Pinned {
+            relays: false,
+            iroh_relays: true,
+        };
+        let m = Manager::start(cfg, pinned).await.unwrap();
+        assert!(m.library.root(&a[0]).is_some());
+        let path = m.state.join(settings::FILE);
+        let before = std::fs::read(&path).unwrap();
+        let off = SettingsPatch {
+            seeding: Some(false),
+            ..SettingsPatch::default()
+        };
+        let set = Call::SettingsSet(proto::SettingsSet { settings: off });
+        let restart = tokio::spawn({
+            let m = Arc::clone(&m);
+            async move { m.call(1, set).await }
+        });
+        // The new settings fail at once; the old ones take ten seconds to go on without the
+        // relay.
+        let by = tokio::time::Instant::now() + Duration::from_secs(10);
+        while m.daemon().is_some() {
+            assert!(tokio::time::Instant::now() < by, "the restart never began");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(!restart.is_finished(), "on its way back");
+
+        tokio::time::timeout(Duration::from_secs(5), m.shutdown())
+            .await
+            .expect("the stop ends the way back at once");
+        assert_eq!(
+            restart.await.unwrap().unwrap_err(),
+            ErrorBody::new(ErrorCode::Unavailable)
+        );
+        assert!(m.daemon().is_none(), "no node was started");
+        assert!(!*m.broken().borrow(), "a stop is not a node that broke");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The desktop viewer keeps its own `settings.json`, and may run on the same directory:

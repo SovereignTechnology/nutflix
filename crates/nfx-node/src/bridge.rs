@@ -28,6 +28,7 @@ use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use nfx_proto::hashlist::HashList;
@@ -37,7 +38,7 @@ use str0m::change::SdpOffer;
 use str0m::{Candidate, Input, Rtc};
 use tokio::net::UdpSocket;
 use tokio::sync::{Mutex, mpsc, oneshot};
-use tokio::task::JoinHandle;
+use tokio::task::{AbortHandle, JoinHandle};
 
 use crate::p2pml::Command;
 pub use crate::rtc_serve::IDLE_TIMEOUT;
@@ -104,6 +105,10 @@ pub struct Bridge {
     /// The task that holds the socket; `None` once [`Bridge::shutdown`] has seen it end. Held
     /// by a shutdown while it waits for that, so one that comes meanwhile waits too.
     task: Mutex<Option<JoinHandle<()>>>,
+    /// The same task, to ask whether it has ended without waiting for whoever holds `task`.
+    ended: AbortHandle,
+    /// Set by the first [`Bridge::shutdown`], and never cleared.
+    stopping: AtomicBool,
     local: SocketAddr,
     public: SocketAddr,
 }
@@ -175,6 +180,8 @@ impl Bridge {
         let task = tokio::spawn(run(state, socket, commands, inbox));
         Ok(Self {
             control,
+            ended: task.abort_handle(),
+            stopping: AtomicBool::new(false),
             task: Mutex::new(Some(task)),
             local,
             public,
@@ -187,6 +194,7 @@ impl Bridge {
     /// waits with it, and one made after returns at once. Dropping a bridge stops it too, but
     /// closes the socket only some time after. A bridge stopped serves nothing more.
     pub async fn shutdown(&self) {
+        self.stopping.store(true, Ordering::Release);
         let mut task = self.task.lock().await;
         if let Some(running) = task.as_mut() {
             running.abort();
@@ -211,13 +219,12 @@ impl Bridge {
         self.public
     }
 
-    /// Whether the bridge is still running (a panic in its task would end it). Not while
-    /// [`Bridge::shutdown`] stops it.
+    /// Whether the bridge is still running (a panic in its task would end it). Not from the
+    /// moment [`Bridge::shutdown`] is called. It waits for no lock and takes none, so what
+    /// one caller reads never depends on what another does at the time.
     #[must_use]
     pub fn is_running(&self) -> bool {
-        self.task
-            .try_lock()
-            .is_ok_and(|task| task.as_ref().is_some_and(|task| !task.is_finished()))
+        !self.stopping.load(Ordering::Acquire) && !self.ended.is_finished()
     }
 
     /// Join the swarms of a verified hash list: one per rendition whose VOD playlist is in
@@ -1010,6 +1017,11 @@ mod tests {
             .unwrap();
         let addr = bridge.local_addr();
         assert!(bridge.is_running() && !free(addr));
+        // Whoever holds the task at the time, a bridge that runs reads as running.
+        {
+            let _held = bridge.task.lock().await;
+            assert!(bridge.is_running());
+        }
         let (first, second) = tokio::join!(
             async {
                 bridge.shutdown().await;
@@ -1034,6 +1046,7 @@ mod tests {
             let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
             assert!(dropped.poll(&mut cx).is_pending());
         }
+        assert!(!bridge.is_running(), "from the moment it is asked to stop");
         bridge.shutdown().await;
         assert!(free(addr));
         let _ = std::fs::remove_dir_all(&dir);

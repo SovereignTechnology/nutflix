@@ -66,13 +66,18 @@
 //! read as the video leaves `kept.json` (it is gone, or damaged), the record names its root
 //! and marks the root's files unknown. While a root so marked, or a video still kept for
 //! `published`, has no hash list that can be read here, no file is deleted at all, by a
-//! removal here or by a viewer ([`published_files`]). Once its hash list is back in the store
+//! removal here or by a viewer ([`protected`]). Once its hash list is back in the store
 //! (publishing the package again puts it there), its files are spared like any other. A
 //! viewer does not let such an entry go: it refuses ([`record_published_entry`]).
 //!
-//! The record is read from disk for each change that uses it, since a viewer may have added
-//! to it since the library was opened. Nothing locks it across processes: an entry another
-//! process writes between that read and the write here is lost.
+//! A viewer that shares the directory changes the same two files. Each change here, and each
+//! there, holds the lock on the directory ([`Held`]) from its read of a file to its write, and
+//! changes what the file says then: its own entry, and no other ([`Library::commit`]). So
+//! neither program writes over what the other wrote meanwhile: a file one recorded published
+//! stays recorded, and an entry one removed or paused is not brought back, or resumed, by the
+//! other's next write. A deletion reads both files and deletes under one hold, in steps
+//! ([`crate::shared::STEP`]). What the library knows while it is open stays its own: a list
+//! shows what this node runs, and a viewer's entries are read at the next start.
 //!
 //! One change runs at a time (add, pause, resume, remove, a record of what was published,
 //! keeping it, and taking a failed publish's files back out), held across the daemon's work
@@ -98,6 +103,7 @@ use serde::{Deserialize, Serialize};
 use crate::control::proto::{ErrorCode, LOOKUP_PAGE};
 use crate::daemon::{Config, Daemon, StartError, VideoState};
 use crate::keep::{self, FsStore, Kept, KeptVideo, MAX_KEPT, MAX_TITLE, Reason, Reasons};
+use crate::shared::{self, Held};
 
 /// How long an add waits for a video's manifest and hash list.
 pub const ADD_WAIT: Duration = Duration::from_secs(60);
@@ -108,6 +114,8 @@ pub const MAX_LOOKUP: usize = 10 * LOOKUP_PAGE;
 /// How old the count of what a video holds may be before a list counts again, while it is
 /// neither whole nor paused.
 pub const HELD_REFRESH: Duration = Duration::from_secs(5);
+/// The list of kept videos, in the directory a node's library and a viewer may share.
+pub const KEPT_FILE: &str = "kept.json";
 /// The record of what this node published, beside the library's `kept.json`.
 pub const PUBLISHED_FILE: &str = "published.json";
 
@@ -266,11 +274,13 @@ pub struct LookupPage {
 /// The library: `kept.json`, the record of what this node published (read from disk when a
 /// change uses it), and what is known of each video while the node runs.
 pub struct Library {
-    path: PathBuf,
-    /// [`PUBLISHED_FILE`], beside `path`.
-    published_path: PathBuf,
+    /// The directory of [`KEPT_FILE`] and [`PUBLISHED_FILE`], which a viewer may share: each
+    /// change of either, and each deletion, holds the lock on it ([`Held`]).
+    dir: PathBuf,
     inner: Mutex<Inner>,
-    /// Held by each change for as long as it runs ([`Library`]'s module docs).
+    /// Held by each change for as long as it runs ([`Library`]'s module docs). Taken before
+    /// the lock on `dir`, which a change holds only while it reads and writes the two files or
+    /// deletes, so that no change here ever waits there for another one here.
     ops: tokio::sync::Mutex<()>,
 }
 
@@ -278,7 +288,7 @@ struct Inner {
     kept: Kept,
     cap: u64,
     /// What each video holds in the store, counted when [`Library::list`] says.
-    held: BTreeMap<String, Held>,
+    held: BTreeMap<String, Counted>,
     /// The state each paused video had when it was paused, while the node runs.
     paused_in: BTreeMap<String, VideoState>,
     /// The lifecycle each video is in, which an add, a pause, a resume, a removal, a deletion
@@ -317,7 +327,7 @@ impl Inner {
         self.renew(a);
         self.held.insert(
             a.to_owned(),
-            Held {
+            Counted {
                 bytes,
                 at: Instant::now(),
             },
@@ -341,8 +351,9 @@ impl Inner {
     }
 }
 
+/// The bytes of a video in the store, as they were counted `at`.
 #[derive(Debug, Clone, Copy)]
-struct Held {
+struct Counted {
     bytes: u64,
     at: Instant,
 }
@@ -466,69 +477,105 @@ fn entry_files(store: &FsStore, v: &KeptVideo) -> Option<BTreeSet<String>> {
     keep::video_files(store, &v.root).map(|(files, _)| files)
 }
 
-/// Every file a node published: those the record of what it published names
-/// ([`PUBLISHED_FILE`], beside the library's `kept.json` at `kept`, read as [`Library::open`]
-/// reads it; absent, none), and those named by the hash list in `store` of each video whose
-/// files the record marks unknown, and of each video in `list` (the kept videos) kept for
-/// `published`. An error when the record is there and is not one, or while one of those hash
-/// lists cannot be read in `store`. For a viewer that shares the library's directory
-/// (control.md §4.7): it never deletes a file this names, and nothing at all while this is an
-/// error, which is never taken for an empty record.
-pub fn published_files(
-    kept: &std::path::Path,
-    list: &Kept,
-    store: &FsStore,
-) -> io::Result<BTreeSet<String>> {
-    Published::load(&kept.with_file_name(PUBLISHED_FILE))?.files(list, store)
+/// What no deletion may touch, as the directory's two files say under one hold of its lock.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Protected {
+    /// Every file a node published ([`protected`]).
+    pub files: BTreeSet<String>,
+    /// The roots of the videos `kept.json` names.
+    pub roots: BTreeSet<String>,
 }
 
-/// Add the kept video `v` to the record of what a node published ([`PUBLISHED_FILE`], beside
-/// the library's `kept.json` at `kept`), as [`Library::remove`] adds one kept for `published`:
-/// its address, and the files its hash list in `store` names. Nothing is taken out of the
-/// record. For a viewer that shares the library's directory (control.md §4.7), before an entry
-/// kept for `published` leaves `kept.json` or makes way for another revision: once written,
-/// the record keeps its files from being deleted. Written before this returns, unless the
-/// record names them all already. An error, with nothing written, when that hash list cannot
-/// be read in `store` (it is gone, or damaged): which files are its is not known, and the
-/// viewer keeps the entry. (A removal in the library records its root instead, and no file is
-/// deleted while its hash list stays unreadable: [`published_files`].) An error too when the
-/// record there is not one ([`published_files`]) or cannot be written: nothing changed then,
-/// unless [`keep::renamed`] says the new record is in place.
-pub fn record_published_entry(
-    kept: &std::path::Path,
-    store: &FsStore,
-    v: &KeptVideo,
-) -> io::Result<()> {
+/// Every file a node published: those the record of what it published names
+/// ([`PUBLISHED_FILE`] in the directory `held` locks, read as [`Library::open`] reads it;
+/// absent, none), and those named by the hash list in `store` of each video whose files the
+/// record marks unknown, and of each video kept for `published` in `list` (the kept videos the
+/// caller knows of) or in the directory's `kept.json` as it is now. With them, the roots of
+/// the videos that file names now: another program may keep one the caller does not know of.
+/// An error when either file is there and is not what it should be, or while one of those hash
+/// lists cannot be read in `store`. For a viewer that shares the library's directory
+/// (control.md §4.7), as for the library: it never deletes a file this names, nothing at all
+/// while this is an error, which is never taken for an empty record, and only while it still
+/// has `held`.
+pub fn protected(held: &Held, list: &Kept, store: &FsStore) -> io::Result<Protected> {
+    let on_disk = Kept::load(&held.dir().join(KEPT_FILE))?;
+    let record = Published::load(&held.dir().join(PUBLISHED_FILE))?;
+    let mut files = record.files(list, store)?;
+    files.extend(record.files(&on_disk, store)?);
+    Ok(Protected {
+        files,
+        roots: on_disk.roots().into_iter().map(str::to_owned).collect(),
+    })
+}
+
+/// Add the kept video `v` to the record of what a node published ([`PUBLISHED_FILE`], in the
+/// directory `held` locks), as [`Library::remove`] adds one kept for `published`: its address,
+/// and the files its hash list in `store` names. Nothing is taken out of the record. For a
+/// viewer that shares the library's directory (control.md §4.7), before an entry kept for
+/// `published` leaves `kept.json` or makes way for another revision: once written, the record
+/// keeps its files from being deleted. Written before this returns, unless the record names
+/// them all already. An error, with nothing written, when that hash list cannot be read in
+/// `store` (it is gone, or damaged): which files are its is not known, and the viewer keeps
+/// the entry. (A removal in the library records its root instead, and no file is deleted while
+/// its hash list stays unreadable: [`protected`].) An error too when the record there is
+/// not one ([`protected`]) or cannot be written: nothing changed then, unless
+/// [`keep::renamed`] says the new record is in place.
+pub fn record_published_entry(held: &Held, store: &FsStore, v: &KeptVideo) -> io::Result<()> {
     let files = entry_files(store, v).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             "its hash list cannot be read here, so which files are its is not known",
         )
     })?;
-    let path = kept.with_file_name(PUBLISHED_FILE);
+    let path = held.dir().join(PUBLISHED_FILE);
     match Published::load(&path)?.adding(&v.a, files) {
         Some(next) => next.write(&path),
         None => Ok(()),
     }
 }
 
-/// Add to the record of what a node published at `path` ([`PUBLISHED_FILE`]): it is read now
-/// (a viewer sharing the directory may have added to it since the library was opened),
-/// `change` adds to it, and it is written back before this returns, unless `change` has
-/// nothing to add (`None`). When it cannot be read or written, nothing changed. Nothing locks
-/// the file across processes: an entry another process writes between this read and this
-/// write is lost.
-fn publish_at(
-    path: &std::path::Path,
-    change: impl FnOnce(&Published) -> Option<Published>,
-) -> io::Result<()> {
-    let Some(next) = change(&Published::load(path)?) else {
+/// Add to the record of what a node published ([`PUBLISHED_FILE`], in the directory `held`
+/// locks): it is read now (a viewer sharing the directory may have added to it since the
+/// library was opened), `change` adds to it, and it is written back before this returns,
+/// unless `change` has nothing to add (`None`). When it cannot be read or written, nothing
+/// changed. `held` keeps every other program from writing it in between.
+fn publish_at(held: &Held, change: impl FnOnce(&Published) -> Option<Published>) -> io::Result<()> {
+    let path = held.dir().join(PUBLISHED_FILE);
+    let Some(next) = change(&Published::load(&path)?) else {
         return Ok(());
     };
-    match next.write(path) {
+    match next.write(&path) {
         Ok(()) => Ok(()),
         Err(e) if keep::renamed(&e) => {
             crate::status!("nutflixd: {PUBLISHED_FILE}: {e}");
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Change the list of kept videos on disk ([`KEPT_FILE`], in the directory `held` locks), for
+/// a program that holds a list of its own in memory: the file is read now, `change` changes
+/// what it says, and it is written back. `change` must touch only the entries it means to, so
+/// that what another program wrote of the others stays; the caller then makes the same change
+/// to its own list. When the file cannot be read or written, or would name more than
+/// [`MAX_KEPT`] videos (a list read again drops those past it), nothing changed: an error. Written
+/// but perhaps not for good ([`keep::renamed`]), it is done, and `who` says so on stderr.
+pub fn change_kept(who: &str, held: &Held, change: impl FnOnce(&mut Kept)) -> io::Result<()> {
+    let path = held.dir().join(KEPT_FILE);
+    let mut list = Kept::load(&path)?;
+    let before = list.videos().len();
+    change(&mut list);
+    let after = list.videos().len();
+    if after > MAX_KEPT && after > before {
+        return Err(io::Error::other(format!(
+            "{KEPT_FILE} names {before} videos, and holds {MAX_KEPT} at most"
+        )));
+    }
+    match list.save(&path) {
+        Ok(()) => Ok(()),
+        Err(e) if keep::renamed(&e) => {
+            crate::status!("{who}: {KEPT_FILE}: {e}");
             Ok(())
         }
         Err(e) => Err(e),
@@ -545,12 +592,19 @@ impl Library {
     /// change that uses it reads it again.
     pub fn open(path: impl Into<PathBuf>, cap: u64) -> io::Result<Self> {
         let path = path.into();
-        let published_path = path.with_file_name(PUBLISHED_FILE);
+        if path.file_name() != Some(KEPT_FILE.as_ref()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("the list of kept videos is named {KEPT_FILE}"),
+            ));
+        }
         let kept = Kept::load(&path)?;
-        Published::load(&published_path)?;
+        Published::load(&path.with_file_name(PUBLISHED_FILE))?;
         Ok(Self {
-            path,
-            published_path,
+            dir: match path.parent() {
+                Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
+                _ => PathBuf::from("."),
+            },
             inner: Mutex::new(Inner {
                 kept,
                 cap,
@@ -569,6 +623,13 @@ impl Library {
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The lock on the directory, waited for at most [`shared::LOCK_WAIT`]: a viewer may hold
+    /// it. Taken with `ops` held and `inner` not. When it cannot be had, the change it is for
+    /// is refused, and nothing changes ([`LibraryError::Io`]).
+    async fn hold(&self) -> io::Result<Held> {
+        Held::take(&self.dir).await
     }
 
     #[must_use]
@@ -644,7 +705,7 @@ impl Library {
     /// place it had in the list. A creator's own video is not checked against the cap. It is
     /// kept only once the hash list `manifest` names and every file that names are in the
     /// store, read off the runtime under the change lock: a video kept for `published` never
-    /// begins without a hash list that can be read ([`published_files`]).
+    /// begins without a hash list that can be read ([`protected`]).
     ///
     /// In the order of every change (module docs): held at another revision for the reason
     /// `published`, that revision is recorded published first ([`PUBLISHED_FILE`]: its
@@ -692,29 +753,25 @@ impl Library {
             }
             before
         };
+        if before.is_none() && full(&self.hold().await?, &a)? {
+            return Err(LibraryError::Full);
+        }
         let moved = before.as_ref().filter(|old| old.root != root);
         // Kept for `published` at another revision: that one is recorded published before it
         // leaves `kept.json`, as a removal records it; off the runtime.
-        if let Some(old) = moved.filter(|old| !old.files_deletable()) {
-            let (path, store, old) = (
-                self.published_path.clone(),
-                daemon.store().clone(),
-                old.clone(),
-            );
-            tokio::task::spawn_blocking(move || {
-                publish_at(&path, |p| match entry_files(&store, &old) {
-                    Some(files) => p.adding(&old.a, files),
-                    None => p.adding_unknown(&old.a, &old.root),
-                })
-            })
-            .await
-            .map_err(io::Error::other)??;
+        if let Some(old) = moved {
+            let (held, store, old) = (self.hold().await?, daemon.store().clone(), old.clone());
+            let to = root.clone();
+            tokio::task::spawn_blocking(move || record_leaving(&held, &store, &old, Some(&to)))
+                .await
+                .map_err(io::Error::other)??;
         }
         // Held at another revision: that one stops, recorded first.
         if moved.is_some_and(|old| !old.paused) {
             let was = daemon.state().get(&a).cloned();
-            self.commit_off(|k| {
-                if let Some(v) = k.get_mut(&a) {
+            let at = a.clone();
+            self.commit_off(self.hold().await?, move |k| {
+                if let Some(v) = k.get_mut(&at) {
                     v.paused = true;
                 }
             })
@@ -761,7 +818,13 @@ impl Library {
             reasons: Reasons::of(Reason::Published),
             paused: false,
         };
-        let recorded = self.commit_off(|k| k.insert(entry)).await;
+        let recorded = match self.hold().await {
+            Ok(held) => {
+                self.commit_off(held, move |k| k.insert(entry.clone()))
+                    .await
+            }
+            Err(e) => Err(e),
+        };
         if recorded.is_ok() {
             let mut inner = self.lock();
             inner.paused_in.remove(&a);
@@ -785,10 +848,11 @@ impl Library {
         Ok(())
     }
 
-    /// Change the list and save it. When it cannot be saved nothing changed: an error. Saved
-    /// but perhaps not for good (its directory could not be synced, [`keep::renamed`]), the
-    /// change stands: the file holds it.
-    fn commit(&self, inner: &mut Inner, change: impl FnOnce(&mut Kept)) -> io::Result<()> {
+    /// Change the list, on disk and then here. On disk `change` is made to what the file says
+    /// now, not to the list here ([`change_kept`]): a viewer that shares the directory may have
+    /// written it since, and what it wrote of other entries stays. So `change` touches only the
+    /// entries it means to. When the file cannot be read or written nothing changed: an error.
+    fn commit(&self, held: &Held, inner: &mut Inner, change: impl Fn(&mut Kept)) -> io::Result<()> {
         #[cfg(test)]
         match inner.fail_commit_after {
             Some(0) => {
@@ -798,41 +862,25 @@ impl Library {
             Some(n) => inner.fail_commit_after = Some(n - 1),
             None => {}
         }
-        let before = inner.kept.clone();
+        change_kept("nutflixd", held, &change)?;
         change(&mut inner.kept);
-        match inner.kept.save(&self.path) {
-            Ok(()) => Ok(()),
-            Err(e) if keep::renamed(&e) => {
-                crate::status!("nutflixd: kept.json: {e}");
-                Ok(())
-            }
-            Err(e) => {
-                inner.kept = before;
-                Err(e)
-            }
-        }
+        Ok(())
     }
 
     /// [`Library::commit`], for a change that holds the change lock (`ops`), which every change
-    /// of the list holds: the list is changed in a copy, written off the runtime with no lock a
-    /// list or a lookup takes held, and then it is the list. Until then a list shows it as it
-    /// was. When it cannot be saved nothing changed: an error.
-    async fn commit_off(&self, change: impl FnOnce(&mut Kept)) -> io::Result<()> {
-        let mut next = self.lock().kept.clone();
-        change(&mut next);
-        let path = self.path.clone();
-        let (next, saved) = tokio::task::spawn_blocking(move || {
-            let saved = next.save(&path);
-            (next, saved)
+    /// of the list holds: written off the runtime, with no lock a list or a lookup takes held.
+    /// Until then a list shows it as it was. `held` is let go of once it is written.
+    async fn commit_off(
+        &self,
+        held: Held,
+        change: impl Fn(&mut Kept) + Send + 'static,
+    ) -> io::Result<()> {
+        let change = tokio::task::spawn_blocking(move || {
+            change_kept("nutflixd", &held, &change).map(|()| change)
         })
         .await
-        .map_err(io::Error::other)?;
-        match saved {
-            Ok(()) => {}
-            Err(e) if keep::renamed(&e) => crate::status!("nutflixd: kept.json: {e}"),
-            Err(e) => return Err(e),
-        }
-        self.lock().kept = next;
+        .map_err(io::Error::other)??;
+        change(&mut self.lock().kept);
         Ok(())
     }
 
@@ -844,9 +892,10 @@ impl Library {
     /// and every file that names, counts for such a video. When the hash list of one of them
     /// is not in the store yet, nothing is taken out: what it will name is not known. Nothing
     /// is taken out either while what this node published is not all known
-    /// ([`published_files`]: the record cannot be read, or a video it published has a hash
-    /// list that cannot be read here), as no removal deletes anything then. Under the change
-    /// lock, and off the runtime; the record is read from disk.
+    /// ([`protected`]: the record cannot be read, or a video it published has a hash
+    /// list that cannot be read here), as no removal deletes anything then; nor when the lock
+    /// on the directory cannot be had. Under the change lock and that one, and off the runtime;
+    /// the record, and what a viewer keeps, are read from disk.
     pub async fn forget_added(&self, store: FsStore, held: BTreeSet<String>, added: Vec<String>) {
         if added.is_empty() {
             return;
@@ -855,14 +904,18 @@ impl Library {
         let list = self.lock().kept.clone();
         let mut roots: BTreeSet<String> = list.videos().iter().map(|v| v.root.clone()).collect();
         roots.extend(held);
-        let path = self.published_path.clone();
-        let done = tokio::task::spawn_blocking(move || {
-            if Published::load(&path)
-                .and_then(|p| p.files(&list, &store))
-                .is_err()
-            {
-                return false;
+        let dir = match self.hold().await {
+            Ok(dir) => dir,
+            Err(e) => {
+                crate::status!("nutflixd: publish: the files it copied stay: {e}");
+                return;
             }
+        };
+        let done = tokio::task::spawn_blocking(move || {
+            let Ok(there) = protected(&dir, &list, &store) else {
+                return false;
+            };
+            roots.extend(there.roots);
             let mut named = BTreeSet::new();
             for root in &roots {
                 let Some(files) = named_by(&store, root) else {
@@ -908,63 +961,40 @@ impl Library {
     ) -> Result<Listed, LibraryError> {
         parse_a_tag(a).map_err(|_| LibraryError::Invalid("a"))?;
         let _ops = self.ops.lock().await;
-        {
-            let mut inner = self.lock();
+        let known = {
+            let inner = self.lock();
             inner.changeable(a)?;
-            if let Some(v) = inner.kept.get(a) {
-                if v.reasons.contains(&Reason::Downloaded) {
-                    return Err(LibraryError::Conflict("added already"));
-                }
-                self.commit(&mut inner, |k| {
-                    if let Some(v) = k.get_mut(a) {
-                        v.reasons.insert(Reason::Downloaded);
-                    }
-                })?;
-                drop(inner);
-                return Ok(self.listed_counted(daemon, a));
-            }
-            if inner.kept.videos().len() >= MAX_KEPT {
+            let known = inner.kept.get(a).cloned();
+            if known.is_none() && inner.kept.videos().len() >= MAX_KEPT {
                 return Err(LibraryError::Full);
             }
+            known
+        };
+        if let Some(v) = known {
+            if v.reasons.contains(&Reason::Downloaded) {
+                return Err(LibraryError::Conflict("added already"));
+            }
+            let held = self.hold().await?;
+            self.commit(&held, &mut self.lock(), |k| {
+                put_changed(k, &v, |v| {
+                    v.reasons.insert(Reason::Downloaded);
+                });
+            })?;
+            drop(held);
+            return Ok(self.listed_counted(daemon, a));
         }
         let mut refusal = None;
         // Whether the admission recorded it paused.
         let mut recorded = false;
         let deadline = tokio::time::Instant::now() + timeout;
+        let (refused, admitted) = (&mut refusal, &mut recorded);
         let added = daemon
-            .add(a, timeout, |manifest, size| {
-                let mut inner = self.lock();
-                let room = room(&inner.kept, inner.cap);
-                if u128::from(size) > room {
-                    refusal = Some(LibraryError::OverCap {
-                        size,
-                        room: u64::try_from(room).unwrap_or(u64::MAX),
-                    });
-                    return false;
+            .add_when(a, timeout, move |manifest, size| async move {
+                match self.admit(a, &manifest, size, deadline).await {
+                    Ok(()) => *admitted = true,
+                    Err(e) => *refused = Some(e),
                 }
-                // Recorded paused before the node takes it on: whatever comes of what follows,
-                // the library holds a record of it that a pause, a resume and a removal act on,
-                // and that the next start does not start. Not recorded, it is not taken on.
-                let now = unix_now();
-                let entry = KeptVideo {
-                    a: a.to_owned(),
-                    root: manifest.root_hex(),
-                    title: manifest.title.clone(),
-                    size,
-                    kept_at: now,
-                    last_watched: now,
-                    renditions: None,
-                    partial: false,
-                    reasons: Reasons::of(Reason::Downloaded),
-                    paused: true,
-                };
-                if let Err(e) = self.commit(&mut inner, |k| k.insert(entry)) {
-                    refusal = Some(LibraryError::Io(e));
-                    return false;
-                }
-                inner.renew(a);
-                recorded = true;
-                true
+                *admitted
             })
             .await;
         let added = match added {
@@ -976,13 +1006,18 @@ impl Library {
                 // Recorded paused, and then the node took nothing on (a release or shutdown came
                 // first): the record goes. When it cannot, it stays paused, and nothing runs.
                 if recorded {
-                    let mut inner = self.lock();
-                    let removed = self.commit(&mut inner, |k| {
-                        k.remove(a);
-                    });
-                    match removed {
-                        Ok(()) => inner.forget(a),
-                        Err(w) => crate::status!("nutflixd: add: kept.json: {w}"),
+                    let removed = match self.hold().await {
+                        Ok(held) => {
+                            let mut inner = self.lock();
+                            self.commit(&held, &mut inner, |k| {
+                                k.remove(a);
+                            })
+                            .map(|()| inner.forget(a))
+                        }
+                        Err(w) => Err(w),
+                    };
+                    if let Err(w) = removed {
+                        crate::status!("nutflixd: add: kept.json: {w}");
                     }
                 }
                 return Err(e.into());
@@ -991,17 +1026,13 @@ impl Library {
         let root = added.manifest.root_hex();
         // Its hash list and playlists are here: what it holds is counted at once.
         let held = count(daemon.store(), &root, None);
-        let resumed = {
-            let mut inner = self.lock();
-            let resumed = self.commit(&mut inner, |k| {
-                if let Some(v) = k.get_mut(a) {
-                    v.paused = false;
-                }
-            });
-            if resumed.is_ok() {
-                inner.counted(a, held);
+        let resumed = match self.hold().await {
+            Ok(on_disk) => {
+                let mut inner = self.lock();
+                self.resumed(&on_disk, &mut inner, a)
+                    .map(|()| inner.counted(a, held))
             }
-            resumed
+            Err(e) => Err(e),
         };
         if let Err(e) = resumed {
             // Recorded paused, not resumed: nothing of it runs, and it stays in the library,
@@ -1022,6 +1053,60 @@ impl Library {
         }
         let inner = self.lock();
         Ok(self.listed_now(daemon, &inner, a))
+    }
+
+    /// The admission of [`Library::add`]: `manifest`'s video fits, and is recorded paused before
+    /// the node takes it on. Whatever comes of what follows, the library holds a record of it
+    /// that a pause, a resume and a removal act on, and that the next start does not start. An
+    /// error, and it is not taken on, when it does not fit or cannot be recorded; the wait for
+    /// the lock on the directory ends `by` the add's deadline.
+    async fn admit(
+        &self,
+        a: &str,
+        manifest: &Verified<Manifest>,
+        size: u64,
+        by: tokio::time::Instant,
+    ) -> Result<(), LibraryError> {
+        let room = {
+            let inner = self.lock();
+            room(&inner.kept, inner.cap)
+        };
+        if u128::from(size) > room {
+            return Err(LibraryError::OverCap {
+                size,
+                room: u64::try_from(room).unwrap_or(u64::MAX),
+            });
+        }
+        let held = Held::take_by(&self.dir, by).await?;
+        if full(&held, a)? {
+            return Err(LibraryError::Full);
+        }
+        let now = unix_now();
+        let entry = KeptVideo {
+            a: a.to_owned(),
+            root: manifest.root_hex(),
+            title: manifest.title.clone(),
+            size,
+            kept_at: now,
+            last_watched: now,
+            renditions: None,
+            partial: false,
+            reasons: Reasons::of(Reason::Downloaded),
+            paused: true,
+        };
+        let mut inner = self.lock();
+        self.commit(&held, &mut inner, |k| k.insert(entry.clone()))?;
+        inner.renew(a);
+        Ok(())
+    }
+
+    /// Record `a` resumed. Its user asked for it here, so an entry another program took off the
+    /// list on disk meanwhile is put back as this library knows it.
+    fn resumed(&self, held: &Held, inner: &mut Inner, a: &str) -> io::Result<()> {
+        let Some(v) = inner.kept.get(a).cloned() else {
+            return Ok(());
+        };
+        self.commit(held, inner, |k| put_changed(k, &v, |v| v.paused = false))
     }
 
     /// Pause the video `a`: recorded first, then the node lets go of it ([`Daemon::release`]):
@@ -1059,28 +1144,22 @@ impl Library {
         parse_a_tag(a).map_err(|_| LibraryError::Invalid("a"))?;
         let _ops = self.ops.lock().await;
         let (root, renditions, left) = {
-            let mut inner = self.lock();
+            let inner = self.lock();
             let v = inner.kept.get(a).ok_or(LibraryError::NotFound)?;
-            let (root, renditions, paused) = (v.root.clone(), v.renditions.clone(), v.paused);
             inner.changeable(a)?;
             // Paused already: what an earlier release left is all there is to do.
-            let left = if paused {
+            let left = if v.paused {
                 let left = inner.unreleased.get(a).cloned();
                 Some(left.ok_or(LibraryError::Conflict("paused already"))?)
             } else {
-                self.commit(&mut inner, |k| {
-                    if let Some(v) = k.get_mut(a) {
-                        v.paused = true;
-                    }
-                })?;
-                if let Some(s) = daemon.state().get(a) {
-                    inner.paused_in.insert(a.to_owned(), s.clone());
-                }
-                inner.renew(a);
                 None
             };
-            (root, renditions, left)
+            (v.root.clone(), v.renditions.clone(), left)
         };
+        if left.is_none() {
+            let held = self.hold().await?;
+            self.stop_recorded(&held, daemon, a)?;
+        }
         // A retry never releases the video as it runs now: a watch of it admitted since the
         // release that failed is a life of its own, which only its own release ends.
         let released = match &left {
@@ -1097,6 +1176,21 @@ impl Library {
         // it while the node let go of it may have seen less: its count is dropped.
         let held = count(daemon.store(), &root, renditions.as_deref());
         self.lock().counted(a, held);
+        Ok(())
+    }
+
+    /// Record `a` paused, with the state it was in, before the node lets go of it.
+    fn stop_recorded(&self, held: &Held, daemon: &Daemon, a: &str) -> io::Result<()> {
+        let mut inner = self.lock();
+        self.commit(held, &mut inner, |k| {
+            if let Some(v) = k.get_mut(a) {
+                v.paused = true;
+            }
+        })?;
+        if let Some(s) = daemon.state().get(a) {
+            inner.paused_in.insert(a.to_owned(), s.clone());
+        }
+        inner.renew(a);
         Ok(())
     }
 
@@ -1124,19 +1218,16 @@ impl Library {
         } else {
             daemon.seed(a, &root, renditions.as_deref()).await?
         };
-        let recorded = {
-            let mut inner = self.lock();
-            let recorded = self.commit(&mut inner, |k| {
-                if let Some(v) = k.get_mut(a) {
-                    v.paused = false;
-                }
-            });
-            if recorded.is_ok() {
-                inner.paused_in.remove(a);
-                inner.unreleased.remove(a);
-                inner.renew(a);
+        let recorded = match self.hold().await {
+            Ok(held) => {
+                let mut inner = self.lock();
+                self.resumed(&held, &mut inner, a).map(|()| {
+                    inner.paused_in.remove(a);
+                    inner.unreleased.remove(a);
+                    inner.renew(a);
+                })
             }
-            recorded
+            Err(e) => Err(e),
         };
         if let Err(e) = recorded {
             if started && daemon.release(a, &root).await.is_err() {
@@ -1167,13 +1258,13 @@ impl Library {
     /// hash list cannot be read (it is gone, or damaged), which files are its is not known: its
     /// root is recorded with its files marked unknown, and from then on no file is deleted, by
     /// a removal here or by a viewer, until that hash list can be read again
-    /// ([`published_files`]).
+    /// ([`protected`]).
     ///
     /// With `delete_files`, the record is read from disk before anything changes, since a
     /// viewer may have added to it. When it cannot be read, or the files of a video this node
     /// published are not known (it marks them so, or a video kept for `published` has a hash
     /// list that cannot be read), the error says so ([`LibraryError::Io`]) and nothing
-    /// changes ([`published_files`]).
+    /// changes ([`protected`]).
     ///
     /// Until it has left `kept.json` it can be removed again to finish what failed, and it
     /// stays paused meanwhile, so that a removal cut short never starts it again at the next
@@ -1192,42 +1283,20 @@ impl Library {
             inner.changeable(a)?;
             v
         };
-        let spare = if delete_files {
-            if !v.files_deletable() {
-                return Err(LibraryError::Denied);
-            }
-            // Read now, before anything changes: a viewer may have added to it.
-            let published = Published::load(&self.published_path)?;
-            if published.videos.contains_key(a) {
-                return Err(LibraryError::Denied);
-            }
-            let list = self.lock().kept.clone();
-            published.files(&list, daemon.store())?
-        } else {
-            if !v.files_deletable() {
-                // The reason leaves with the entry; the record of what was published stays.
-                // With its hash list unreadable, its root alone, its files marked unknown.
-                let store = daemon.store();
-                self.publish(|p| match entry_files(store, &v) {
-                    Some(files) => p.adding(a, files),
-                    None => p.adding_unknown(a, &v.root),
-                })?;
-            }
-            BTreeSet::new()
-        };
         {
-            let mut inner = self.lock();
-            if !v.paused {
-                self.commit(&mut inner, |k| {
-                    if let Some(v) = k.get_mut(a) {
-                        v.paused = true;
-                    }
-                })?;
-                if let Some(s) = daemon.state().get(a) {
-                    inner.paused_in.insert(a.to_owned(), s.clone());
-                }
+            let held = self.hold().await?;
+            if delete_files {
+                // Read now, before anything changes: a viewer may have added to it.
+                self.deletable(&held, daemon.store(), &v)?;
+            } else {
+                // The reason leaves with the entry; the record of what was published stays.
+                record_leaving(&held, daemon.store(), &v, None)?;
             }
-            inner.renew(a);
+            if v.paused {
+                self.lock().renew(a);
+            } else {
+                self.stop_recorded(&held, daemon, a)?;
+            }
         }
         if let Err(e) = daemon.release(a, &v.root).await {
             self.lock().unreleased.insert(a.to_owned(), v.root.clone());
@@ -1236,26 +1305,78 @@ impl Library {
         self.lock().unreleased.remove(a);
         let mut deleted = 0;
         if delete_files {
-            let others: Vec<String> = self
-                .lock()
-                .kept
-                .videos()
-                .iter()
-                .filter(|o| o.a != a)
-                .map(|o| o.root.clone())
-                .collect();
-            let others: Vec<&str> = others.iter().map(String::as_str).collect();
-            let gone = daemon.delete_files(&v.root, &others, &spare).await;
+            let gone = self.delete_in_steps(daemon, &v).await;
             // Its files changed, whatever came of it: what a list counted meanwhile is stale.
             self.lock().renew(a);
-            deleted = gone?.bytes;
+            deleted = gone?;
         }
+        let held = self.hold().await?;
+        // The lock was free while the node let go of it: what a viewer made of the entry since
+        // is recorded before it goes, when it is one of this node's own. Else nothing to add.
+        record_leaving(&held, daemon.store(), &v, None)?;
         let mut inner = self.lock();
-        self.commit(&mut inner, |k| {
+        self.commit(&held, &mut inner, |k| {
             k.remove(a);
         })?;
         inner.forget(a);
         Ok(deleted)
+    }
+
+    /// What a deletion of the files of the entry `v` must spare, as the directory's files say
+    /// under `held` ([`protected`]): the files published, and the roots of every other video
+    /// kept, here or on disk. [`LibraryError::Denied`] when `v` is one this node published.
+    fn deletable(
+        &self,
+        held: &Held,
+        store: &FsStore,
+        v: &KeptVideo,
+    ) -> Result<(BTreeSet<String>, BTreeSet<String>), LibraryError> {
+        let on_disk = Kept::load(&held.dir().join(KEPT_FILE))?;
+        let there = on_disk.get(&v.a);
+        if !v.files_deletable() || there.is_some_and(|v| !v.files_deletable()) {
+            return Err(LibraryError::Denied);
+        }
+        let record = Published::load(&held.dir().join(PUBLISHED_FILE))?;
+        if record.videos.contains_key(&v.a) {
+            return Err(LibraryError::Denied);
+        }
+        let known = self.lock().kept.clone();
+        let mut spare = record.files(&known, store)?;
+        spare.extend(record.files(&on_disk, store)?);
+        // `v` itself, and no other: a viewer may keep its address at another revision.
+        let others = known
+            .videos()
+            .iter()
+            .chain(on_disk.videos())
+            .filter(|o| (&o.a, &o.root) != (&v.a, &v.root))
+            .map(|o| o.root.clone())
+            .collect();
+        Ok((spare, others))
+    }
+
+    /// Delete the files of the entry `v`, recorded paused and let go of, but those
+    /// [`Library::deletable`] spares and those a video the node holds uses: the bytes deleted.
+    /// Each step takes the lock a daemon lets go of videos under, then the one on the
+    /// directory, and reads again what to spare; between two steps both are free. An error
+    /// leaves what is not deleted yet, its hash list with it: a removal again finishes it.
+    async fn delete_in_steps(&self, daemon: &Daemon, v: &KeptVideo) -> Result<u64, LibraryError> {
+        let mut bytes = 0u64;
+        loop {
+            {
+                let letting_go = daemon.letting_go().await;
+                let held = self.hold().await?;
+                let until = Instant::now() + shared::STEP;
+                let (spare, others) = self.deletable(&held, daemon.store(), v)?;
+                let others: Vec<&str> = others.iter().map(String::as_str).collect();
+                let (gone, done) =
+                    Daemon::delete_files(&letting_go, &v.root, &others, &spare, until)?;
+                bytes = bytes.saturating_add(gone.bytes);
+                if done {
+                    return Ok(bytes);
+                }
+            }
+            tokio::time::sleep(shared::BETWEEN).await;
+        }
     }
 
     /// Record that this node published the video `a`, whose hash list and the files it names
@@ -1280,17 +1401,11 @@ impl Library {
         // and its write.
         let _ops = self.ops.lock().await;
         // Read and written off the runtime, with no lock a list or a lookup takes held.
-        let (path, a) = (self.published_path.clone(), a.to_owned());
-        tokio::task::spawn_blocking(move || publish_at(&path, |p| p.adding(&a, files)))
+        let (held, a) = (self.hold().await?, a.to_owned());
+        tokio::task::spawn_blocking(move || publish_at(&held, |p| p.adding(&a, files)))
             .await
             .map_err(io::Error::other)?
             .map_err(LibraryError::Io)
-    }
-
-    /// Add to the record of what was published, under the change lock its caller holds
-    /// ([`publish_at`] on [`PUBLISHED_FILE`]).
-    fn publish(&self, change: impl FnOnce(&Published) -> Option<Published>) -> io::Result<()> {
-        publish_at(&self.published_path, change)
     }
 
     /// A snapshot of the library, newest first ([`Listed::key`]), with what the videos hold and
@@ -1367,7 +1482,7 @@ impl Library {
         let mut inner = self.lock();
         for (d, bytes) in counted {
             if inner.kept.contains(&d.a) && inner.epochs.get(&d.a).copied() == d.epoch {
-                inner.held.insert(d.a, Held { bytes, at });
+                inner.held.insert(d.a, Counted { bytes, at });
             }
         }
     }
@@ -1545,6 +1660,45 @@ fn named_by(store: &FsStore, root: &str) -> Option<BTreeSet<String>> {
     )
 }
 
+/// Before the kept entry `v` leaves `kept.json`, or moves to the revision `to`: when it is
+/// kept for `published`, it is recorded published ([`publish_at`]): its address, and the files
+/// its hash list names, or, that list unreadable, its root alone with its files marked unknown.
+/// So is the entry `kept.json` has at its address now, when a viewer moved it to another
+/// revision since. When that cannot be written, an error, and the caller changes nothing.
+fn record_leaving(held: &Held, store: &FsStore, v: &KeptVideo, to: Option<&str>) -> io::Result<()> {
+    let on_disk = Kept::load(&held.dir().join(KEPT_FILE))?;
+    let there = on_disk.get(&v.a).filter(|there| there.root != v.root);
+    for v in [Some(v), there].into_iter().flatten() {
+        if v.files_deletable() || to == Some(v.root.as_str()) {
+            continue;
+        }
+        publish_at(held, |p| match entry_files(store, v) {
+            Some(files) => p.adding(&v.a, files),
+            None => p.adding_unknown(&v.a, &v.root),
+        })?;
+    }
+    Ok(())
+}
+
+/// `change` made to the entry of `v`'s address in `list`, or to `v` itself, put in the list,
+/// when it has none.
+fn put_changed(list: &mut Kept, v: &KeptVideo, change: impl Fn(&mut KeptVideo)) {
+    if let Some(there) = list.get_mut(&v.a) {
+        change(there);
+    } else {
+        let mut v = v.clone();
+        change(&mut v);
+        list.insert(v);
+    }
+}
+
+/// Whether `kept.json`, as it is now, has no place for a video at `a`: a viewer may have added
+/// to it since the library was opened.
+fn full(held: &Held, a: &str) -> io::Result<bool> {
+    let on_disk = Kept::load(&held.dir().join(KEPT_FILE))?;
+    Ok(!on_disk.contains(a) && on_disk.videos().len() >= MAX_KEPT)
+}
+
 /// What the cap leaves once every kept video is whole, exactly.
 fn room(kept: &Kept, cap: u64) -> u128 {
     u128::from(cap).saturating_sub(kept.total())
@@ -1611,6 +1765,11 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// The lock on `dir`, free now: another program's hold of it, for one statement or more.
+    fn locked(dir: &std::path::Path) -> Held {
+        Held::try_take(dir).unwrap().expect("no one holds it")
     }
 
     fn address(creator: &str, id: &str) -> String {
@@ -1787,7 +1946,11 @@ mod tests {
         // A file that is not a list is never taken for an empty library.
         fs::write(&path, b"{ not a list").unwrap();
         assert!(Library::open(&path, 10).is_err());
-        assert!(Library::open(dir.join("absent.json"), 10).is_ok());
+        // Absent it is empty; and no other file is the list.
+        fs::remove_file(&path).unwrap();
+        let empty = Library::open(&path, 10).unwrap();
+        assert!(empty.lock().kept.videos().is_empty());
+        assert!(Library::open(dir.join("another.json"), 10).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1815,7 +1978,7 @@ mod tests {
         {
             let mut inner = library.lock();
             inner.renew(&x);
-            inner.held.insert(x.clone(), Held { bytes: 7, at: now });
+            inner.held.insert(x.clone(), Counted { bytes: 7, at: now });
         }
         library.record(due.into_iter().map(|d| (d, 3)).collect(), now);
         {
@@ -2021,22 +2184,24 @@ mod tests {
             reasons: Reasons::of(Reason::Published),
             ..entry(a, root, 1, 1)
         };
-        record_published_entry(&path, &store, &own(&a, &root)).unwrap();
+        record_published_entry(&locked(&dir), &store, &own(&a, &root)).unwrap();
         let written = fs::read(dir.join(PUBLISHED_FILE)).unwrap();
         // Its hash list gone, or damaged: an error, and nothing is written.
         let damaged = "d".repeat(64);
         fs::write(store.dir().join(&damaged), b"not the list it names").unwrap();
         for root in [&absent, &damaged] {
-            let e = record_published_entry(&path, &store, &own(&b, root)).unwrap_err();
+            let e = record_published_entry(&locked(&dir), &store, &own(&b, root)).unwrap_err();
             assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
             assert_eq!(fs::read(dir.join(PUBLISHED_FILE)).unwrap(), written);
         }
         let all = BTreeSet::from([root.clone(), segment.clone()]);
         assert_eq!(
-            published_files(&path, &Kept::default(), &store).unwrap(),
+            protected(&locked(&dir), &Kept::default(), &store)
+                .unwrap()
+                .files,
             all
         );
-        record_published_entry(&path, &store, &own(&a, &root)).unwrap();
+        record_published_entry(&locked(&dir), &store, &own(&a, &root)).unwrap();
         assert_eq!(fs::read(dir.join(PUBLISHED_FILE)).unwrap(), written);
         assert!(!path.exists(), "the list is not written");
         Library::open(&path, 10).unwrap();
@@ -2050,12 +2215,11 @@ mod tests {
 
         // Not a record: an error, and the file stays as it was.
         fs::write(dir.join(PUBLISHED_FILE), b"[]").unwrap();
-        assert!(record_published_entry(&path, &store, &own(&a, &root)).is_err());
+        assert!(record_published_entry(&locked(&dir), &store, &own(&a, &root)).is_err());
         assert_eq!(fs::read(dir.join(PUBLISHED_FILE)).unwrap(), b"[]");
-        // Its directory gone: it cannot be written, and nothing is.
-        let gone = dir.join("gone").join("kept.json");
-        let e = record_published_entry(&gone, &store, &own(&a, &root)).unwrap_err();
-        assert!(!keep::renamed(&e), "{e}");
+        // Its directory gone: there is nothing to lock, so nothing is written.
+        let e = Held::try_take(&dir.join("gone")).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e}");
         assert!(!dir.join("gone").exists());
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2162,13 +2326,19 @@ mod tests {
         assert!(!v.paused && !v.files_deletable(), "unchanged: {v:?}");
         fs::remove_dir(&published).unwrap();
 
-        // Recorded; then the list cannot be written, as if the node stopped there.
+        // The list cannot be read: nothing changes, the record neither.
         fs::rename(&path, &aside).unwrap();
         fs::create_dir(&path).unwrap();
         let e = library.remove(&daemon, &a, false).await.unwrap_err();
         assert!(matches!(e, LibraryError::Io(_)), "{e}");
+        assert!(!published.exists(), "not recorded");
         fs::remove_dir(&path).unwrap();
         fs::rename(&aside, &path).unwrap();
+
+        // Recorded; then the list cannot be written, as if the node stopped there.
+        library.lock().fail_commit_after = Some(0);
+        let e = library.remove(&daemon, &a, false).await.unwrap_err();
+        assert!(matches!(e, LibraryError::Io(_)), "{e}");
         let again = Library::open(&path, 10).unwrap();
         assert!(again.lock().kept.contains(&a), "still listed");
         assert_eq!(
@@ -2214,7 +2384,7 @@ mod tests {
     /// A video kept for `published` whose hash list is gone (a segment of it still here): which
     /// files are its is not known. While it is kept, and once it is removed without its files
     /// (the record then names its root and marks its files unknown), a removal with files
-    /// changes nothing and says why, and a viewer deletes nothing either ([`published_files`]).
+    /// changes nothing and says why, and a viewer deletes nothing either ([`protected`]).
     /// Once the hash list is back, its files are spared as any published file is, and the
     /// removal goes ahead.
     #[tokio::test(flavor = "multi_thread")]
@@ -2252,7 +2422,7 @@ mod tests {
             assert_eq!(e.code(), ErrorCode::Internal);
             assert_eq!(fs::read(&path).unwrap(), before, "nothing changed");
             assert!([&shared, &mine, &other_root].iter().all(|f| store.has(f)));
-            let e = published_files(&path, &Kept::load(&path).unwrap(), store).unwrap_err();
+            let e = protected(&locked(&dir), &Kept::load(&path).unwrap(), store).unwrap_err();
             assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
         };
 
@@ -2271,7 +2441,9 @@ mod tests {
         // Its hash list back: its files are spared, and the removal goes ahead.
         assert_eq!(store.put(&own_list).unwrap(), own_root);
         assert_eq!(
-            published_files(&path, &Kept::load(&path).unwrap(), store).unwrap(),
+            protected(&locked(&dir), &Kept::load(&path).unwrap(), store)
+                .unwrap()
+                .files,
             BTreeSet::from([own_root.clone(), shared.clone()])
         );
         assert!(library.remove(&daemon, &other, true).await.unwrap() > 0);
@@ -2319,8 +2491,8 @@ mod tests {
             reasons: Reasons::of(Reason::Published),
             ..entry(a, root, 1, 1)
         };
-        record_published_entry(&path, store, &published(&theirs, &theirs_root)).unwrap();
-        record_published_entry(&path, store, &published(&added, &added_root)).unwrap();
+        record_published_entry(&locked(&dir), store, &published(&theirs, &theirs_root)).unwrap();
+        record_published_entry(&locked(&dir), store, &published(&added, &added_root)).unwrap();
         let file = format!("{:064x}", 7);
         library
             .record_published(&own, [file.clone()])
@@ -2570,6 +2742,200 @@ mod tests {
         assert!(!daemon.state().contains_key(&a));
         assert!(Kept::load(&path).unwrap().videos().is_empty());
         relays.shutdown().await;
+        daemon.shutdown().await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The unknown-root marker a removal writes is not lost to a viewer that read the record
+    /// before it: the viewer holds the lock on the directory from its read to its write, so the
+    /// removal waits, then adds to what the viewer wrote. Here the viewer records a published
+    /// entry of its own list while the library removes one whose hash list is gone: whichever
+    /// comes first, the record holds both, and nothing may be deleted once both entries have
+    /// left `kept.json`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_viewer_s_older_copy_of_the_record_never_replaces_what_a_removal_wrote() {
+        for viewer_first in [true, false] {
+            let dir = tmp(&format!("stale-record-{viewer_first}"));
+            let path = dir.join(KEPT_FILE);
+            let daemon = std::sync::Arc::new(node(&dir).await);
+            let creator = Keys::generate().public_key().to_hex();
+            let (own, theirs) = (
+                address(&creator, "own-video-1"),
+                address(&creator, "their-video-1"),
+            );
+            let lost = "e".repeat(64);
+            let there = daemon
+                .store()
+                .put(&list_naming("their-video-1", &[]))
+                .unwrap();
+            let published = |a: &str, root: &str| KeptVideo {
+                reasons: Reasons::of(Reason::Published),
+                ..entry(a, root, 1, 1)
+            };
+            let mut kept = Kept::default();
+            kept.insert(published(&own, &lost));
+            kept.insert(published(&theirs, &there));
+            kept.save(&path).unwrap();
+            let library = std::sync::Arc::new(Library::open(&path, 10).unwrap());
+            let remove = tokio::spawn({
+                let (library, daemon, own) = (library.clone(), daemon.clone(), own.clone());
+                let first = viewer_first.then(|| locked(&dir));
+                async move {
+                    // The viewer has the lock, and its copy of the record, before this begins.
+                    let removal = library.remove(&daemon, &own, false);
+                    let Some(viewer) = first else {
+                        return removal.await;
+                    };
+                    let before = Published::load(&viewer.dir().join(PUBLISHED_FILE)).unwrap();
+                    let mut removal = std::pin::pin!(removal);
+                    let waited =
+                        tokio::time::timeout(Duration::from_millis(300), &mut removal).await;
+                    assert!(waited.is_err(), "the removal waits for the viewer");
+                    assert!(!viewer.dir().join(PUBLISHED_FILE).exists(), "no marker yet");
+                    assert!(
+                        Kept::load(&viewer.dir().join(KEPT_FILE))
+                            .unwrap()
+                            .contains(&own),
+                        "the entry is still kept"
+                    );
+                    let files = entry_files(daemon.store(), &published(&theirs, &there)).unwrap();
+                    let next = before.adding(&theirs, files).unwrap();
+                    next.write(&viewer.dir().join(PUBLISHED_FILE)).unwrap();
+                    change_kept("viewer", &viewer, |k| {
+                        k.remove(&theirs);
+                    })
+                    .unwrap();
+                    drop(viewer);
+                    removal.await
+                }
+            });
+            assert_eq!(remove.await.unwrap().unwrap(), 0);
+            if !viewer_first {
+                let viewer = locked(&dir);
+                let list = Kept::load(&path).unwrap();
+                let v = list.videos()[0].clone();
+                record_published_entry(&viewer, daemon.store(), &v).unwrap();
+                change_kept("viewer", &viewer, |k| {
+                    k.remove(&v.a);
+                })
+                .unwrap();
+            }
+
+            assert!(Kept::load(&path).unwrap().videos().is_empty());
+            let record = Published::load(&dir.join(PUBLISHED_FILE)).unwrap();
+            assert_eq!(record.videos.len(), 2, "{record:?}");
+            assert_eq!(record.files_unknown, BTreeSet::from([lost]));
+            let e = protected(&locked(&dir), &Kept::default(), daemon.store()).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
+            daemon.shutdown().await;
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A change here writes its own entry and no other: an entry a viewer took off `kept.json`
+    /// since the library was opened is not brought back by a pause or a removal of another, one
+    /// it added stays, and a deletion spares the files of one the library does not know of.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_a_viewer_changed_in_the_list_since_stays_changed() {
+        let dir = tmp("list-shared");
+        let path = dir.join(KEPT_FILE);
+        let daemon = node(&dir).await;
+        let store = daemon.store();
+        let creator = Keys::generate().public_key().to_hex();
+        let a = |id: &str| address(&creator, id);
+        let (gone, stopped, removed, added) = (
+            a("gone-video-1"),
+            a("stop-video-1"),
+            a("drop-video-1"),
+            a("more-video-1"),
+        );
+        let shared = store.put(b"a shared segment").unwrap();
+        let mine = store.put(b"its own segment").unwrap();
+        let removed_root = store
+            .put(&list_naming("drop-video-1", &[&shared, &mine]))
+            .unwrap();
+        let added_root = store.put(&list_naming("more-video-1", &[&shared])).unwrap();
+        let mut kept = Kept::default();
+        kept.insert(entry(&gone, &"1".repeat(64), 1, 1));
+        kept.insert(entry(&stopped, &"2".repeat(64), 1, 2));
+        kept.insert(entry(&removed, &removed_root, 1, 3));
+        kept.save(&path).unwrap();
+        let library = Library::open(&path, 10).unwrap();
+
+        change_kept("viewer", &locked(&dir), |k| {
+            k.remove(&gone);
+            k.insert(entry(&added, &added_root, 1, 4));
+        })
+        .unwrap();
+        library.pause(&daemon, &stopped).await.unwrap();
+        let on_disk = Kept::load(&path).unwrap();
+        assert!(!on_disk.contains(&gone), "not brought back");
+        assert!(on_disk.get(&stopped).unwrap().paused);
+        assert!(on_disk.contains(&added) && on_disk.contains(&removed));
+
+        assert!(library.remove(&daemon, &removed, true).await.unwrap() > 0);
+        assert!(!store.has(&mine) && !store.has(&removed_root));
+        assert!(store.has(&shared) && store.has(&added_root), "spared");
+        let on_disk = Kept::load(&path).unwrap();
+        assert!(!on_disk.contains(&gone) && !on_disk.contains(&removed));
+        assert!(on_disk.contains(&stopped) && on_disk.contains(&added));
+
+        // Its user resumes one the viewer took off the list: it is on it again.
+        change_kept("viewer", &locked(&dir), |k| {
+            k.remove(&stopped);
+        })
+        .unwrap();
+        library.lock().kept.get_mut(&stopped).unwrap().partial = true;
+        library.resume(&daemon, &stopped).await.unwrap();
+        assert!(!Kept::load(&path).unwrap().get(&stopped).unwrap().paused);
+        daemon.shutdown().await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// While another program holds the lock on the directory and does not let go, a change is
+    /// refused after [`shared::LOCK_WAIT`], as `internal`, and neither file changes, nor what
+    /// the library knows; once it lets go, the change goes ahead.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_change_that_cannot_have_the_lock_changes_nothing() {
+        let dir = tmp("lock-held");
+        let path = dir.join(KEPT_FILE);
+        let record = dir.join(PUBLISHED_FILE);
+        let daemon = node(&dir).await;
+        let creator = Keys::generate().public_key().to_hex();
+        let (a, own) = (
+            address(&creator, "kept-video-1"),
+            address(&creator, "own-video-1"),
+        );
+        let mut kept = Kept::default();
+        kept.insert(entry(&a, &"1".repeat(64), 1, 1));
+        kept.save(&path).unwrap();
+        fs::write(&record, br#"{"videos":{}}"#).unwrap();
+        let before = || (fs::read(&path).unwrap(), fs::read(&record).unwrap());
+        let was = before();
+        // Two libraries, so that both waits run at once.
+        let (one, two) = (
+            Library::open(&path, 10).unwrap(),
+            Library::open(&path, 10).unwrap(),
+        );
+        let held = locked(&dir);
+        let began = Instant::now();
+        let (paused, recorded) = tokio::join!(
+            one.pause(&daemon, &a),
+            two.record_published(&own, ["7".repeat(64)]),
+        );
+        assert!(began.elapsed() >= shared::LOCK_WAIT);
+        for e in [paused.unwrap_err(), recorded.unwrap_err()] {
+            assert!(
+                matches!(&e, LibraryError::Io(e) if e.kind() == io::ErrorKind::TimedOut),
+                "{e}"
+            );
+            assert_eq!(e.code(), ErrorCode::Internal);
+        }
+        assert_eq!(before(), was);
+        assert!(!one.lock().kept.get(&a).unwrap().paused);
+        drop(held);
+        one.pause(&daemon, &a).await.unwrap();
+        assert!(Kept::load(&path).unwrap().get(&a).unwrap().paused);
         daemon.shutdown().await;
         let _ = fs::remove_dir_all(&dir);
     }

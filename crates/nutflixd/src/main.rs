@@ -697,64 +697,25 @@ async fn run(args: &[String]) -> Result<()> {
         relay_classifier: nfx_node::relay_class::Classifier::default(),
         public_relays: Vec::new(),
     };
-    // With --control the node is started, and started again, behind the socket.
-    let (daemon, mut served) = match control {
+    // With --control the node is started, and started again, behind the socket. What the first
+    // one bound is said before the socket serves anything: a client may restart it at once.
+    let (plain, mut served) = match control {
         Some(options) => {
-            let served = Served::start(cfg, options).await?;
+            let served = Served::start_with(cfg, options, |daemon| started(daemon, gossip)).await?;
             match served.lock() {
                 Ok(lock) => {
                     let _ = CONTROL_LOCK.set(lock);
                 }
                 Err(e) => status!("control: the lock is held until the stop only: {e}"),
             }
-            let daemon = served
-                .daemon()
-                .ok_or_else(|| Error::Config("the node did not start".into()))?;
-            (daemon, Some(served))
+            (None, Some(served))
         }
-        None => (std::sync::Arc::new(Daemon::start(cfg).await?), None),
+        None => {
+            let daemon = std::sync::Arc::new(Daemon::start(cfg).await?);
+            started(&daemon, gossip);
+            (Some(daemon), None)
+        }
     };
-    if let Some(url) = &daemon.relay_url {
-        status!("embedded relay: {url}");
-    }
-    if let Some(addr) = daemon.origin_addr {
-        status!("origin: http://{addr}/");
-    }
-    if let Some(url) = &daemon.tracker_url {
-        status!("embedded tracker: {url}");
-    }
-    if let Some(addr) = daemon.bridge_addr {
-        status!("bridge: udp {addr}");
-        if let Some(public) = daemon.bridge_public.filter(|p| *p != addr) {
-            status!("bridge public: udp {public}");
-        }
-    }
-    if let Some(addr) = daemon.stun_addr {
-        status!("stun: udp {addr}");
-        match daemon.stun_public {
-            Some(public) if public != addr => status!("stun public: udp {public}"),
-            Some(_) => {}
-            None => status!(
-                "stun: not announced in beacons (no address a browser can reach; see --stun-public)"
-            ),
-        }
-    }
-    if let (Some(addr), Some(session)) = (daemon.mesh_addr, &daemon.mesh_session) {
-        status!("mesh: udp {addr}, session {session}");
-        if let Some(public) = daemon.mesh_public {
-            status!("mesh public: udp {public} (offered as a host candidate)");
-        }
-    }
-    if gossip {
-        let me = daemon.node().addr();
-        for t in &me.addrs {
-            match t {
-                iroh::TransportAddr::Ip(ip) => status!("gossip peer: {}@{ip}", me.id),
-                iroh::TransportAddr::Relay(url) => status!("gossip peer: {}@{url}", me.id),
-                _ => {}
-            }
-        }
-    }
     let mut last = std::collections::BTreeMap::new();
     let mut last_mesh = None;
     // The number of the last mesh connection that never opened and was printed.
@@ -766,7 +727,6 @@ async fn run(args: &[String]) -> Result<()> {
     // Behind the socket the daemon changes when its settings do: each tick reads the one
     // running, and lets go of it before the next wait, since a restart waits until nothing
     // holds the daemon it stopped.
-    let plain = served.is_none().then_some(daemon);
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
@@ -809,6 +769,51 @@ async fn run(args: &[String]) -> Result<()> {
             Ok(())
         }
         (None, None) => Ok(()),
+    }
+}
+
+/// Say what the node bound, once it has started.
+fn started(daemon: &Daemon, gossip: bool) {
+    if let Some(url) = &daemon.relay_url {
+        status!("embedded relay: {url}");
+    }
+    if let Some(addr) = daemon.origin_addr {
+        status!("origin: http://{addr}/");
+    }
+    if let Some(url) = &daemon.tracker_url {
+        status!("embedded tracker: {url}");
+    }
+    if let Some(addr) = daemon.bridge_addr {
+        status!("bridge: udp {addr}");
+        if let Some(public) = daemon.bridge_public.filter(|p| *p != addr) {
+            status!("bridge public: udp {public}");
+        }
+    }
+    if let Some(addr) = daemon.stun_addr {
+        status!("stun: udp {addr}");
+        match daemon.stun_public {
+            Some(public) if public != addr => status!("stun public: udp {public}"),
+            Some(_) => {}
+            None => status!(
+                "stun: not announced in beacons (no address a browser can reach; see --stun-public)"
+            ),
+        }
+    }
+    if let (Some(addr), Some(session)) = (daemon.mesh_addr, &daemon.mesh_session) {
+        status!("mesh: udp {addr}, session {session}");
+        if let Some(public) = daemon.mesh_public {
+            status!("mesh public: udp {public} (offered as a host candidate)");
+        }
+    }
+    if gossip {
+        let me = daemon.node().addr();
+        for t in &me.addrs {
+            match t {
+                iroh::TransportAddr::Ip(ip) => status!("gossip peer: {}@{ip}", me.id),
+                iroh::TransportAddr::Relay(url) => status!("gossip peer: {}@{url}", me.id),
+                _ => {}
+            }
+        }
     }
 }
 

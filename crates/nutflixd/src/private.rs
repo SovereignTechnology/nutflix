@@ -102,6 +102,41 @@ fn open_at(base: impl AsFd, dir: &Path, what: &str, group: Option<u32>) -> Resul
     Ok(private)
 }
 
+/// Open the lock file `name` in the directory `dir`, made if it is not there; a symlink is
+/// refused. The caller checks that it is a regular file, locks it, and then sets its mode
+/// ([`own_alone`]).
+///
+/// A flock needs no write access, so it is opened for reading: a lock file left 0400 by a
+/// start killed before it set the mode (under a umask that takes the owner's write, 0200)
+/// still opens, and is set right this time. One left 0200 (a umask that takes the owner's
+/// read) opens for writing. NONBLOCK: a FIFO here opens at once instead of waiting. It has no
+/// effect on a regular file or its lock.
+pub(crate) fn open_lock(dir: impl AsFd, name: &str) -> rustix::io::Result<File> {
+    let open = |access: OFlags| {
+        rustix::fs::openat(
+            &dir,
+            name,
+            access | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+    };
+    match open(OFlags::RDONLY) {
+        Err(rustix::io::Errno::ACCESS) => open(OFlags::WRONLY),
+        opened => opened,
+    }
+    .map(File::from)
+}
+
+/// Set the lock file `lock` to 0600: made under a umask that takes the owner's read or write,
+/// it is 0200 or 0400. Called by the one that holds the lock, so that one refused changes
+/// nothing.
+pub(crate) fn own_alone(lock: &File) -> rustix::io::Result<()> {
+    if rustix::fs::fstat(lock)?.st_mode & 0o7777 != 0o600 {
+        rustix::fs::fchmod(lock, Mode::from_raw_mode(0o600))?;
+    }
+    Ok(())
+}
+
 /// A directory that [`open`] checked and holds open. With a group named, it is given to
 /// that group only by [`Private::grant`].
 #[derive(Debug)]
