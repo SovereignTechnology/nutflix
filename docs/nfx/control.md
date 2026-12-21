@@ -357,11 +357,15 @@ All take `{"a": "<address>"}`.
   `conflict`; held for another reason, it gains this one. Over the cap, or 100 videos held
   already: `over_cap`; nothing is evicted to make room. No relay has its manifest:
   `not_found`. No seeder served its hash list within the node's wait: `unavailable`.
-- `pause` stops fetching, announcing and serving one video. It is recorded paused first,
-  so it stays paused across a restart. Its files stay. Reply `{}` once the node has let go
+- `pause` stops fetching, announcing and seeding one video at once, and the node stops
+  serving it from its origin and to browsers. Its iroh-blobs tags are dropped too, but its
+  blobs leave the node's blob store only at the next garbage collection (one runs every
+  minute): until then a peer that has their hashes (from a beacon published before the
+  pause, say) may still fetch them over iroh. It is recorded paused first, so it stays
+  paused across a restart. Its files stay in the store. Reply `{}` once the node has let go
   of it. When the node could not let go of all of it, `internal`: the video stays paused,
-  and `pause` again finishes the job. Paused already, with nothing left to let go of:
-  `conflict`.
+  and `pause` again finishes that job and no more, so a watch of the video begun meanwhile
+  plays on. Paused already, with nothing left to let go of: `conflict`.
 - `resume` undoes it: the node starts the video again, then it is recorded resumed. Reply
   `{}`. When the node cannot start it (`unavailable`) or the library cannot record it
   (`internal`), it stays paused. Not paused: `conflict`.
@@ -376,11 +380,17 @@ video: `reasons`, written when they are not `watched` alone, and `paused`, writt
 true. A viewer built from this tree, started on a library's directory, honors both: it
 neither fetches nor seeds a paused video and no play of it keeps it again, it makes room
 only with videos kept for `watched` alone, and it keeps both fields whenever it writes the
-list. **Known limit:** a viewer built before them reads the list but does not know either
-field. It starts a paused video, and it drops `reasons` and `paused` from every entry it
-writes back, which then reads as watched and not paused. The list carries no version an
-older build checks, so it cannot be made to refuse the file without changing its format.
-Run no older viewer on a library's directory.
+list. It also reads the record of what the node published (`published.json`, §4.8) and
+never deletes a file the record names: not in the sweep of the store at its start, nor when
+a play ends or a video is removed. While the record is there but cannot be read, it deletes
+nothing at all, and says so on stderr. **Known limit:** a viewer built before them reads
+the list but knows neither field, nor the record. It starts a paused video, and it drops
+`reasons` and `paused` from every entry it writes back, which then reads as watched and not
+paused. At its start (with relays set) it deletes every file in the store that no entry of
+the list names, so the files of a published video removed without its files, which may be
+the only copy, are lost. The list carries no version an older build checks, so it cannot
+be made to refuse the file without changing its format. Run no older viewer on a library's
+directory.
 
 ### 4.8 `remove` (destructive)
 
@@ -408,7 +418,8 @@ lift the refusal. (`nutflixd` on a terminal can still delete them.) A video kept
 reason `published` is added to the record (its address, and the files its hash list
 names) before anything else of a `remove` without its files: once it has left the
 library, the record keeps that protection. When the record cannot be written, the reply is
-`internal` and nothing changed.
+`internal` and nothing changed. A desktop viewer built from this tree, started on the
+library's directory, never deletes a file the record names either (§4.7).
 
 ### 4.9 `keys` and `publish.status` (read), `key.create` and `publish` (change)
 

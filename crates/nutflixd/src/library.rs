@@ -8,8 +8,12 @@
 //!   is fetched: more than the cap leaves is refused ([`LibraryError::OverCap`]), and nothing
 //!   is fetched or evicted for it. It is seeded once whole, and again after a restart
 //!   ([`Library::configure`]).
-//! - **Pause and resume**: a paused video is neither fetched, seeded nor served; its files stay,
-//!   and it stays paused across a restart. Resuming a video whole here seeds it with no fetch.
+//! - **Pause and resume**: a paused video is neither fetched, announced nor seeded from the
+//!   moment the pause answers, and the node's origin and browser swarms serve it no more. Its
+//!   iroh-blobs tags are dropped then, but its blobs leave the blob store only at the next
+//!   garbage collection, and until then a peer that already knows their hashes may still fetch
+//!   them over iroh. Its files stay, and it stays paused across a restart. Resuming a video
+//!   whole here seeds it with no fetch.
 //! - **Remove**: off the list. Its files are deleted only when asked, never those of a video
 //!   this node published ([`LibraryError::Denied`]), and never one another kept video, or a
 //!   video the node holds, still needs.
@@ -31,7 +35,7 @@
 //! paused, so that a pause or a removal finishes what the node could not let go of, and the
 //! next start does not start it. What stops one (a pause, a removal) is recorded first, then
 //! done: one cut short leaves the video recorded paused, and a pause again finishes it
-//! ([`Library::pause`]).
+//! ([`Library::pause`]), that release and no more: a watch of the video begun since goes on.
 //!
 //! What a node publishes is recorded apart from this list (control.md §4.8), in
 //! [`PUBLISHED_FILE`] beside `kept.json`: each address, and the files its hash lists name. The
@@ -252,9 +256,11 @@ struct Inner {
     epochs: BTreeMap<String, u64>,
     /// The last lifecycle given.
     epoch: u64,
-    /// Videos recorded stopped (paused, or paused on their way out) whose release failed: a
-    /// pause, or a removal, tries it again.
-    unreleased: BTreeSet<String>,
+    /// Videos recorded stopped (paused, or paused on their way out) whose release failed, by
+    /// address: the revision that release was to let go of. A pause finishes that release and
+    /// no more ([`Daemon::release_leftovers`]), so it never ends a watch of the video begun
+    /// since; a removal releases the video again.
+    unreleased: BTreeMap<String, String>,
     published: Published,
     /// The videos the node's command line names (`seed`, `fetch` or `pull`), as the last
     /// [`Library::configure`] found them: the command line's, which no change here touches.
@@ -356,6 +362,15 @@ impl Published {
     }
 }
 
+/// Every file the record of what a node published names ([`PUBLISHED_FILE`], beside the
+/// library's `kept.json` at `kept`), read as [`Library::open`] reads it: absent, none; an
+/// error when it is there and is not a record. For a viewer that shares the library's
+/// directory (control.md §4.7): it never deletes a file this names, and nothing at all while
+/// this is an error, which is never taken for an empty record.
+pub fn published_files(kept: &std::path::Path) -> io::Result<BTreeSet<String>> {
+    Published::load(&kept.with_file_name(PUBLISHED_FILE)).map(|p| p.files())
+}
+
 impl Library {
     /// The library in `path` (`kept.json`, absent: empty), whose videos may take `cap` bytes.
     /// An error when the file is there and is not a list of kept videos: no list is taken for
@@ -378,7 +393,7 @@ impl Library {
                 paused_in: BTreeMap::new(),
                 epochs: BTreeMap::new(),
                 epoch: 0,
-                unreleased: BTreeSet::new(),
+                unreleased: BTreeMap::new(),
                 published,
                 commanded: BTreeSet::new(),
                 #[cfg(test)]
@@ -594,7 +609,7 @@ impl Library {
             // which is not logged (its video id may hold a key).
             let released = tokio::time::timeout_at(deadline, daemon.release(a, &root)).await;
             if !matches!(released, Ok(Ok(()))) {
-                self.lock().unreleased.insert(a.to_owned());
+                self.lock().unreleased.insert(a.to_owned(), root.clone());
                 crate::status!(
                     "nutflixd: add: the node has not let go of all of a video it could not record resumed yet"
                 );
@@ -606,29 +621,35 @@ impl Library {
     }
 
     /// Pause the video `a`: recorded first, then the node lets go of it ([`Daemon::release`]):
-    /// it is neither fetched, seeded nor served, and its files stay. It stays paused across a
-    /// restart. When the node could not let go of all of it (its iroh-blobs tags), the error
-    /// says so, and it stays recorded paused: pausing it again tries again, and succeeds once
-    /// that is done. Paused already, with nothing left to let go of:
+    /// from then on it is neither fetched, announced nor seeded, and the node's origin and
+    /// browser swarms serve it no more. Its iroh-blobs tags are dropped, and what they held
+    /// leaves the blob store at its next garbage collection: until then a peer that already
+    /// knows a blob's hash may still fetch it over iroh. Its files stay in the store. It stays
+    /// paused across a restart. When the node could not let go of all of it (its iroh-blobs
+    /// tags), the error says so, and it stays recorded paused: pausing it again finishes that
+    /// release, and only that ([`Daemon::release_leftovers`]): a watch of it begun since plays
+    /// on, at the revision it plays. Paused already, with nothing left to let go of:
     /// [`LibraryError::Conflict`], and the node is not asked (a watch of it since plays on).
     /// Not in the library: [`LibraryError::NotFound`]; named by the command line:
     /// [`LibraryError::Pinned`].
     ///
-    /// What is left to let go of is known while the node runs. A release cut short in an
-    /// earlier run left tags at most: the node neither serves nor announces a paused video
-    /// after a start, and a removal lets go of it again.
+    /// What is left to let go of is known while the library is open, over a node started again
+    /// too. A release cut short before the library was opened left tags at most: after a start
+    /// the node neither announces a paused video nor serves it through its origin, but the
+    /// blobs those tags hold stay in the blob store, where a peer that knows their hashes may
+    /// fetch them, until a removal lets go of it again.
     pub async fn pause(&self, daemon: &Daemon, a: &str) -> Result<(), LibraryError> {
         parse_a_tag(a).map_err(|_| LibraryError::Invalid("a"))?;
         let _ops = self.ops.lock().await;
-        let (root, renditions) = {
+        let (root, renditions, left) = {
             let mut inner = self.lock();
             let v = inner.kept.get(a).ok_or(LibraryError::NotFound)?;
-            let (root, renditions) = (v.root.clone(), v.renditions.clone());
+            let (root, renditions, paused) = (v.root.clone(), v.renditions.clone(), v.paused);
             inner.changeable(a)?;
-            if v.paused {
-                if !inner.unreleased.contains(a) {
-                    return Err(LibraryError::Conflict("paused already"));
-                }
+            // Paused already: what an earlier release left is all there is to do.
+            let left = if paused {
+                let left = inner.unreleased.get(a).cloned();
+                Some(left.ok_or(LibraryError::Conflict("paused already"))?)
             } else {
                 self.commit(&mut inner, |k| {
                     if let Some(v) = k.get_mut(a) {
@@ -639,11 +660,19 @@ impl Library {
                     inner.paused_in.insert(a.to_owned(), s.clone());
                 }
                 inner.renew(a);
-            }
-            (root, renditions)
+                None
+            };
+            (root, renditions, left)
         };
-        if let Err(e) = daemon.release(a, &root).await {
-            self.lock().unreleased.insert(a.to_owned());
+        // A retry never releases the video as it runs now: a watch of it admitted since the
+        // release that failed is a life of its own, which only its own release ends.
+        let released = match &left {
+            Some(left) => daemon.release_leftovers(a, left).await,
+            None => daemon.release(a, &root).await,
+        };
+        if let Err(e) = released {
+            let root = left.unwrap_or(root);
+            self.lock().unreleased.insert(a.to_owned(), root);
             return Err(e.into());
         }
         self.lock().unreleased.remove(a);
@@ -694,7 +723,7 @@ impl Library {
         };
         if let Err(e) = recorded {
             if started && daemon.release(a, &root).await.is_err() {
-                self.lock().unreleased.insert(a.to_owned());
+                self.lock().unreleased.insert(a.to_owned(), root.clone());
             }
             return Err(e.into());
         }
@@ -759,7 +788,7 @@ impl Library {
             inner.published.files()
         };
         if let Err(e) = daemon.release(a, &v.root).await {
-            self.lock().unreleased.insert(a.to_owned());
+            self.lock().unreleased.insert(a.to_owned(), v.root.clone());
             return Err(e.into());
         }
         self.lock().unreleased.remove(a);

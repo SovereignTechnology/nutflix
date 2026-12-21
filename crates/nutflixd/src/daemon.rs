@@ -737,6 +737,15 @@ impl LetGo {
         if let Some(origin) = &self.shared.origin {
             origin.release(root).await;
         }
+        #[cfg(test)]
+        {
+            use std::sync::atomic::Ordering::SeqCst;
+            let failing = &self.shared.fail_unseeds;
+            let failed = failing.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1));
+            if failed.is_ok() {
+                return Err(Error::Config("dropping its tags was made to fail".into()));
+            }
+        }
         self.shared.node.unseed(root).await?;
         Ok(())
     }
@@ -829,6 +838,10 @@ struct Shared {
     /// noted in `deletion_checks` cannot tell one that has not started from one that has ended.
     #[cfg(test)]
     check_runs: Arc<Mutex<BTreeMap<String, (u32, u32)>>>,
+    /// How many of the next tag drops a release makes fail ([`LetGo::let_go`]): a test's way to
+    /// cut a release short while the node runs on.
+    #[cfg(test)]
+    fail_unseeds: std::sync::atomic::AtomicU32,
 }
 
 /// One deletion check running, counted in [`Shared::check_runs`]: started when made, ended when
@@ -2356,6 +2369,8 @@ impl Daemon {
             kept: kept_tx,
             #[cfg(test)]
             check_runs: Arc::default(),
+            #[cfg(test)]
+            fail_unseeds: std::sync::atomic::AtomicU32::new(0),
         });
         tasks.push(tokio::spawn(shared.clone().check_kept(kept_rx)));
 
@@ -3441,7 +3456,8 @@ impl Daemon {
     /// swarms (an admission under way first ends; nothing is noted against them, so a later
     /// watch admits them again), the origin serves it no more and pulls nothing more for it
     /// ([`Origin::release`]), and its iroh-blobs tags are dropped ([`Node::unseed`]), so the next
-    /// garbage collection frees what no other video holds; so is every other revision of an
+    /// garbage collection frees what no other video holds (until then the blob protocol still
+    /// answers a peer that asks for those blobs by hash); so is every other revision of an
     /// ended life, and every swarm of the address. A revision another live video holds (another
     /// address whose hash list is the same) stays served and seeded. Its files stay in the
     /// store: deleting them is the caller's, which knows what else it keeps, once this returns.
@@ -3514,6 +3530,26 @@ impl Daemon {
             left.roots.extend(leaving.roots);
             left.served |= leaving.served;
         }
+        self.finish_leaving(a).await
+    }
+
+    /// Finish a [`Daemon::release`] of the revision `root` of the video `a` that could not be
+    /// finished (its iroh-blobs tags could not be dropped), in this node or in one that ran on
+    /// this store before: what releases of `a` left to do here is done, and `root` is let go of
+    /// as a release lets go of it (its browser swarms, the origin's entry and its tags), unless
+    /// a live video holds it. Unlike a release, it ends no life, takes nothing from one and
+    /// unbinds nothing: a watch, keep or seed of `a` begun since goes on, and a revision it
+    /// holds stays served and seeded, until a release of it. An error as for a release: calling
+    /// again retries.
+    pub async fn release_leftovers(&self, a: &str, root: &str) -> Result<()> {
+        self.lives
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .leaving
+            .entry(a.to_owned())
+            .or_default()
+            .roots
+            .insert(root.to_owned());
         self.finish_leaving(a).await
     }
 
@@ -4234,6 +4270,69 @@ mod tests {
 
         relays.shutdown().await;
         daemon.shutdown().await;
+    }
+
+    /// A pause whose release could not drop the video's tags, then a watch of the same revision
+    /// admitted before the pause is tried again: the retry finishes that release and no more.
+    /// The watch's life goes on, served, and a pause after that has nothing left to do.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pause_tried_again_after_a_newer_watch_leaves_that_watch_alive() {
+        use crate::keep::{Kept, KeptVideo, Reason, Reasons};
+        use crate::library::{Library, LibraryError};
+
+        let s = Served::start("pause-retry", unix_now() - 40).await;
+        let _dir = Scratch(s.dir.clone());
+        let (a, root) = (s.m.a_tag(), s.m.root_hex());
+        let origin = s.daemon.origin().unwrap();
+        let wait = Duration::from_secs(30);
+        let path = s.dir.join("kept.json");
+        let mut kept = Kept::default();
+        kept.insert(KeptVideo {
+            a: a.clone(),
+            root: root.clone(),
+            title: String::new(),
+            size: 1,
+            kept_at: 1,
+            last_watched: 1,
+            renditions: None,
+            partial: false,
+            reasons: Reasons::of(Reason::Downloaded),
+            paused: false,
+        });
+        kept.save(&path).unwrap();
+        let library = Library::open(&path, u64::MAX).unwrap();
+        let life = || {
+            let lives = s.daemon.lives.lock().unwrap();
+            lives.videos.get(&a).map(|l| l.generation)
+        };
+
+        // It plays; the pause ends that life, but its tags cannot be dropped.
+        assert_eq!(s.daemon.watch(&a, wait).await.unwrap().root_hex(), root);
+        let failing = &s.daemon.shared.fail_unseeds;
+        failing.store(1, std::sync::atomic::Ordering::SeqCst);
+        let cut = library.pause(&s.daemon, &a).await.unwrap_err();
+        assert!(matches!(cut, LibraryError::Node(_)), "{cut}");
+        assert_eq!(life(), None, "the paused life ended");
+        assert!(!origin.holds(&root));
+
+        // A watch of the same revision is admitted before the pause is tried again.
+        assert_eq!(s.daemon.watch(&a, wait).await.unwrap().root_hex(), root);
+        let watching = life().expect("a newer life");
+        assert!(origin.holds(&root));
+
+        // The retry finishes the old release, and leaves the newer life as it is.
+        library.pause(&s.daemon, &a).await.unwrap();
+        assert_eq!(life(), Some(watching), "the watch plays on");
+        assert!(origin.holds(&root), "still served");
+        assert!(
+            s.daemon.lives.lock().unwrap().leaving.is_empty(),
+            "nothing left to do"
+        );
+        let again = library.pause(&s.daemon, &a).await.unwrap_err();
+        assert!(matches!(again, LibraryError::Conflict(_)), "{again}");
+
+        s.relays.shutdown().await;
+        s.daemon.shutdown().await;
     }
 
     /// A watch waits for the lock a release lets go under no longer than its deadline. What it
