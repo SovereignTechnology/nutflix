@@ -366,6 +366,12 @@ All take `{"a": "<address>"}`.
   of it. When the node could not let go of all of it, `internal`: the video stays paused,
   and `pause` again finishes that job and no more, so a watch of the video begun meanwhile
   plays on. Paused already, with nothing left to let go of: `conflict`.
+  **Known limit:** a pause is by address, but the node serves by revision (the hash list's
+  root). While another video the node holds has the same hash list (another address, or
+  one the command line names), the origin goes on serving it and its iroh-blobs tags stay,
+  so its media stays fetchable after a `pause` that answered `{}`, past any garbage
+  collection, until the node lets go of that other video too. Only the paused address's
+  own fetch, beacons and browser swarms stop.
 - `resume` undoes it: the node starts the video again, then it is recorded resumed. Reply
   `{}`. When the node cannot start it (`unavailable`) or the library cannot record it
   (`internal`), it stays paused. Not paused: `conflict`.
@@ -383,7 +389,10 @@ only with videos kept for `watched` alone, and it keeps both fields whenever it 
 list. It also reads the record of what the node published (`published.json`, §4.8) and
 never deletes a file the record names: not in the sweep of the store at its start, nor when
 a play ends or a video is removed. While the record is there but cannot be read, it deletes
-nothing at all, and says so on stderr. **Known limit:** a viewer built before them reads
+nothing at all, and says so on stderr. Before an entry kept for `published` leaves the list
+(a removal) or makes way for another revision (a play kept), it adds that entry to the
+record, as `remove` does (§4.8); when the record cannot be written, the entry stays as it
+is, and nothing of it is deleted. **Known limit:** a viewer built before them reads
 the list but knows neither field, nor the record. It starts a paused video, and it drops
 `reasons` and `paused` from every entry it writes back, which then reads as watched and not
 paused. At its start (with relays set) it deletes every file in the store that no entry of

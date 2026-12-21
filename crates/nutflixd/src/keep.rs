@@ -170,7 +170,9 @@ pub struct KeptVideo {
     #[serde(default, skip_serializing_if = "Reasons::watched_only")]
     pub reasons: Reasons,
     /// Paused by its user: neither fetched, announced nor seeded, and not started when the node
-    /// starts. Its files stay (docs/nfx/control.md §4.7 says what a peer may still fetch).
+    /// starts. Its files stay (docs/nfx/control.md §4.7 says what a peer may still fetch). A
+    /// pause is of this address only: while another video the node holds has the same `root`,
+    /// the node goes on serving that revision.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub paused: bool,
 }

@@ -13,7 +13,11 @@
 //!   iroh-blobs tags are dropped then, but its blobs leave the blob store only at the next
 //!   garbage collection, and until then a peer that already knows their hashes may still fetch
 //!   them over iroh. Its files stay, and it stays paused across a restart. Resuming a video
-//!   whole here seeds it with no fetch.
+//!   whole here seeds it with no fetch. A pause is by address, but the origin and the blob
+//!   store serve by revision (the hash list's root): while another video the node holds has
+//!   the same root, the origin goes on serving that root and its tags stay, so its media stays
+//!   fetchable, past any garbage collection, until that video is let go of too. Only the
+//!   paused address's own fetch, beacons and browser swarms stop.
 //! - **Remove**: off the list. Its files are deleted only when asked, never those of a video
 //!   this node published ([`LibraryError::Denied`]), and never one another kept video, or a
 //!   video the node holds, still needs.
@@ -43,7 +47,8 @@
 //! A removal refuses to delete the files of a recorded address, or of a video whose reasons
 //! include `published`, and never deletes a file the record names, whatever video it is of.
 //! A video kept for `published` is recorded there before it leaves `kept.json`. Removing an
-//! entry and adding it again does not lift that.
+//! entry and adding it again does not lift that. A viewer that shares the directory records
+//! such an entry the same way ([`record_published_entry`]) before one leaves its list.
 //!
 //! One change runs at a time (add, pause, resume, remove, and a record of what was published),
 //! held across the daemon's work for it, so a slow add holds up a pause by as long as its
@@ -360,6 +365,34 @@ impl Published {
     fn files(&self) -> BTreeSet<String> {
         self.videos.values().flatten().cloned().collect()
     }
+
+    /// The record with `files` added to what it names of `a`; `None` when it names them all
+    /// already.
+    fn adding(&self, a: &str, files: BTreeSet<String>) -> Option<Self> {
+        if self
+            .videos
+            .get(a)
+            .is_some_and(|named| named.is_superset(&files))
+        {
+            return None;
+        }
+        let mut next = self.clone();
+        next.videos.entry(a.to_owned()).or_default().extend(files);
+        Some(next)
+    }
+
+    /// Write it to `path`, whole and atomically ([`keep::write_atomic`]).
+    fn write(&self, path: &std::path::Path) -> io::Result<()> {
+        let bytes = serde_json::to_vec_pretty(self).map_err(io::Error::from)?;
+        keep::write_atomic(path, &bytes)
+    }
+}
+
+/// The files the record of what was published names for the kept video `v`: those its hash
+/// list in `store` names, the list included, or its root alone when the list is not here.
+fn entry_files(store: &FsStore, v: &KeptVideo) -> BTreeSet<String> {
+    keep::video_files(store, &v.root)
+        .map_or_else(|| BTreeSet::from([v.root.clone()]), |(files, _)| files)
 }
 
 /// Every file the record of what a node published names ([`PUBLISHED_FILE`], beside the
@@ -369,6 +402,27 @@ impl Published {
 /// this is an error, which is never taken for an empty record.
 pub fn published_files(kept: &std::path::Path) -> io::Result<BTreeSet<String>> {
     Published::load(&kept.with_file_name(PUBLISHED_FILE)).map(|p| p.files())
+}
+
+/// Add the kept video `v` to the record of what a node published ([`PUBLISHED_FILE`], beside
+/// the library's `kept.json` at `kept`), as [`Library::remove`] adds one kept for `published`:
+/// its address, and the files its hash list in `store` names, or its root alone when the list
+/// is not here. Nothing is taken out of the record. For a viewer that shares the library's
+/// directory (control.md §4.7), before an entry kept for `published` leaves `kept.json` or
+/// makes way for another revision: once written, the record keeps its files from being
+/// deleted. Written before this returns, unless the record names them all already. An error
+/// when the record there is not one ([`published_files`]) or cannot be written: nothing
+/// changed then, unless [`keep::renamed`] says the new record is in place.
+pub fn record_published_entry(
+    kept: &std::path::Path,
+    store: &FsStore,
+    v: &KeptVideo,
+) -> io::Result<()> {
+    let path = kept.with_file_name(PUBLISHED_FILE);
+    match Published::load(&path)?.adding(&v.a, entry_files(store, v)) {
+        Some(next) => next.write(&path),
+        None => Ok(()),
+    }
 }
 
 impl Library {
@@ -596,8 +650,6 @@ impl Library {
             });
             if resumed.is_ok() {
                 inner.counted(a, held);
-            } else {
-                inner.renew(a);
             }
             resumed
         };
@@ -614,6 +666,8 @@ impl Library {
                     "nutflixd: add: the node has not let go of all of a video it could not record resumed yet"
                 );
             }
+            // What a list counted while the node fetched it goes: the next list counts again.
+            self.lock().renew(a);
             return Err(e.into());
         }
         let inner = self.lock();
@@ -632,6 +686,13 @@ impl Library {
     /// [`LibraryError::Conflict`], and the node is not asked (a watch of it since plays on).
     /// Not in the library: [`LibraryError::NotFound`]; named by the command line:
     /// [`LibraryError::Pinned`].
+    ///
+    /// A pause is by address, but the origin and the blob store serve by revision (the hash
+    /// list's root). While another video the node holds has the same root (another address,
+    /// or one the command line names), the origin goes on serving that root and its tags stay,
+    /// so its media stays fetchable after a pause that succeeded, past any garbage collection,
+    /// until that video is let go of too ([`Daemon::release`]). Only `a`'s own fetch, beacons
+    /// and browser swarms stop.
     ///
     /// What is left to let go of is known while the library is open, over a node started again
     /// too. A release cut short before the library was opened left tags at most: after a start
@@ -725,6 +786,9 @@ impl Library {
             if started && daemon.release(a, &root).await.is_err() {
                 self.lock().unreleased.insert(a.to_owned(), root.clone());
             }
+            // The node may have fetched more of it meanwhile: the count its pause took goes,
+            // and the next list counts again.
+            self.lock().renew(a);
             return Err(e.into());
         }
         Ok(())
@@ -768,9 +832,7 @@ impl Library {
         };
         if !v.files_deletable() {
             // The reason leaves with the entry; the record of what was published stays.
-            let files = keep::video_files(daemon.store(), &v.root)
-                .map_or_else(|| BTreeSet::from([v.root.clone()]), |(files, _)| files);
-            self.publish(a, files)?;
+            self.publish(a, entry_files(daemon.store(), &v))?;
         }
         let spare = {
             let mut inner = self.lock();
@@ -842,18 +904,10 @@ impl Library {
     /// `a` already. When it cannot be written, nothing changed.
     fn publish(&self, a: &str, files: BTreeSet<String>) -> io::Result<()> {
         let mut inner = self.lock();
-        if inner
-            .published
-            .videos
-            .get(a)
-            .is_some_and(|named| named.is_superset(&files))
-        {
+        let Some(next) = inner.published.adding(a, files) else {
             return Ok(());
-        }
-        let mut next = inner.published.clone();
-        next.videos.entry(a.to_owned()).or_default().extend(files);
-        let bytes = serde_json::to_vec_pretty(&next).map_err(io::Error::from)?;
-        match keep::write_atomic(&self.published_path, &bytes) {
+        };
+        match next.write(&self.published_path) {
             Ok(()) => {}
             Err(e) if keep::renamed(&e) => crate::status!("nutflixd: {PUBLISHED_FILE}: {e}"),
             Err(e) => return Err(e),
@@ -1456,6 +1510,65 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A viewer that shares the library's directory records an entry kept for `published` as a
+    /// removal here does: the files its hash list names, or its root alone when the list is not
+    /// here, added to what the record holds, and read back by a library opened there. A record
+    /// that is not one, or that cannot be written, is an error, and nothing is written.
+    #[test]
+    fn a_viewer_records_a_published_entry_as_a_removal_does() {
+        let dir = tmp("published-entry");
+        let path = dir.join("kept.json");
+        let store = FsStore::open(dir.join("store")).unwrap();
+        let creator = Keys::generate().public_key().to_hex();
+        let (a, b) = (
+            address(&creator, "own-video-1"),
+            address(&creator, "own-video-2"),
+        );
+        let segment = store.put(b"a segment").unwrap();
+        let list = HashList {
+            v: 1,
+            video: "nfx:testnet:1:own-video-1".into(),
+            files: vec![FileEntry {
+                name: "s1.m4s".into(),
+                role: Role::Segment,
+                sha256: segment.clone(),
+                size: 9,
+                dur_ms: None,
+            }],
+            renditions: vec![],
+        };
+        let root = store.put(&list.render()).unwrap();
+        let absent = "e".repeat(64);
+        let own = |a: &str, root: &str| KeptVideo {
+            reasons: Reasons::of(Reason::Published),
+            ..entry(a, root, 1, 1)
+        };
+        record_published_entry(&path, &store, &own(&a, &root)).unwrap();
+        record_published_entry(&path, &store, &own(&b, &absent)).unwrap();
+        let all = BTreeSet::from([root.clone(), segment.clone(), absent]);
+        assert_eq!(published_files(&path).unwrap(), all);
+        let written = fs::read(dir.join(PUBLISHED_FILE)).unwrap();
+        record_published_entry(&path, &store, &own(&a, &root)).unwrap();
+        assert_eq!(fs::read(dir.join(PUBLISHED_FILE)).unwrap(), written);
+        assert!(!path.exists(), "the list is not written");
+        let library = Library::open(&path, 10).unwrap();
+        assert_eq!(
+            library.lock().published.videos.get(&a),
+            Some(&BTreeSet::from([root.clone(), segment]))
+        );
+
+        // Not a record: an error, and the file stays as it was.
+        fs::write(dir.join(PUBLISHED_FILE), b"[]").unwrap();
+        assert!(record_published_entry(&path, &store, &own(&a, &root)).is_err());
+        assert_eq!(fs::read(dir.join(PUBLISHED_FILE)).unwrap(), b"[]");
+        // Its directory gone: it cannot be written, and nothing is.
+        let gone = dir.join("gone").join("kept.json");
+        let e = record_published_entry(&gone, &store, &own(&a, &root)).unwrap_err();
+        assert!(!keep::renamed(&e), "{e}");
+        assert!(!dir.join("gone").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// A video the command line names is the command line's: an add, a pause, a resume and a
     /// removal of it are refused and change nothing; one the library does not hold is not
     /// found, as any other. The next configure (a node with no key, here) names only what its
@@ -1674,7 +1787,8 @@ mod tests {
     /// An add is recorded paused before the node takes it on, and resumed once it has. Not
     /// recorded at all, it is never taken on. Recorded paused but not resumed, the node lets go
     /// of it and the library keeps it paused: the next start does not start it, a resume starts
-    /// it, and a removal takes it out, so nothing the node took on is left without a record.
+    /// it, and a removal takes it out, so nothing the node took on is left without a record. A
+    /// resume that cannot be recorded leaves it so, and the next list counts it again.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_add_the_library_cannot_record_resumed_stays_in_it_paused() {
         use nfx_node::nostr::{Relays, sign_manifest};
@@ -1772,6 +1886,10 @@ mod tests {
         let v = Kept::load(&path).unwrap().get(&a).cloned().unwrap();
         assert!(v.paused && v.root == root, "{v:?}");
         assert_eq!(v.reasons, Reasons::of(Reason::Downloaded));
+        assert!(
+            !library.lock().held.contains_key(&a),
+            "counted once let go of"
+        );
         assert!(library.list(&daemon).videos[0].paused);
         let mut cfg = Config {
             keys: Some(Keys::generate()),
@@ -1786,6 +1904,18 @@ mod tests {
             matches!(paused, LibraryError::Conflict(_)),
             "nothing left to let go of: {paused}"
         );
+
+        // A resume that cannot be recorded lets go of it again, and the count a list took of
+        // it paused goes: the node may have fetched more meanwhile, so the next list counts.
+        assert!(library.lock().held.contains_key(&a), "counted paused");
+        library.lock().fail_commit_after = Some(0);
+        let unrecorded = library.resume(&daemon, &a).await.unwrap_err();
+        assert!(matches!(unrecorded, LibraryError::Io(_)), "{unrecorded}");
+        assert!(!daemon.state().contains_key(&a), "let go of again");
+        assert!(Kept::load(&path).unwrap().get(&a).unwrap().paused);
+        assert!(!library.lock().held.contains_key(&a), "to count again");
+        assert!(library.list(&daemon).videos[0].paused);
+        assert!(library.lock().held.contains_key(&a), "counted again");
 
         library.resume(&daemon, &a).await.unwrap();
         assert!(daemon.state().contains_key(&a), "started");

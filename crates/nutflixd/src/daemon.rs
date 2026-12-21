@@ -740,9 +740,19 @@ impl LetGo {
         #[cfg(test)]
         {
             use std::sync::atomic::Ordering::SeqCst;
+            // One fewer to fail, unless none is left: a compare-and-swap loop.
             let failing = &self.shared.fail_unseeds;
-            let failed = failing.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1));
-            if failed.is_ok() {
+            let mut n = failing.load(SeqCst);
+            let failed = loop {
+                let Some(less) = n.checked_sub(1) else {
+                    break false;
+                };
+                match failing.compare_exchange(n, less, SeqCst, SeqCst) {
+                    Ok(_) => break true,
+                    Err(now) => n = now,
+                }
+            };
+            if failed {
                 return Err(Error::Config("dropping its tags was made to fail".into()));
             }
         }
