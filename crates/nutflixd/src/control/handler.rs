@@ -17,13 +17,18 @@
 //! - **The settings file holds settings a node started on.** A `settings.set` that restarts
 //!   writes the new file beside the old one first, and puts it in its place only once the
 //!   node started on it: a stop or a crash in between leaves the old file, which the next
-//!   start reads (§4.5).
+//!   start reads (§4.5). The file is `node-settings.json`, the node's alone: the desktop
+//!   viewer's `settings.json` may sit beside it, and neither reads the other's.
+//! - **A stop is final.** From [`Manager::stop`] on, no restart starts a daemon or puts new
+//!   settings in place: one under way ends at its next step, answered `unavailable`, and the
+//!   old file stays. [`Manager::shutdown`] waits for it to end, so when it returns the
+//!   settings file and the daemon are as they stay (§4.10).
 //! - **A restart finds the old node's addresses free.** The old daemon is stopped, which
 //!   closes what it listens on, and the new one is started only once nothing holds the old
 //!   one any more and every fixed address it bound can be bound again, waiting at most
 //!   [`RELEASE_WAIT`].
 //! - **The state directory and its files are the user's alone**: the directory is made
-//!   0700, and `settings.json`, `kept.json` and `published.json` are written 0600.
+//!   0700, and `node-settings.json`, `kept.json` and `published.json` are written 0600.
 //!
 //! Every call to the library and the daemon is made here, in the methods below, and through
 //! nothing else: a change to either one's interface touches this file only.
@@ -88,9 +93,12 @@ pub struct Manager {
     library: Library,
     keys: KeyDir,
     node: Mutex<Node>,
-    /// Held by a `settings.set` from its checks to its end; when the last one that wrote
-    /// the settings did.
+    /// Held by a `settings.set` from its checks to its end, and by [`Manager::shutdown`] from
+    /// when one has ended; when the last one that wrote the settings did.
     setting: tokio::sync::Mutex<Option<Instant>>,
+    /// Turns true when the node stops ([`Manager::stop`]): no restart starts a daemon or
+    /// puts new settings in place after that.
+    stopping: watch::Sender<bool>,
     /// Each connection's `list` revision.
     revs: Mutex<Revs>,
     /// The most videos on a `list` page: [`proto::LIST_PAGE`].
@@ -198,6 +206,7 @@ impl Manager {
                 settings: settings.clone(),
             }),
             setting: tokio::sync::Mutex::new(None),
+            stopping: watch::channel(false).0,
             revs: Mutex::new(Revs::default()),
             page: proto::LIST_PAGE,
             cursor_key: Keys::generate().secret_key().to_secret_bytes(),
@@ -223,8 +232,33 @@ impl Manager {
         self.broken.subscribe()
     }
 
-    /// Stop the daemon.
+    /// The node stops: from here on no `settings.set` starts a daemon or puts new settings in
+    /// place, and one under way ends at its next step, answered `unavailable`, with the old
+    /// settings file left (§4.10). Requests that restart nothing run on. `run` calls this
+    /// before it waits for the requests running; [`Manager::shutdown`] calls it first too.
+    pub fn stop(&self) {
+        self.stopping.send_replace(true);
+    }
+
+    fn is_stopping(&self) -> bool {
+        *self.stopping.borrow()
+    }
+
+    /// Returns once the node stops ([`Manager::stop`]).
+    async fn stopped(&self) {
+        let mut stopping = self.stopping.subscribe();
+        let _ = stopping.wait_for(|s| *s).await;
+    }
+
+    /// Stop the node for good ([`Manager::stop`]), wait for a `settings.set` under way to end
+    /// (at its next step: it starts no daemon and puts no file in place any more, and one
+    /// that is putting its file in place finishes), then stop the daemon. When this returns,
+    /// the settings file and the daemon are as they stay, whatever still runs of a request
+    /// the stop cut off.
     pub async fn shutdown(&self) {
+        self.stop();
+        // Held to the end: no `settings.set` runs from here on.
+        let _settings = self.setting.lock().await;
         let daemon = lock(&self.node).daemon.take();
         if let Some(daemon) = daemon {
             daemon.shutdown().await;
@@ -584,6 +618,10 @@ impl Manager {
             return Err(ErrorBody::about(ErrorCode::Pinned, setting::IROH_RELAYS));
         }
         let mut last = self.setting.lock().await;
+        // The node stops: nothing changes any more, whenever the last change was.
+        if self.is_stopping() {
+            return Err(refused(ErrorCode::Unavailable));
+        }
         // Within 10 s of the last one that changed anything, whatever this one asks.
         if last.is_some_and(|at| at.elapsed() < Duration::from_secs(proto::SETTINGS_EVERY_SECS)) {
             return Err(refused(ErrorCode::RateLimited));
@@ -601,9 +639,15 @@ impl Manager {
                 let Some(parsed) = settings::checked(url, "https") else {
                     return invalid(setting::IROH_RELAYS);
                 };
-                if url.parse::<iroh::RelayUrl>().is_err()
-                    || !settings::resolves_public(&parsed).await
-                {
+                if url.parse::<iroh::RelayUrl>().is_err() {
+                    return invalid(setting::IROH_RELAYS);
+                }
+                // A stop does not wait for a name to resolve.
+                let public = tokio::select! {
+                    public = settings::resolves_public(&parsed) => public,
+                    () = self.stopped() => return Err(refused(ErrorCode::Unavailable)),
+                };
+                if !public {
                     return invalid(setting::IROH_RELAYS);
                 }
             }
@@ -630,10 +674,10 @@ impl Manager {
             *last = Some(Instant::now());
             return answer(&SettingsSetOk { restarted: false });
         }
-        // Taken from every other call, unless a change still runs on it.
+        // Taken from every other call, unless a change still runs on it or the node stops.
         let old_daemon = {
             let mut node = lock(&self.node);
-            if node.busy > 0 {
+            if node.busy > 0 || self.is_stopping() {
                 return Err(refused(ErrorCode::Unavailable));
             }
             node.daemon.take()
@@ -653,8 +697,29 @@ impl Manager {
         };
         *last = Some(Instant::now());
         self.stop_daemon(old_daemon).await;
+        // The node stops (§4.10): from here on nothing is started, and the new file, dropped
+        // with `staged`, never takes the old one's place.
+        let cut_short = || {
+            crate::status!("control: settings: the node stops, so it keeps the old ones");
+            Err(refused(ErrorCode::Unavailable))
+        };
+        if self.is_stopping() {
+            return cut_short();
+        }
         crate::status!("control: settings: starting the node again");
-        let started = match self.start_daemon(&new).await {
+        // A start a stop cuts off is dropped: what it made goes as a failed start's does.
+        let started = tokio::select! {
+            started = self.start_daemon(&new) => started,
+            () = self.stopped() => return cut_short(),
+        };
+        let started = match started {
+            // Started as the node stopped: stopped again, before the file is put in place.
+            Ok(daemon) if self.is_stopping() => {
+                daemon.shutdown().await;
+                return cut_short();
+            }
+            // A stop that comes past this check finds the file put in place: `shutdown`
+            // waits for this call to end, then stops the node it installs.
             Ok(daemon) => match commit_off(staged).await {
                 Ok(()) => Some(daemon),
                 Err(e) => {
@@ -681,13 +746,19 @@ impl Manager {
             node.daemon = Some(daemon);
             return answer(&SettingsSetOk { restarted: true });
         }
-        // Nothing changed: the old file, never replaced, and a node on it.
-        match self.start_daemon(&old).await {
-            Ok(daemon) => lock(&self.node).daemon = Some(daemon),
-            Err(e) => {
+        // Nothing changed: the old file, never replaced, and a node on it, unless the node
+        // stops.
+        let back = tokio::select! {
+            back = self.start_daemon(&old) => Some(back),
+            () = self.stopped() => None,
+        };
+        match back {
+            Some(Ok(daemon)) => lock(&self.node).daemon = Some(daemon),
+            Some(Err(e)) => {
                 crate::status!("control: settings: nor on the old ones, so it stops: {e}");
                 self.broken.send_replace(true);
             }
+            None => {}
         }
         Err(ErrorBody::about(ErrorCode::Internal, "settings"))
     }
@@ -709,6 +780,10 @@ impl Manager {
         let fixed = fixed_addrs(&self.base);
         let by = tokio::time::Instant::now() + RELEASE_WAIT;
         loop {
+            // The node stops: no start follows, so nothing is waited for.
+            if self.is_stopping() {
+                return;
+            }
             let held = gone.as_ref().is_some_and(|g| g.strong_count() > 0);
             if !held && fixed.iter().all(bindable) {
                 return;
@@ -1683,7 +1758,8 @@ mod tests {
     /// a path, a relay or a peer.
     #[test]
     fn a_detail_is_one_of_the_fixed_texts_and_never_the_cause() {
-        let cause = "wss://user:pw@relay.example.org refused /home/someone/store".to_owned();
+        let (pass, _) = settings::tests::made_up();
+        let cause = format!("wss://user:{pass}@relay.example.org refused /home/someone/store");
         for s in [
             VideoState::Unannounced(cause.clone()),
             VideoState::AwaitingRelay(cause.clone()),
@@ -1732,11 +1808,16 @@ mod tests {
             relays: true,
             iroh_relays: true,
         };
+        let (pass, token) = settings::tests::made_up();
         m.base.relays = vec![
-            "wss://user:pw@relay.example.org/nfx?token=x".into(),
+            format!("wss://user:{pass}@relay.example.org/nfx?token={token}"),
             "ws://127.0.0.1:7777".into(),
         ];
-        m.base.iroh_relays = vec!["https://user:pw@iroh.example.org/?t=1".parse().unwrap()];
+        m.base.iroh_relays = vec![
+            format!("https://user:{pass}@iroh.example.org/?t={token}")
+                .parse()
+                .unwrap(),
+        ];
         let got: proto::SettingsGetOk =
             serde_json::from_value(m.call(1, Call::SettingsGet).await.unwrap()).unwrap();
         assert_eq!(
@@ -1786,5 +1867,123 @@ mod tests {
         let again = Manager::start(cfg, Pinned::default()).await.unwrap();
         assert!(again.settings_now().seeding, "started on the old settings");
         again.shutdown().await;
+    }
+
+    /// A stop is final (§4.10): a restart under way when the node stops (here it waits for
+    /// the old node, still held, to be let go of) starts no node, puts no file in place and
+    /// answers `unavailable`, and `shutdown` returns only once it has ended. Nothing changes
+    /// after, when the old node is let go of; a `settings.set` after the stop is refused.
+    #[tokio::test]
+    async fn a_stop_during_a_restart_starts_nothing_and_leaves_the_old_settings() {
+        let (m, _) = node("stop-restart", 0, true).await;
+        let m = Arc::new(m);
+        let path = m.state.join(settings::FILE);
+        let before = std::fs::read(&path).unwrap();
+        let held = m.daemon().unwrap();
+        let off = SettingsPatch {
+            seeding: Some(false),
+            ..SettingsPatch::default()
+        };
+        let set = Call::SettingsSet(proto::SettingsSet { settings: off });
+        let restart = tokio::spawn({
+            let m = Arc::clone(&m);
+            async move { m.call(1, set).await }
+        });
+        // Until the restart has taken the node, and a while into its wait for the old one.
+        let by = tokio::time::Instant::now() + Duration::from_secs(10);
+        while m.daemon().is_some() {
+            assert!(tokio::time::Instant::now() < by, "the restart never began");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!restart.is_finished(), "the restart waits for the old node");
+
+        tokio::time::timeout(Duration::from_secs(10), m.shutdown())
+            .await
+            .expect("the stop ends the restart at its next step");
+        assert!(restart.is_finished(), "ended before the stop returned");
+        let answered = restart.await.unwrap();
+        assert_eq!(
+            answered.unwrap_err(),
+            ErrorBody::new(ErrorCode::Unavailable)
+        );
+        let unchanged = |what: &str| {
+            assert_eq!(std::fs::read(&path).unwrap(), before, "{what}");
+            assert!(m.daemon().is_none(), "{what}: no node replaces the old one");
+            let staged = std::fs::read_dir(&m.state)
+                .unwrap()
+                .filter(|e| {
+                    e.as_ref()
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .contains(".tmp-")
+                })
+                .count();
+            assert_eq!(staged, 0, "{what}: the staged file is removed");
+        };
+        unchanged("at the stop");
+        assert!(!*m.broken().borrow(), "a stop is not a node that broke");
+        // The old node let go of: nothing was left waiting for it.
+        drop(held);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        unchanged("after");
+        let cap = SettingsPatch {
+            cap_bytes: Some(2 << 30),
+            ..SettingsPatch::default()
+        };
+        let set = Call::SettingsSet(proto::SettingsSet { settings: cap });
+        let e = m.call(1, set).await.unwrap_err();
+        assert_eq!(e, ErrorBody::new(ErrorCode::Unavailable));
+        unchanged("a change after the stop");
+        let cfg = m.base.clone();
+        let again = Manager::start(cfg, Pinned::default()).await.unwrap();
+        assert!(again.settings_now().seeding, "started on the old settings");
+        again.shutdown().await;
+    }
+
+    /// The desktop viewer keeps its own `settings.json`, and may run on the same directory:
+    /// the node neither reads it (here it holds fields and a relay the node would refuse)
+    /// nor writes it. Its own settings are `node-settings.json`.
+    #[tokio::test]
+    async fn a_viewer_s_settings_file_beside_the_node_s_is_left_alone() {
+        let dir = scratch("viewer-settings");
+        let state = dir.join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let viewer = state.join("settings.json");
+        let theirs = br#"{"version": 1, "relays": ["ws://127.0.0.1:7777"], "share": true,
+            "keep_notice_seen": true, "cap_gib": 5}"#;
+        std::fs::write(&viewer, theirs).unwrap();
+        let cfg = Config {
+            keys: Some(Keys::generate()),
+            store: dir.join("store"),
+            state: Some(state.clone()),
+            no_portmapper: true,
+            ..Config::default()
+        };
+        let m = Manager::start(cfg, Pinned::default()).await.unwrap();
+        assert_eq!(settings::FILE, "node-settings.json");
+        let now = m.settings_now();
+        assert!(
+            now.relays.is_empty() && now.seeding,
+            "the defaults: {now:?}"
+        );
+        assert_eq!(now.cap_bytes, keep::DEFAULT_CAP);
+        let cap = SettingsPatch {
+            cap_bytes: Some(3 << 30),
+            ..SettingsPatch::default()
+        };
+        m.call(1, Call::SettingsSet(proto::SettingsSet { settings: cap }))
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(&viewer).unwrap(),
+            theirs,
+            "the viewer's file stays"
+        );
+        let ours = Stored::load(&state.join(settings::FILE)).unwrap();
+        assert_eq!(ours.cap_bytes, 3 << 30);
+        m.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

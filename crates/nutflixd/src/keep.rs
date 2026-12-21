@@ -805,8 +805,8 @@ pub fn renamed(e: &io::Error) -> bool {
 /// when the directory cannot be synced, says so ([`renamed`]): the new file is in place, but
 /// may not last (on Windows, where a directory cannot be opened, the rename is all there is).
 ///
-/// The file is its owner's alone whatever the umask: these files say what a user watches,
-/// keeps and publishes. [`stage`] and [`Staged::commit`] are the same write in two steps.
+/// The file is its owner's alone whatever the umask (its mode is set on the open file, which
+/// the umask does not filter): these files say what a user watches, keeps and publishes. [`stage`] and [`Staged::commit`] are the same write in two steps.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     stage(path, bytes)?.commit()
 }
@@ -841,6 +841,13 @@ pub fn stage(path: &Path, bytes: &[u8]) -> io::Result<Staged> {
         path: path.to_path_buf(),
         done: false,
     };
+    // The mode it was made with is filtered by the umask (0400 leaves 0200, which its owner
+    // cannot read): set on the open file, 0600 holds whatever the umask.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
     file.write_all(bytes)?;
     file.sync_all()?;
     Ok(staged)
@@ -1539,6 +1546,66 @@ mod tests {
             (fs::read(&path).unwrap(), mode(&path)),
             (b"four".to_vec(), 0o600)
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The umask is the whole process's, and the tests beside this one make files and check
+    /// their modes: it is changed only in a child that runs this test alone. Under a umask
+    /// that takes the owner's read, write or both, a file written, a staged one committed and
+    /// a key made are 0600 all the same, and read back.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_is_its_owner_s_alone_under_any_umask() {
+        use std::os::unix::fs::PermissionsExt as _;
+        const NAME: &str = "keep::tests::a_file_is_its_owner_s_alone_under_any_umask";
+        const ALONE: &str = "NUTFLIXD_TEST_ALONE";
+        if std::env::var_os(ALONE).is_none_or(|t| t != NAME) {
+            let run = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--test-threads=1"])
+                .env(ALONE, NAME)
+                .output()
+                .unwrap();
+            let (out, err) = (
+                String::from_utf8_lossy(&run.stdout),
+                String::from_utf8_lossy(&run.stderr),
+            );
+            // Passed, and ran: a name that matched no test would pass too.
+            assert!(
+                run.status.success() && out.contains(" 1 passed"),
+                "{out}\n{err}"
+            );
+            return;
+        }
+        let dir = tmp("umask");
+        let keys = crate::key::KeyDir::open(&dir.join("keys")).unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        for umask in [0o400, 0o200, 0o600, 0o777] {
+            rustix::process::umask(rustix::fs::Mode::from_raw_mode(umask));
+            let path = dir.join(format!("f-{umask:o}.json"));
+            write_atomic(&path, b"one").unwrap();
+            assert_eq!(
+                (fs::read(&path).unwrap(), mode(&path)),
+                (b"one".to_vec(), 0o600),
+                "{umask:o}"
+            );
+            stage(&path, b"two").unwrap().commit().unwrap();
+            assert_eq!(
+                (fs::read(&path).unwrap(), mode(&path)),
+                (b"two".to_vec(), 0o600),
+                "{umask:o}"
+            );
+            let key = dir.join(format!("k-{umask:o}.key"));
+            crate::key::create(&key).unwrap();
+            assert_eq!(mode(&key), 0o600, "{umask:o}");
+            crate::key::load(&key).unwrap();
+            let npub = keys.create().unwrap();
+            assert_eq!(
+                mode(&dir.join("keys").join(format!("{npub}.key"))),
+                0o600,
+                "{umask:o}"
+            );
+            keys.load(&npub).unwrap();
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

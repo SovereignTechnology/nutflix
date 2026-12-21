@@ -1,5 +1,10 @@
 //! The settings the control socket changes (`docs/nfx/control.md` §4.5), kept in
-//! `<state>/settings.json`, and what a relay URL set over the socket may be.
+//! `<state>/node-settings.json`, and what a relay URL set over the socket may be.
+//!
+//! The file is the node's alone. The desktop viewer keeps a `settings.json` of its own, and
+//! may be started on the same directory, whose `kept.json` and `published.json` the two
+//! share on purpose. The viewer's fields mean other things, and its relays are not held to
+//! the rules below: neither program reads the other's settings.
 //!
 //! A relay URL set over the socket would otherwise let a window make the node send requests
 //! to any address on this machine or its networks: `wss://` (Nostr) and `https://` (iroh)
@@ -18,11 +23,13 @@ use nfx_node::node::is_public;
 use nostr_sdk::prelude::Url;
 use serde::{Deserialize, Serialize};
 
+use super::proto::limit;
 use crate::keep::{self, DEFAULT_CAP};
 use crate::{Error, Result};
 
-/// The file in the node's state directory.
-pub const FILE: &str = "settings.json";
+/// The file in the node's state directory. Not `settings.json`: that name is the desktop
+/// viewer's, in a directory the two may share.
+pub const FILE: &str = "node-settings.json";
 
 /// How long an iroh relay's name may take to resolve.
 const RESOLVE_WAIT: Duration = Duration::from_secs(5);
@@ -73,19 +80,29 @@ impl Stored {
         };
         let bad = |what: &str| Error::Config(format!("{}: {what}", path.display()));
         let stored: Self = object(&bytes).ok_or_else(|| bad("not a settings file"))?;
-        if !stored.relays.iter().all(|u| checked(u, "wss").is_some()) {
-            return Err(bad(
-                "relays: each must be a wss:// URL of a host name or public address",
-            ));
-        }
-        if !stored
-            .iroh_relays
-            .iter()
-            .all(|u| checked(u, "https").is_some())
+        // As the socket counts them (none is the file's default).
+        let fits = |urls: &[String], most: usize| {
+            urls.len() <= most && urls.iter().all(|u| u.chars().count() <= limit::URL)
+        };
+        if !fits(&stored.relays, limit::RELAYS)
+            || !stored.relays.iter().all(|u| checked(u, "wss").is_some())
         {
             return Err(bad(
-                "iroh_relays: each must be an https:// URL of a host name or public address",
+                "relays: at most 16, each a wss:// URL of a host name or public address",
             ));
+        }
+        if !fits(&stored.iroh_relays, limit::IROH_RELAYS)
+            || !stored
+                .iroh_relays
+                .iter()
+                .all(|u| checked(u, "https").is_some())
+        {
+            return Err(bad(
+                "iroh_relays: at most 8, each an https:// URL of a host name or public address",
+            ));
+        }
+        if !(limit::CAP_MIN..=limit::CAP_MAX).contains(&stored.cap_bytes) {
+            return Err(bad("cap_bytes: must be 1 GiB to 1 PiB"));
         }
         Ok(stored)
     }
@@ -199,11 +216,19 @@ pub async fn resolves_public(url: &Url) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A password and a token for test URLs, made at run time: no credential, made up or not,
+    /// is written in the source.
+    pub(crate) fn made_up() -> (String, String) {
+        let n = std::process::id();
+        (format!("p{n:x}"), format!("t{n:x}"))
+    }
 
     #[test]
     fn a_relay_set_over_the_socket_is_a_secure_url_of_a_public_host() {
+        let (pass, token) = made_up();
         for ok in [
             "wss://relay.example.org",
             "wss://relay.example.org:7447/nfx",
@@ -239,7 +264,6 @@ mod tests {
             "wss://[::ffff:192.168.1.1]",
             "wss://[ff02::1]",
             "wss://user@relay.example.org",
-            "wss://user:pw@relay.example.org",
             "wss://relay.example.org/?x=1",
             "wss://relay.example.org/#top",
             "wss://relay.example.org/a b",
@@ -249,30 +273,43 @@ mod tests {
         ] {
             assert!(checked(refused, "wss").is_none(), "{refused}");
         }
+        for refused in [
+            format!("wss://user:{pass}@relay.example.org"),
+            format!("wss://relay.example.org/?token={token}"),
+        ] {
+            assert!(checked(&refused, "wss").is_none(), "{refused}");
+        }
         assert!(checked("https://relay.example.org", "https").is_some());
         assert!(checked("https://[::1]", "https").is_none());
     }
 
     #[test]
     fn a_relay_from_the_command_line_is_shown_without_what_may_carry_a_token() {
+        let (pass, token) = made_up();
         for (given, want) in [
-            ("wss://relay.example.org", Some("wss://relay.example.org")),
-            ("ws://127.0.0.1:7777", Some("ws://127.0.0.1:7777")),
             (
-                "wss://user:pw@relay.example.org/nfx?token=x#top",
+                "wss://relay.example.org".to_owned(),
+                Some("wss://relay.example.org"),
+            ),
+            (
+                "ws://127.0.0.1:7777".to_owned(),
+                Some("ws://127.0.0.1:7777"),
+            ),
+            (
+                format!("wss://user:{pass}@relay.example.org/nfx?token={token}#top"),
                 Some("wss://relay.example.org/nfx"),
             ),
             (
-                "wss://token@relay.example.org",
+                format!("wss://{token}@relay.example.org"),
                 Some("wss://relay.example.org/"),
             ),
             (
-                "https://relay.example.org/?auth=x",
+                format!("https://relay.example.org/?auth={token}"),
                 Some("https://relay.example.org/"),
             ),
-            ("not a url", None),
+            ("not a url".to_owned(), None),
         ] {
-            assert_eq!(shown(given).as_deref(), want, "{given}");
+            assert_eq!(shown(&given).as_deref(), want, "{given}");
         }
     }
 
@@ -304,18 +341,54 @@ mod tests {
         std::fs::write(&path, br#"{"cap_bytes": 1073741824}"#).unwrap();
         let read = Stored::load(&path).unwrap();
         assert_eq!((read.cap_bytes, read.seeding), (1 << 30, true));
-        for bad in [
-            &br#"{"relays": ["ws://127.0.0.1:7777"]}"#[..],
-            br#"{"iroh_relays": ["https://localhost"]}"#,
-            br#"{"wallet": true}"#,
-            b"[]",
-            b"[[]]",
-            b"null",
-        ] {
-            std::fs::write(&path, bad).unwrap();
+        // The socket's bounds, at either end.
+        for cap in [1u64 << 30, 1 << 50] {
+            std::fs::write(&path, format!(r#"{{"cap_bytes": {cap}}}"#)).unwrap();
+            assert_eq!(Stored::load(&path).unwrap().cap_bytes, cap);
+        }
+        let many = |n: usize, url: &str| serde_json::to_string(&vec![url; n]).unwrap();
+        let long = format!("wss://relay.example.org/{}", "a".repeat(limit::URL));
+        let bad: Vec<(String, &str)> = vec![
+            (r#"{"relays": ["ws://127.0.0.1:7777"]}"#.into(), "relays"),
+            (
+                r#"{"iroh_relays": ["https://localhost"]}"#.into(),
+                "iroh_relays",
+            ),
+            (
+                format!(r#"{{"relays": {}}}"#, many(17, "wss://relay.example.org")),
+                "relays",
+            ),
+            (format!(r#"{{"relays": {}}}"#, many(1, &long)), "relays"),
+            (
+                format!(
+                    r#"{{"iroh_relays": {}}}"#,
+                    many(9, "https://relay.example.org")
+                ),
+                "iroh_relays",
+            ),
+            (r#"{"cap_bytes": 0}"#.into(), "cap_bytes"),
+            (
+                format!(r#"{{"cap_bytes": {}}}"#, (1u64 << 30) - 1),
+                "cap_bytes",
+            ),
+            (
+                format!(r#"{{"cap_bytes": {}}}"#, (1u64 << 50) + 1),
+                "cap_bytes",
+            ),
+            (r#"{"wallet": true}"#.into(), "not a settings file"),
+            ("[]".into(), "not a settings file"),
+            ("[[]]".into(), "not a settings file"),
+            ("null".into(), "not a settings file"),
+        ];
+        for (bad, named) in bad {
+            std::fs::write(&path, &bad).unwrap();
             let e = Stored::load(&path).unwrap_err().to_string();
             // Named, never the value.
-            assert!(!e.contains("127.0.0.1") && !e.contains("wallet"), "{e}");
+            assert!(e.contains(named), "{bad}: {e}");
+            assert!(
+                !e.contains("127.0.0.1") && !e.contains("wallet") && !e.contains("1073741823"),
+                "{e}"
+            );
         }
     }
 }

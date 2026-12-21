@@ -253,8 +253,7 @@ as one gate: RESULT PASS.
 - `cargo test --locked -p nfx-node --test lookup_answer --test nostr_relays --test scoped_relay`:
   3, 5 and 7 passed, 0 failed.
 - `cargo test --locked -p nfx-proto --test vectors`: 33 passed, 0 failed.
-- `crates/manager/check.sh --no-deny`: fmt, both clippy runs and 104 tests (84 and 20)
-  passed.
+- `manager/check.sh --no-deny`: fmt, both clippy runs and 104 tests (84 and 20) passed.
 - The desktop crate (`crates/desktop`, which uses `keep::write_atomic` and
   `Daemon::shutdown`), in its own VM: `cargo fmt --check`, `cargo clippy --locked
   --all-targets -- -D warnings` clean, `cargo test --locked` 12 passed.
@@ -294,3 +293,20 @@ Tests: `a_video_is_kept_published_only_whole_here_and_its_revision_before_record
 `a_removal_with_files_changes_nothing_while_published_files_are_unknown` (handler), and a
 node seeding the published address from its command line in
 `a_package_is_published_over_the_socket_once_per_attempt`.
+
+## The pull request's first review (2026-12-21)
+
+Each finding was checked against the code before any change, and each held.
+
+| # | Finding | Severity | Resolution |
+|---|---|---|---|
+| R1 | **Two owners of one settings file.** The node kept `<state>/settings.json`. The desktop viewer keeps a `settings.json` of its own, and may run on the library's directory: each would misread the other's. The node refused the viewer's fields at start; the viewer would hand relays set over the socket to its own node without the public-only rule. | Major | **Fixed.** The node's file is `node-settings.json`. `kept.json` and `published.json` stay shared on purpose; no other name is (the viewer's `history.json`, `node.key` and `store/` are none of the node's, and the node's `creator-keys/` none of the viewer's). The handler was never released, so nothing moves. Test: `a_viewer_s_settings_file_beside_the_node_s_is_left_alone`. |
+| R2 | **A stop did not end a restart under way.** `Served::shutdown` aborted the listener's task, not the request's: a restart past the 10 s drain could start a node and put its settings in place after the stop returned. | Major | **Fixed.** `Manager::stop` marks the node stopping before the drain. From then a restart starts no node (a start under way is dropped, as a failed one is), puts no file in place, and answers `unavailable`; its waits (`settle`, an iroh relay's name) end at once. `Manager::shutdown` waits for the `settings.set` under way to end, then stops the daemon. A restart already putting its file in place finishes first. Test: `a_stop_during_a_restart_starts_nothing_and_leaves_the_old_settings`. |
+| R3 | **The mode given to `open` takes the umask.** Under umask 0400 a settings, library or record file was made 0200, which its owner cannot read, and the next start failed. Key files too. | Minor | **Fixed.** `keep::stage` and the key files set 0600 on the open file before they write. Test: `a_file_is_its_owner_s_alone_under_any_umask` (umasks 0400, 0200, 0600 and 0777, in a child that runs it alone). |
+| R4 | **`apart`'s walk grew its path.** It added `/..` at each step, so a deep path met `ENAMETOOLONG`; the walk then said "not above", and a grouped socket directory above the store was taken. | Minor | **Fixed.** Each step opens `..` of the directory held (`O_PATH`), and any error refuses a socket given to a group. Test: `a_deep_store_is_found_below_and_what_cannot_be_looked_at_is_refused` (a 4080-byte store path; a symlink loop). |
+| R5 | **A second `Bridge::shutdown` could return before the socket closed.** | Minor | **Fixed.** The task stays behind an async lock until it is seen to end: a call that comes meanwhile waits, and one after returns at once. Test: `every_shutdown_returns_with_the_socket_closed`. |
+| R6 | Test URLs held password- and token-shaped text; a stored `cap_bytes` outside the socket's bounds was taken at start; the gate's manager path above was given from the wrong directory. | Minor | **Fixed.** The test values are made at run time. `Stored::load` refuses a cap outside 1 GiB to 1 PiB, and more relays or longer URLs than the socket takes. The path is `manager/check.sh`. |
+
+The note that a viewer built before the library's round 6 refuses a record with
+`files_unknown` is answered, not changed: no viewer that reads `published.json` has been
+released.

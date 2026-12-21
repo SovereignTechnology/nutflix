@@ -27,7 +27,7 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use nfx_proto::hashlist::HashList;
@@ -36,7 +36,7 @@ use serde_json::{Value, json};
 use str0m::change::SdpOffer;
 use str0m::{Candidate, Input, Rtc};
 use tokio::net::UdpSocket;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::p2pml::Command;
@@ -101,7 +101,8 @@ impl BridgeConfig {
 
 pub struct Bridge {
     control: mpsc::Sender<Control>,
-    /// The task that holds the socket; `None` once [`Bridge::shutdown`] has stopped it.
+    /// The task that holds the socket; `None` once [`Bridge::shutdown`] has seen it end. Held
+    /// by a shutdown while it waits for that, so one that comes meanwhile waits too.
     task: Mutex<Option<JoinHandle<()>>>,
     local: SocketAddr,
     public: SocketAddr,
@@ -109,12 +110,7 @@ pub struct Bridge {
 
 impl Drop for Bridge {
     fn drop(&mut self) {
-        if let Some(task) = self
-            .task
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-        {
+        if let Some(task) = self.task.get_mut().take() {
             task.abort();
         }
     }
@@ -187,19 +183,18 @@ impl Bridge {
 
     /// Stop the bridge: its connections are dropped, and its UDP socket is closed by the time
     /// this returns, so its address can be bound again at once (a node started again on a
-    /// fixed `bind`). Dropping a bridge stops it too, but closes the socket only some time
-    /// after. A bridge stopped serves nothing more.
+    /// fixed `bind`). So it is for every call: one made while another waits for the task
+    /// waits with it, and one made after returns at once. Dropping a bridge stops it too, but
+    /// closes the socket only some time after. A bridge stopped serves nothing more.
     pub async fn shutdown(&self) {
-        let task = self
-            .task
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(task) = task {
-            task.abort();
+        let mut task = self.task.lock().await;
+        if let Some(running) = task.as_mut() {
+            running.abort();
             // A task aborted has dropped what it held, its socket among it, once it is
-            // awaited.
-            let _ = task.await;
+            // awaited. Left in place until then: a call dropped meanwhile leaves it for the
+            // next one to wait for.
+            let _ = running.await;
+            *task = None;
         }
     }
 
@@ -216,14 +211,13 @@ impl Bridge {
         self.public
     }
 
-    /// Whether the bridge is still running (a panic in its task would end it).
+    /// Whether the bridge is still running (a panic in its task would end it). Not while
+    /// [`Bridge::shutdown`] stops it.
     #[must_use]
     pub fn is_running(&self) -> bool {
         self.task
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .is_some_and(|task| !task.is_finished())
+            .try_lock()
+            .is_ok_and(|task| task.as_ref().is_some_and(|task| !task.is_finished()))
     }
 
     /// Join the swarms of a verified hash list: one per rendition whose VOD playlist is in
@@ -996,6 +990,52 @@ mod tests {
         // Without one, browsers are told the bound address.
         let plain = Bridge::start(&tracker, store, bind).await.unwrap();
         assert_eq!(plain.public_addr(), plain.local_addr());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every `shutdown` returns with the socket closed: one that comes while another waits for
+    /// the task waits with it, one dropped part way leaves the wait to the next, and one after
+    /// returns at once. On this one-thread runtime the task aborted is dropped only once the
+    /// test yields, so a call that did not wait would find the address still taken.
+    #[tokio::test]
+    async fn every_shutdown_returns_with_the_socket_closed() {
+        let tracker = Arc::new(Tracker::new());
+        let dir = std::env::temp_dir().join(format!("nfx-bridge-stop-{}", std::process::id()));
+        let store: Arc<dyn ContentStore + Send + Sync> =
+            Arc::new(crate::store::FsStore::open(&dir).unwrap());
+        let free = |addr: SocketAddr| std::net::UdpSocket::bind(addr).is_ok();
+
+        let bridge = Bridge::start(&tracker, store.clone(), sa("127.0.0.1:0"))
+            .await
+            .unwrap();
+        let addr = bridge.local_addr();
+        assert!(bridge.is_running() && !free(addr));
+        let (first, second) = tokio::join!(
+            async {
+                bridge.shutdown().await;
+                free(addr)
+            },
+            async {
+                bridge.shutdown().await;
+                free(addr)
+            },
+        );
+        assert!(first && second, "{first} {second}");
+        assert!(!bridge.is_running());
+        bridge.shutdown().await;
+
+        // A call dropped while it waits: the next waits for the task in its place.
+        let bridge = Bridge::start(&tracker, store, sa("127.0.0.1:0"))
+            .await
+            .unwrap();
+        let addr = bridge.local_addr();
+        {
+            let dropped = std::pin::pin!(bridge.shutdown());
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(dropped.poll(&mut cx).is_pending());
+        }
+        bridge.shutdown().await;
+        assert!(free(addr));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -12,7 +12,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{Read as _, Write as _};
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -40,6 +40,9 @@ pub fn create(path: &Path) -> Result<Keys> {
 }
 
 fn write_key(mut file: File, keys: &Keys) -> Result<()> {
+    // The mode the file was made with is filtered by the umask (0400 leaves 0200, which its
+    // owner cannot read): set on the open file, 0600 holds whatever the umask.
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     file.write_all(keys.secret_key().to_secret_hex().as_bytes())?;
     file.write_all(b"\n")?;
     file.sync_all()?;
@@ -301,8 +304,6 @@ fn canonical(npub: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt as _;
-
     use super::*;
 
     fn scratch(name: &str) -> PathBuf {

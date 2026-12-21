@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use rustix::fs::{Mode, OFlags};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -99,11 +100,15 @@ impl Served {
         }
     }
 
-    /// Stop serving: wait at most [`DRAIN`] for the requests running, then cut them off (a
-    /// `publish` copying a package stops at its next file or mebibyte) and stop the node. An
-    /// error when the node had stopped for want of settings it could start on. The lock on
-    /// the control directory is let go of last.
+    /// Stop serving: from now on no `settings.set` starts a node or puts new settings in place
+    /// ([`Manager::stop`]); wait at most [`DRAIN`] for the requests running, then cut them off
+    /// (a `publish` copying a package stops at its next file or mebibyte) and stop the node,
+    /// once a `settings.set` still under way has ended ([`Manager::shutdown`]). When this
+    /// returns, the settings file and the node are as they stay. An error when the node had
+    /// stopped for want of settings it could start on. The lock on the control directory is
+    /// let go of last.
     pub async fn shutdown(mut self) -> Result<()> {
+        self.manager.stop();
         self.stop.send_replace(true);
         if tokio::time::timeout(DRAIN, &mut self.serving)
             .await
@@ -128,67 +133,90 @@ impl Served {
 /// the store or the key directory or in any directory above one of them: the group's members
 /// may pass through the socket's directory to any name in it they know, and on from there.
 /// Directories are told apart by device and inode, so no spelling of a path, symlink or `..`
-/// hides one.
+/// hides one. Whatever cannot be looked at is refused too: it could be one of them.
 fn apart(socket: &Options, keys: &Path, state: &Path, store: &Path) -> Result<()> {
     let Some(dir) = socket.path.parent() else {
         return Ok(());
     };
-    let Ok(here) = std::fs::metadata(dir) else {
-        // Not there yet: made by the bind, so none of these.
-        return Ok(());
+    let unknown = |what: &str, e: &std::io::Error| {
+        Error::Config(format!(
+            "--control {}: cannot tell whether the socket's directory is apart from {what}: {e}",
+            socket.path.display()
+        ))
     };
-    let here = (here.dev(), here.ino());
-    if std::fs::metadata(keys).is_ok_and(|m| (m.dev(), m.ino()) == here) {
+    let here = match std::fs::metadata(dir) {
+        Ok(here) => (here.dev(), here.ino()),
+        // Not there yet: made by the bind, so none of these.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(unknown("the node's directories", &e)),
+    };
+    let key_dir = std::fs::metadata(keys).map_err(|e| unknown("the key directory", &e))?;
+    if (key_dir.dev(), key_dir.ino()) == here {
         return Err(Error::Config(format!(
             "--control {}: the socket's directory is the key directory; give it one of its own",
             socket.path.display()
         )));
     }
-    if socket.group.is_some() && [state, store, keys].iter().any(|p| is_or_above(here, p)) {
-        return Err(Error::Config(format!(
-            "--control {}: a socket given to a group must not be in the node's state \
-             directory, its store or its key directory, nor in a directory above one of them; \
-             give it one of its own",
-            socket.path.display()
-        )));
+    if socket.group.is_none() {
+        return Ok(());
+    }
+    for (what, path) in [
+        ("the state directory", state),
+        ("the store", store),
+        ("the key directory", keys),
+    ] {
+        if is_or_above(here, path).map_err(|e| unknown(what, &e))? {
+            return Err(Error::Config(format!(
+                "--control {}: a socket given to a group must not be in the node's state \
+                 directory, its store or its key directory, nor in a directory above one of \
+                 them; give it one of its own",
+                socket.path.display()
+            )));
+        }
     }
     Ok(())
 }
 
+/// The most directories [`is_or_above`] walks up: past it, an error.
+const MAX_DEPTH: usize = 4096;
+
 /// Whether the directory `dir` (its device and inode) is `path` or a directory above it, as
 /// the file system has them: up through `..`, past any symlink on the way. A `path` that is
-/// not there yet is looked at from the nearest directory above it that is.
-fn is_or_above(dir: (u64, u64), path: &Path) -> bool {
+/// not there yet is looked at from the nearest directory above it that is. Each step opens
+/// `..` of the directory held, never a longer path, so no depth makes a name too long. An
+/// error when a directory on the way cannot be opened or looked at: then it may be `dir`.
+fn is_or_above(dir: (u64, u64), path: &Path) -> std::io::Result<bool> {
     let mut at = if path.is_absolute() {
         path.to_path_buf()
     } else {
-        match std::env::current_dir() {
-            Ok(cwd) => cwd.join(path),
-            Err(_) => return false,
+        std::env::current_dir()?.join(path)
+    };
+    // O_PATH: a directory is held, and nothing in it read, whatever its mode.
+    let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let mut held = loop {
+        match rustix::fs::open(&at, flags, Mode::empty()) {
+            Ok(fd) => break File::from(fd),
+            Err(e) if e == rustix::io::Errno::NOENT && at.pop() => {}
+            Err(e) => return Err(e.into()),
         }
     };
-    let mut meta = loop {
-        match std::fs::metadata(&at) {
-            Ok(meta) => break meta,
-            Err(_) if at.pop() => {}
-            Err(_) => return false,
+    let id = |f: &File| f.metadata().map(|m| (m.dev(), m.ino()));
+    let mut here = id(&held)?;
+    for _ in 0..MAX_DEPTH {
+        if here == dir {
+            return Ok(true);
         }
-    };
-    // A path is at most 4096 bytes, so this is never reached before the root.
-    for _ in 0..4096 {
-        let id = (meta.dev(), meta.ino());
-        if id == dir {
-            return true;
+        let up = File::from(rustix::fs::openat(&held, "..", flags, Mode::empty())?);
+        let above = id(&up)?;
+        // The root is its own parent.
+        if above == here {
+            return Ok(false);
         }
-        at.push("..");
-        match std::fs::metadata(&at) {
-            // The root is its own parent.
-            Ok(up) if (up.dev(), up.ino()) == id => return false,
-            Ok(up) => meta = up,
-            Err(_) => return false,
-        }
+        (held, here) = (up, above);
     }
-    false
+    Err(std::io::Error::other(format!(
+        "more than {MAX_DEPTH} directories deep"
+    )))
 }
 
 /// The gid `group` names: a number as it is, or a name looked up in `/etc/group`. A group
@@ -273,12 +301,80 @@ mod tests {
         // A path not there yet is looked at from the nearest directory above it.
         let later = d.join("media").join("later").join("store");
         let media = std::fs::metadata(d.join("media")).unwrap();
-        assert!(is_or_above((media.dev(), media.ino()), &later));
-        assert!(!is_or_above((media.dev(), media.ino()), &keys));
+        assert!(is_or_above((media.dev(), media.ino()), &later).unwrap());
+        assert!(!is_or_above((media.dev(), media.ino()), &keys).unwrap());
         // A directory of its own, there or not yet.
         apart(&d.join("run").join("c.sock"), Some(0)).unwrap();
         std::fs::create_dir_all(d.join("run")).unwrap();
         apart(&d.join("run").join("c.sock"), Some(0)).unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A store far below the socket's directory is found below it however long its path:
+    /// each step up opens `..` of the directory held, and no path grows on the way. What
+    /// cannot be looked at is refused with a group, never taken for apart.
+    #[test]
+    fn a_deep_store_is_found_below_and_what_cannot_be_looked_at_is_refused() {
+        let d = std::env::temp_dir().join(format!("nutflixd-apart-deep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let (state, keys) = (d.join("state"), d.join("state").join(KEYS_DIR));
+        std::fs::create_dir_all(&keys).unwrap();
+        // A store path of 4080 bytes, under PATH_MAX: `/..` added to it at each step up would
+        // pass PATH_MAX long before the top.
+        let want = 4080;
+        let mut deep = d.join("media");
+        while deep.as_os_str().len() + 201 + "/store".len() <= want {
+            deep.push("x".repeat(200));
+        }
+        let rest = want.saturating_sub(deep.as_os_str().len() + "/store".len() + 1);
+        if rest > 0 {
+            deep.push("y".repeat(rest));
+        }
+        let store = deep.join("store");
+        assert!(
+            store.as_os_str().len() > want - 8,
+            "{}",
+            store.as_os_str().len()
+        );
+        std::fs::create_dir_all(&store).unwrap();
+        let socket = |path: &Path, group: Option<u32>| Options {
+            path: path.to_path_buf(),
+            allow_uids: vec![],
+            group,
+            allow_shutdown: false,
+        };
+        let e = apart(
+            &socket(&d.join("media").join("c.sock"), Some(0)),
+            &keys,
+            &state,
+            &store,
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("above one of them"), "{e}");
+        // A symlink loop on the way to the store: it cannot be looked at, so with a group the
+        // socket is refused, and without one nothing above is looked at.
+        std::os::unix::fs::symlink(d.join("loop"), d.join("loop")).unwrap();
+        let looped = d.join("loop").join("store");
+        let run = d.join("run");
+        std::fs::create_dir_all(&run).unwrap();
+        let e = apart(
+            &socket(&run.join("c.sock"), Some(0)),
+            &keys,
+            &state,
+            &looped,
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("cannot tell"), "{e}");
+        apart(&socket(&run.join("c.sock"), None), &keys, &state, &looped).unwrap();
+        // Nor is a socket directory that cannot be looked at taken for one not there yet.
+        let e = apart(
+            &socket(&d.join("loop").join("c.sock"), None),
+            &keys,
+            &state,
+            &store,
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("cannot tell"), "{e}");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

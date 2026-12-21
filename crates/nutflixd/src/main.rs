@@ -202,11 +202,12 @@
 //!
 //! `--control <path>` opens the control socket at that absolute path (`docs/nfx/control.md`):
 //! a local program, such as `nutflix-manager`, reads the node's library and changes it, sets
-//! its relays, cap and sharing (kept in `<state>/settings.json`; `--relay` and `--iroh-relay`
-//! fix theirs, and a relay set over the socket is reached at public addresses only), and
-//! publishes with the creator keys in `<state>/creator-keys/`. The socket is the node's user's
-//! alone; `--control-allow-uid` lets another uid in, which also needs `--control-group`, a
-//! group (name or gid) that user is in; `--control-allow-shutdown` lets a client stop the node.
+//! its relays, cap and sharing (kept in `<state>/node-settings.json`; `--relay` and
+//! `--iroh-relay` fix theirs, and a relay set over the socket is reached at public addresses
+//! only), and publishes with the creator keys in `<state>/creator-keys/`. The socket is the
+//! node's user's alone; `--control-allow-uid` lets another uid in, which also needs
+//! `--control-group`, a group (name or gid) that user is in; `--control-allow-shutdown` lets a
+//! client stop the node.
 //! The library's videos (`<state>/kept.json`) are fetched and seeded beside any `--seed`.
 //!
 //! `run` makes itself non-dumpable at start: no core file, and no other process of its user

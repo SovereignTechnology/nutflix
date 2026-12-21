@@ -41,15 +41,17 @@ reserved, not built. Security reviews: `reviews/2026-12-18-control-transport.md`
   (`<state>/creator-keys/`). With `--control-group` it also refuses one that is its state
   directory, its store or its key directory, or any directory above one of them: the
   group's members may pass through it to any name in it they know, and on from there.
-  Directories are compared by device and inode, walking up through `..`, so no spelling of
-  the path, symlink or `..` hides one. The store is made before this check if it is not
-  there yet.
+  Directories are compared by device and inode, walking up through `..` one directory at a
+  time, so no spelling of the path, symlink, `..` or depth hides one. A directory on the way
+  that cannot be opened or looked at is refused too: it could be one of them. The store is
+  made before this check if it is not there yet.
 - The node's state directory (`--state`, or `<store>/.nutflixd`) is its user's alone. With
   `--control` the node makes it mode 0700 if it is not there, and refuses to start when it
   is a symlink, belongs to another user, or grants anything to group or other: `chmod 700`
-  it. It writes `settings.json`, `kept.json` and `published.json` there mode 0600 whatever
-  its umask. `nutflixd run` without `--control` neither checks the directory nor writes
-  these files, so a seeder that runs without the socket is unchanged.
+  it. It writes `node-settings.json`, `kept.json` and `published.json` there mode 0600
+  whatever its umask: the mode is set on the open file, which the umask does not change.
+  `nutflixd run` without `--control` neither checks the directory nor writes these files,
+  so a seeder that runs without the socket is unchanged.
 - The node checks the directory, then takes an exclusive lock on `control.lock` in it. The
   lock file is mode 0600 whatever the node's umask, so the next start can open it. A start
   killed between making the file and setting its mode (under a umask such as 0200) leaves
@@ -332,10 +334,14 @@ start reads the old settings too. A node that does not start on the old settings
 stops, with an error. Until the restart is done other methods answer `unavailable`.
 
 - The settings file always holds settings a node started on. A node stopped or killed in
-  the middle of a restart leaves the old file, and at most a temporary file beside it
-  (`.settings.json.tmp-…`) that no start reads; its next start runs on the old settings.
-  A node that started on the new settings but cannot put the file in place goes back to
-  the old ones, as when they do not start.
+  the middle of a restart, before the new file is in place, leaves the old file; its next
+  start runs on the old settings. A kill leaves at most a temporary file beside it
+  (`.node-settings.json.tmp-…`) that no start reads. A node that started on the new settings but cannot put the file in place
+  goes back to the old ones, as when they do not start.
+- A stop is final (§4.10). From the moment the node stops, a restart under way starts no
+  node and puts no file in place: it answers `unavailable` and removes its temporary file.
+  One that is already putting its file in place finishes that first, and the node then
+  stops on the new settings. A `settings.set` after the stop answers `unavailable`.
 - A restart finds the old node's addresses free. Stopping the node closes everything it
   listens on: the origin, the embedded relay and tracker, the STUN responder, the WebRTC
   bridge and the mesh endpoint. The iroh socket closes only once nothing holds the old
@@ -345,9 +351,13 @@ stops, with an error. Until the restart is done other methods answer `unavailabl
   still taken, as above. A start that fails part way frees what it bound the same way
   before the old settings start again.
 
-- The settings file is `<state>/settings.json`. Without one: no relays, a cap of 20 GiB,
-  seeding on. A file the node cannot read as settings, or that holds a relay these rules
-  refuse, stops the node at start with an error that names the file and the setting.
+- The settings file is `<state>/node-settings.json`, the node's own. The desktop viewer
+  keeps its own `settings.json`, and may be started on the same directory (§4.7): its
+  fields mean other things, and its relays are not held to these rules, so neither program
+  reads the other's. Without one: no relays, a cap of 20 GiB, seeding on. A file the node
+  cannot read as settings, or that holds a value these rules refuse (a relay, more relays
+  than a list takes, a URL over 255 characters, a cap outside 1 GiB to 1 PiB), stops the
+  node at start with an error that names the file and the setting.
 - A change of `cap_bytes` alone is made without a restart: `{"restarted": false}`.
   Settings equal to those in force: `{"restarted": false}`, nothing written.
 - A restart waits for no change: while an `add`, `pause`, `resume`, `remove` or `publish`
@@ -484,7 +494,8 @@ paused. At its start (with relays set) it deletes every file in the store that n
 the list names, so the files of a published video removed without its files, which may be
 the only copy, are lost. The list carries no version an older build checks, so it cannot
 be made to refuse the file without changing its format. Run no older viewer on a library's
-directory.
+directory. The two share `kept.json` and `published.json` only: each keeps its settings in a
+file of its own (§4.5).
 
 ### 4.8 `remove` (destructive)
 
@@ -631,14 +642,17 @@ what a viewer added since stays; no lock spans the two processes.
 
 No parameters. The node answers `{}`, then shuts down as it does on SIGTERM. On any stop
 the node waits at most 10 s for the requests still running (a `publish` among them), then
-cuts them off; such a `publish` has no outcome. A `publish` still copying a package stops
-at its next file, or its next mebibyte of a large one, and the files it copied stay in
-the store: the record (§4.8) names them already, so a `remove` never deletes them, and a
-`publish` of the same package later finds them there. The process then waits at most 5 s
-more for such work before it exits, and holds the socket's lock until it does (§1).
-Allowed only
-on a node started with `--control-allow-shutdown` (a manager passes it to a node it
-starts itself); otherwise `denied`. A node run by a service manager is stopped there.
+cuts them off; such a `publish` has no outcome. A `settings.set` restart is cut off at
+once: from the moment the node stops it starts no node and puts no new settings in place
+(§4.5). The node waits for it to end before it stops its node, so once the node has
+stopped its settings file is the one the next start reads. A `publish` still copying a
+package stops at its next file, or its next mebibyte of a large one, and the files it
+copied stay in the store: the record (§4.8) names them already, so a `remove` never
+deletes them, and a `publish` of the same package later finds them there. The process then
+waits at most 5 s more for such work before it exits, and holds the socket's lock until it
+does (§1). Allowed only on a node started with `--control-allow-shutdown` (a manager
+passes it to a node it starts itself); otherwise `denied`. A node run by a service manager
+is stopped there.
 
 ## 5. Versions
 

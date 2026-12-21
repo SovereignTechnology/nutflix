@@ -698,7 +698,7 @@ async fn settings_the_node_would_not_start_on_are_undone() {
             "{url}"
         );
     }
-    let file = state.join("settings.json");
+    let file = state.join("node-settings.json");
     assert!(!file.exists(), "nothing written");
     // As it is: nothing to do.
     let same = SettingsPatch {
@@ -918,10 +918,10 @@ async fn the_cap_changes_without_a_restart_and_sharing_off_starts_nothing() {
 
     // Started again on the file, sharing off.
     let mut stored: Value =
-        serde_json::from_slice(&std::fs::read(state.join("settings.json")).unwrap()).unwrap();
+        serde_json::from_slice(&std::fs::read(state.join("node-settings.json")).unwrap()).unwrap();
     assert_eq!(stored["cap_bytes"], serde_json::json!(1u64 << 40));
     stored["seeding"] = Value::Bool(false);
-    std::fs::write(state.join("settings.json"), stored.to_string()).unwrap();
+    std::fs::write(state.join("node-settings.json"), stored.to_string()).unwrap();
     let served = Served::start(
         Config {
             keys: Some(Keys::generate()),
