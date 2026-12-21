@@ -79,12 +79,15 @@
   recorded the node lets go of it again. Each step renews the video's lifecycle, and a
   failed release is left in `unreleased` for a pause or a removal to finish.
 - **Settings are applied by a restart that cannot leave the node without settings.** The
-  new file is written, the daemon stopped and started on it; if that start fails, the old
-  file is written back and the daemon started on it. If that fails too, the node stops
+  new file is staged beside the old one, the daemon stopped and started on the new
+  settings, and the file put in place only then; if that start fails, the staged file is
+  dropped and the daemon started on the old settings. If that fails too, the node stops
   with an error (`broken`). A restart is not begun while a change runs (`busy`), and every
-  request that needs the daemon meanwhile answers `unavailable`.
+  request that needs the daemon meanwhile answers `unavailable`. (Independent review, M1
+  and L1.)
 - **Pinned settings stay pinned.** `--relay` and `--iroh-relay` fix theirs: `settings.set`
-  answers `pinned`, and `settings.get` reports the command line's values.
+  answers `pinned`, and `settings.get` reports the command line's values without user
+  info, query or fragment (independent review, I7).
 - **One `publish` at a time, each attempt once.** The running attempt and the last 16
   outcomes are held under one lock; a second `publish` while one runs, or one whose
   attempt has an outcome, is `conflict`. The outcome is recorded by a guard, so a
@@ -122,9 +125,9 @@
   `https://` only, no user info, query or fragment, no `?`, `#` or `@` anywhere, no
   whitespace, and a public address or a name other than `localhost` and `*.localhost`. A
   settings file that holds anything else stops the node at start.
-- **A relay's text reaches the client only as a `detail`.** The daemon's state strings may
-  quote a relay; `list` caps `detail` at 200 characters, and the client treats it as
-  hostile (§4.3).
+- **A relay's text never reaches the client.** The daemon's state strings may quote a
+  relay; `list` sends one of five fixed `detail` texts instead, and the client still treats
+  `detail` as hostile (§4.3; independent review, L5).
 - **A slow relay holds what it holds.** An `add` waits at most 60 s, a `lookup` 10 s; a
   slow `publish` holds the daemon for its length (the library's lock only while it records
   and keeps), and a stop cuts it off after 10 s (`run::DRAIN`), so the server's drain is
@@ -135,7 +138,7 @@
 - **Titles are capped and addresses parsed.** `list` takes titles through the library's
   `bounded` (200 characters) and lists only addresses that parse as video addresses;
   `lookup` titles are capped the same way and its manifests verified (NFX-02). `detail` is
-  capped at 200 characters. `hello`'s namespaces come from parsed addresses, at most 100.
+  one of five fixed texts. `hello`'s namespaces come from parsed addresses, at most 100.
 - **A page always fits a frame.** `page_at` stops a `list` page before `MAX_FRAME - 2048`
   bytes, with one video at least. Test: `a_page_always_fits_a_frame_and_a_list_past_its_limit_is_cut`
   encodes a page of the largest entries the limits allow.
@@ -144,7 +147,8 @@
 
 - **The package is opened once and read through its descriptor.** `package::inspect`
   refuses a path that is not absolute, opens it `O_DIRECTORY | O_NOFOLLOW`, and checks
-  that it belongs to the node's user and is not writable by group or other. Every later
+  that it and its `store` directory belong to the node's user and are not writable by
+  group or other (the `store` check: independent review, I2). Every later
   open is relative to that descriptor or the `store` directory's, never by path; the
   `store` directory `inspect` checked is held open for `import` to copy from.
 - **Every entry is checked before anything is read.** In the package and in its `store`,
@@ -156,9 +160,11 @@
 - **What is kept is what the hash list says.** The hash list is checked against the root
   and the video (`HashList::verify`), and a file over 256 MiB refused, before anything is
   recorded; each file is stored by `put_verified`, which hashes it, and a mismatch refuses
-  the package. Every file the import added is taken out again on any refusal after it
-  (`forget`), and on a failed signature or no relay. A full library is refused before
-  anything is recorded or copied.
+  the package. On any refusal after the copy began, and on a failed signature or no
+  relay, the files the import added are taken out again but those a kept video or a held
+  revision names (`Library::forget_added`; independent review, I3). A copy cut off by a
+  stop leaves them, recorded. A full library is refused before anything is recorded or
+  copied.
 - **Each refusal is `invalid`, field `package`.** Its reason goes to stderr only. Tests: a
   relative path, a missing directory, a symlinked `store`, a group-writable directory.
 
@@ -171,9 +177,12 @@
   without `--control`, a uid that is not a number, a group not in `/etc/group` and not a
   number, and a non-root uid allowed without a group are refused; the socket is never
   made. The socket's directory may not be the key directory, nor, with a group, the state
-  directory (follow-up 4).
+  directory, the store or the key directory or any directory above one of them (follow-up
+  4; independent review, L4). The state directory must be the user's alone (L3).
 - **A stop is bounded.** `Served::shutdown` stops the server, waits at most 10 s for the
-  requests running, aborts the rest, then stops the daemon.
+  requests running, cuts off a `publish` still copying and aborts the rest, then stops the
+  daemon; the process waits at most 5 s more for work off the runtime, and holds
+  `control.lock` until it exits (independent review, L2).
 
 ### Follow-ups from the transport's CodeRabbit round 4
 
@@ -191,19 +200,64 @@
    `chmod 600`; one that is not a regular file is refused. Test: the extended
    `a_lock_made_under_umask_0200_opens_again`.
 
+## Independent review (2026-12-20)
+
+A second reader reviewed the handler branch by reading the code; it ran nothing. It found
+one Medium, six Low and seven Info. Each was checked against the code before any change,
+and each held. The library's `53f2618` was merged in first (`a21aa2a`, no file changed);
+the fixes are in `05286ba`.
+
+| # | Finding | Severity | Resolution |
+|---|---|---|---|
+| M1 | **A `settings.set` restart could fail twice and stop the node.** The new daemon started right after the old one's `shutdown`, which never stopped the WebRTC bridge: its UDP socket closed only when the `Bridge` dropped, after every `Arc<Daemon>` was gone, and `main.rs` held one across each 2 s tick, a `lookup` up to 10 s. iroh's socket closes only then too. With a fixed `--bridge` or `--iroh-bind`, the start and the rollback both met `EADDRINUSE`, and the node stopped. | Medium | **Fixed.** `Bridge::shutdown` and `Mesh::shutdown` abort and await their task, so their sockets are closed when `Daemon::shutdown` returns (the origin, tracker, embedded relay and STUN tasks already were). The handler then waits, at most `RELEASE_WAIT` (15 s), until nothing holds the old daemon and every fixed address of the command line binds again (`Manager::settle`), and does the same after a failed start before the rollback. `main.rs` takes the daemon inside its tick only. Tests: `a_restart_binds_the_same_fixed_ports_again` (iroh, tracker, bridge, STUN and origin on fixed ports, the old daemon held a second into the restart); `settings_the_node_would_not_start_on_are_undone`, now on fixed ports with the embedded relay's. |
+| L1 | **The settings file took the new settings before they were known to start.** A crash, a kill or a drain cut-off between the save and the rollback's write left untried settings as the ones the next start reads. | Low | **Fixed.** `keep::stage` writes and syncs the new file beside the old; `Staged::commit` renames it into place only after the new daemon started, and a dropped one is removed. A failed start drops it; a failed rename sends the node back to the old settings. The file a start reads always holds settings a node started on (`control.md` §4.5). Tests: `a_restart_cut_off_before_its_node_started_leaves_the_old_settings` (the call dropped while the restart waits, then a new manager boots on the old file); the rollback test asserts the file was never written; `a_file_written_is_its_owner_s_alone_and_a_staged_one_waits_for_its_commit`. |
+| L2 | **A stop did not cut off a `publish` copying a package.** `run.rs` aborted only the server task; the copy runs in `spawn_blocking`, and the runtime's drop waited for all of it, while the socket was gone and `control.lock` released. | Low | **Fixed.** On the drain's timeout `Served::shutdown` calls `Manager::cut_off`; `package::import` looks at the flag before each file and every 1 MiB of one (`ImportError::Cut`) and leaves what it copied, which the record already names (`control.md` §4.10). `main` builds its runtime and shuts it down with a 5 s bound. `run --control` keeps a copy of the lock's descriptor in a static never dropped, so the lock is held until the process exits. Tests: `a_store_open_to_others_is_refused_and_a_cut_copy_takes_nothing`, `a_file_is_read_a_chunk_at_a_time_until_it_is_cut_off`. |
+| L3 | **`<state>` and its files took the umask** (0755, 0644). | Low | **Fixed.** `write_atomic` creates its file 0600, so `settings.json`, `kept.json` and `published.json` are (the desktop's files too). With `--control` the state directory is made 0700, and one that is a symlink, another user's, or open to group or other is refused with `chmod 700` (`private::dir`), as the control directory is. Chosen over a warning: nothing but the user has a reason to read the keys, library and record there. `run` without `--control` neither checks nor writes there, so live seeders are unchanged. Tests: the publish test reads 0700 and 0600; `the_state_is_the_user_s_alone_and_a_pinned_relay_echoes_no_token`; the binary test refuses `--state` 0755 before it serves. |
+| L4 | **`apart` refused only the same directory.** With `--control-group`, a socket directory above the state directory, the store or the key directory was accepted, and opening it 0710 let the group pass through toward them. | Low | **Fixed.** With a group, a socket directory that is, or is above, any of the three is refused, compared by device and inode while walking up `..`; the store is made before the check, so a socket directory not there yet is above none. Test: `the_socket_has_a_directory_of_its_own` (parents, a `..` spelling, a symlink, the store itself, a path not made yet). |
+| L5 | **`list` sent the daemon's error text as `detail`.** `Unannounced`, `AwaitingRelay` and `Failed` carried `e.to_string()`, cut at 200 characters. | Low | **Fixed.** `proto::detail` holds the five texts a node sends, one per cause, listed in `control.md` §4.3; the cause stays on stderr. Test: `a_detail_is_one_of_the_fixed_texts_and_never_the_cause`. |
+| L6 | **Blocking I/O on the runtime, some under the library's std mutex.** `record_published` serialised and synced the record under it; `keep_published` read the store on a runtime thread; the settings were saved on one. | Low | **Fixed** for those three. `record_published` copies the record under a short lock, writes it in `spawn_blocking`, and installs it after; `keep_published` reads the store in `spawn_blocking` and saves through `Library::commit_off` (change a copy, save it off the runtime, install it); settings are saved, staged and committed in `spawn_blocking`. All hold the library's change lock throughout, so the record's order and "recorded before copied" stand. **Follow-up:** `add`, `pause`, `resume` and `remove` still save `kept.json` under the std lock on the runtime (`Library::commit`, the library branch's code, #171). |
+| I1 | A `publish` log line gave the full address; a 63-character video id could be an nsec. | Info | **Fixed.** It logs the short form the server logs (`server::address`): ` <namespace>:<video-id>`, or nothing when either part could hold a key. |
+| I2 | `inspect` checked the package directory's owner and mode, not its `store`'s. | Info | **Fixed.** The same checks on `store`. Tests: the unit test above (0775 and 0757 refused) and the publish test (a `store` 0775 is `invalid`). |
+| I3 | **A failed `publish` could delete a file a kept video counts on.** `added` came from `has()` before the write; a fetch storing the same file in between, then a relay failure, and `forget` deleted it. | Info | **Fixed.** `import` no longer takes anything out; it returns what it added. `Library::forget_added`, under the change lock and off the runtime, removes only those no kept video's hash list and no revision the node holds names, and removes nothing while one of those hash lists is not in the store. Test: `a_failed_publish_takes_out_only_what_no_kept_video_names`. Left: a fetch the command line started whose manifest is not resolved yet is not counted. |
+| I4 | The list cursor's tag is a truncated keyed hash. | Info | **Accepted.** As H8: a forged cursor only moves a client within its own list. |
+| I5 | `Config::public_relays` defaults to unchecked. | Info | **Follow-up.** Inverting the default changes the desktop crate's `Config`; the handler sets it for every relay set over the socket, the one untrusted source today. |
+| I6 | The iroh relay check uses the system resolver, not iroh's. | Info | **Accepted**, as H5: iroh resolves the name itself and takes no resolver; the check at set and at each start is what can be done from outside. |
+| I7 | `settings.get` echoed pinned command-line relays verbatim, user info and query included. | Info | **Fixed.** `settings::shown` reports them without user info, query or fragment, and leaves out one that is not a URL; one with none of them is reported as given. Tests: `a_relay_from_the_command_line_is_shown_without_what_may_carry_a_token`, `the_state_is_the_user_s_alone_and_a_pinned_relay_echoes_no_token`. |
+| — | The daemon dials the direct addresses beacons carry (outside this diff). | — | **Follow-up**, unchanged here: it is the daemon's behaviour for every node, with or without `--control`, and predates the socket. |
+
+The test gaps the review named, as given to this round:
+
+| Gap | Closed by |
+|---|---|
+| A restart with fixed ports | `a_restart_binds_the_same_fixed_ports_again`; the rollback test on fixed ports |
+| A crash between the save and the start | `a_restart_cut_off_before_its_node_started_leaves_the_old_settings` (the call dropped mid-restart; a kill leaves at most an unread temporary file) |
+| Cancelling an import | `a_store_open_to_others_is_refused_and_a_cut_copy_takes_nothing`, `a_file_is_read_a_chunk_at_a_time_until_it_is_cut_off`. Open: a stop during a real copy, end to end (it needs a copy that outlasts the 10 s drain). |
+| `store/` mode refused | the package unit test; the publish test over the socket |
+| State directory 0700, files 0600 | the keep, handler and publish tests; the binary test's refusal |
+| `apart` refusing an ancestor | `the_socket_has_a_directory_of_its_own` |
+| Fixed detail texts | `a_detail_is_one_of_the_fixed_texts_and_never_the_cause` |
+| `forget` sparing a kept file | `a_failed_publish_takes_out_only_what_no_kept_video_names` |
+| A pinned relay echoed without user info | the settings and handler tests of I7 |
+
 ## Checks
 
-These ran in a disposable VM on the working tree, from `crates/`, as one gate: RESULT PASS.
+These ran in a disposable VM on `05286ba` (the independent review's fixes), from `crates/`,
+as one gate: RESULT PASS.
 
 - `cargo fmt --all --check`: clean.
 - `cargo clippy -p nutflixd -p nfx-node --all-targets --locked -- -D warnings`: clean.
-- `cargo test --locked -p nutflixd --lib`: 146 passed, 0 failed.
+- `cargo test --locked -p nutflixd --lib`: 158 passed, 0 failed.
 - `cargo test --locked -p nutflixd --test daemon`: 42 passed, 0 failed.
-- `cargo test --locked -p nutflixd --test control` (new): 6 passed, 0 failed.
+- `cargo test --locked -p nutflixd --test control` (new): 7 passed, 0 failed.
 - `cargo test --locked -p nfx-node --lib relay_class`: 9 passed, 0 failed.
-- `cargo test --locked -p nfx-node --test lookup_answer`: 3 passed, 0 failed.
+- `cargo test --locked -p nfx-node --test lookup_answer --test nostr_relays --test scoped_relay`:
+  3, 5 and 7 passed, 0 failed.
 - `cargo test --locked -p nfx-proto --test vectors`: 33 passed, 0 failed.
-- `crates/manager/check.sh --no-deny`: fmt, both clippy runs and 104 tests passed.
+- `crates/manager/check.sh --no-deny`: fmt, both clippy runs and 104 tests (84 and 20)
+  passed.
+- The desktop crate (`crates/desktop`, which uses `keep::write_atomic` and
+  `Daemon::shutdown`), in its own VM: `cargo fmt --check`, `cargo clippy --locked
+  --all-targets -- -D warnings` clean, `cargo test --locked` 12 passed.
 
 The VMs run the tests as root. The lock test runs itself again as an unprivileged user
 when it is root, so the modes root opens anyway (0200, none at all) are tested too; a
