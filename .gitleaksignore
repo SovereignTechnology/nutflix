@@ -1,0 +1,8 @@
+# Historical git-only gitleaks hits (repo-scan 2026-12, R-15): example values in copies of the public
+# NIP-44, NIP-60, NUT-00 and NUT-03 specs, vendored in 6e72900 and since removed from the tree.
+6e72900c636665af30d00702f37a878939b16ff9:docs/vendor/NIP-44.md:generic-api-key:311
+6e72900c636665af30d00702f37a878939b16ff9:docs/vendor/NIP-44.md:generic-api-key:339
+6e72900c636665af30d00702f37a878939b16ff9:docs/vendor/NIP-60.md:generic-api-key:59
+6e72900c636665af30d00702f37a878939b16ff9:docs/vendor/NUT-00.md:generic-api-key:210
+6e72900c636665af30d00702f37a878939b16ff9:docs/vendor/NUT-00.md:generic-api-key:216
+6e72900c636665af30d00702f37a878939b16ff9:docs/vendor/NUT-03.md:generic-api-key:50
