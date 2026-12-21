@@ -4066,7 +4066,18 @@ async fn an_added_video_is_fetched_seeded_paused_resumed_and_removed() {
     assert!(matches!(again, LibraryError::Conflict(_)), "{again}");
     until_state(&viewer, &a, &VideoState::Seeding).await;
     assert!(is_whole(&store, &root), "fetched whole");
-    let listing = library.list(&viewer);
+    // A count the add took stands for up to `HELD_REFRESH`: a list shows it whole by then.
+    let listing = tokio::time::timeout(WAIT, async {
+        loop {
+            let listing = library.list(&viewer);
+            if listing.videos[0].held == size {
+                break listing;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .expect("a list shows it whole");
     let v = &listing.videos[0];
     assert_eq!(
         (v.held, v.size, v.state.clone(), v.paused),
@@ -4144,15 +4155,16 @@ async fn an_added_video_is_fetched_seeded_paused_resumed_and_removed() {
     std::fs::remove_file(&stuck).unwrap();
     std::fs::create_dir(&stuck).unwrap();
     std::fs::write(stuck.join("in"), b"").unwrap();
+    let list_bytes = std::fs::metadata(store.dir().join(&root)).unwrap().len();
     let cut = library.remove(&viewer, &a, true).await.unwrap_err();
     assert!(matches!(cut, LibraryError::Io(_)), "{cut}");
     assert!(!viewer.state().contains_key(&a), "stopped");
+    // Every file but the stuck one went, its playlists too: the hash list is left, and counted.
     let v = &library.list(&viewer).videos[0];
-    assert!(v.paused && v.held < size, "{v:?}");
+    assert!(v.paused && v.held == list_bytes, "{v:?}");
     assert!(Kept::load(&path).unwrap().get(&a).unwrap().paused);
     // Removed again, the rest goes: what it reports is what went, the hash list.
     std::fs::remove_dir_all(&stuck).unwrap();
-    let list_bytes = std::fs::metadata(store.dir().join(&root)).unwrap().len();
     assert_eq!(library.remove(&viewer, &a, true).await.unwrap(), list_bytes);
     assert!(
         !store.has(&root) && !is_whole(&store, &root),

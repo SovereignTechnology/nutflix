@@ -139,7 +139,9 @@ pub struct Config {
     /// Per video (the `a` tag of a `seed`, `fetch` or `pull` item), the only renditions this
     /// node holds of it, by hash-list id (`--seed <a>#720p`). A video not named holds every
     /// rendition. Checked against the video's hash list once it is known; a list naming
-    /// every rendition is the same as none.
+    /// every rendition is the same as none. One whose video is bound to a revision too
+    /// ([`Config::revisions`]) lasts as long as that binding: a release of that revision ends
+    /// both.
     pub renditions: BTreeMap<String, Vec<String>>,
     /// Serve the origin here (HTTP; TLS belongs in front).
     pub origin: Option<SocketAddr>,
@@ -167,8 +169,9 @@ pub struct Config {
     /// the revision it decided to keep (NFX-18): when the creator's current manifest has
     /// another root, nothing of it is fetched, seeded or served, and the video's state says
     /// so. A video not named holds whatever revision is current. A binding lasts until that
-    /// revision is released ([`Daemon::release`]): the item it bound is over then, and a later
-    /// [`Daemon::add`] or [`Daemon::seed`] of the video is a new decision.
+    /// revision is released ([`Daemon::release`]), and the video's [`Config::renditions`] with
+    /// it: the item it bound is over then, and a later [`Daemon::add`] or [`Daemon::seed`] of the
+    /// video, or a watch of it, is a new decision.
     pub revisions: BTreeMap<String, String>,
     /// Never ask the local gateway to open a port (see `NodeConfig::no_portmapper`).
     pub no_portmapper: bool,
@@ -438,6 +441,10 @@ struct Life {
     /// How many watches, adds and seeds are under way in it, each held by an [`UnderWay`]: a
     /// failed add or seed does not end a life another of them uses ([`Daemon::abandon`]).
     under_way: u32,
+    /// The add or seed that began it failed while another watch, add or seed was under way in
+    /// it, and left ending it to them: the last add or seed in it to fail ends it, if it holds
+    /// nothing by then ([`Daemon::abandon`]).
+    abandoned: bool,
 }
 
 /// A kept video's job.
@@ -463,6 +470,7 @@ impl Lives {
                 watched: None,
                 kept: None,
                 under_way: 0,
+                abandoned: false,
             }
         });
         Some(life.generation)
@@ -785,8 +793,9 @@ struct Shared {
     /// what its deletion withdraws. The renditions the bridge joined for a revision are its
     /// `webrtc` beacon endpoint's.
     web: WebSwarms,
-    /// The only renditions held, by `a` tag ([`Config::renditions`]).
-    renditions: BTreeMap<String, Vec<String>>,
+    /// The only renditions held, by `a` tag ([`Config::renditions`]), until a release of the
+    /// revision the video is bound to ([`Shared::revisions`]) ends that binding.
+    renditions: Mutex<BTreeMap<String, Vec<String>>>,
     /// The only revision held, by `a` tag ([`Config::revisions`]), until a release of it
     /// ([`Daemon::release`]).
     revisions: Mutex<BTreeMap<String, String>>,
@@ -1456,8 +1465,13 @@ impl Shared {
         manifest: &Verified<Manifest>,
         pull: bool,
     ) -> Result<Option<Vec<String>>> {
-        self.held_of(a, manifest, self.renditions.get(a).map(Vec::as_slice), pull)
-            .await
+        let ids = self
+            .renditions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(a)
+            .cloned();
+        self.held_of(a, manifest, ids.as_deref(), pull).await
     }
 
     /// [`Shared::held`], of the renditions `ids` (every one when `None`) rather than those
@@ -2316,7 +2330,7 @@ impl Daemon {
             tracker_public_url: cfg.tracker_public_url.clone(),
             stun_public,
             web: WebSwarms::default(),
-            renditions: cfg.renditions.clone(),
+            renditions: Mutex::new(cfg.renditions.clone()),
             revisions: Mutex::new(cfg.revisions.clone()),
             lookup: lookup.clone(),
             share,
@@ -3045,8 +3059,9 @@ impl Daemon {
     /// a current revision of `a`, [`StartError::Unavailable`] when no seeder served its hash list
     /// in time, or the time ran out first. A video this node keeps already (an earlier add, a
     /// `seed` or `fetch` item, or a watch it kept) is [`StartError::Kept`]. When nothing is
-    /// started, what this began is let go of, unless another watch, add or seed is under way in
-    /// it; what of that is not done by the deadline goes on in a task of the daemon's. When
+    /// started, what this began is let go of; while another watch, add or seed is under way in
+    /// it, the last add or seed in it to fail lets go of it. What of that is not done by the
+    /// deadline goes on in a task of the daemon's. When
     /// `admit` said yes and the video was then released or shutdown began, the error says so
     /// ([`StartError::Released`], [`StartError::ShuttingDown`]), and nothing of it runs.
     /// [`Daemon::release`] stops it, as any kept video.
@@ -3064,8 +3079,8 @@ impl Daemon {
         let (generation, began, under_way) = self.begin_keeping(a)?;
         let added = self.add_in(a, &video, generation, deadline, admit).await;
         drop(under_way);
-        if added.is_err() && began {
-            self.abandon(a, generation, Some(deadline)).await;
+        if added.is_err() {
+            self.abandon(a, generation, began, Some(deadline)).await;
         }
         added
     }
@@ -3086,19 +3101,34 @@ impl Daemon {
         if !learning.map_err(|e| StartError::Unavailable(e.to_string()))? {
             return Err(self.why_ended());
         }
+        // Both of its reads (the manifests, then their deletions) within the deadline.
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let manifest = self.manifest(a, left).await?;
+        let manifest = tokio::time::timeout_at(deadline, self.manifest(a, left))
+            .await
+            .map_err(|_| late())??;
         if self.shared.check_revision(a, &manifest).is_err() {
             return Err(StartError::Kept);
         }
         // Recorded as a resolve records what it found: the revision this address holds, which
-        // the release that ends this life lets go of.
-        self.shared
-            .manifests
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(a.to_owned(), manifest.clone());
-        self.shared.resolved(a);
+        // the release that ends this life lets go of. Only while this life goes on, under the
+        // lock a release ends it under: one a release ended meanwhile writes nothing into the
+        // address's next life, nor its state.
+        {
+            let mut lives = self.lives.lock().unwrap_or_else(PoisonError::into_inner);
+            if lives.current(a, generation).is_none() {
+                return Err(if lives.closed {
+                    StartError::ShuttingDown
+                } else {
+                    StartError::Released
+                });
+            }
+            self.shared
+                .manifests
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(a.to_owned(), manifest.clone());
+            self.shared.resolved(a);
+        }
         let size = self.meta(&manifest, deadline).await?;
         // A watch's admission holds this lock for as long as its own deadline allows.
         let _letting_go = tokio::time::timeout_at(deadline, self.letting_go.lock())
@@ -3222,8 +3252,8 @@ impl Daemon {
         };
         let seeded = self.seed_in(a, &video, root, renditions, generation).await;
         drop(under_way);
-        if seeded.is_err() && began {
-            self.abandon(a, generation, None).await;
+        if seeded.is_err() {
+            self.abandon(a, generation, began, None).await;
         }
         seeded
     }
@@ -3406,7 +3436,9 @@ impl Daemon {
     /// The work goes on in a task of its own though the caller gives up waiting, and shutdown
     /// stops it. An error when the tags could not be dropped: calling again retries, and so
     /// does the next release of `a`. Releasing a video this node never had is harmless. A
-    /// [`Config::revisions`] binding of `a` to `root` ends here too: what it bound is stopped.
+    /// [`Config::revisions`] binding of `a` to `root` ends here too, and the
+    /// [`Config::renditions`] of `a` with it: what they bound is stopped. Renditions with no
+    /// binding of `a` to `root` (none, or one to another revision) stay.
     pub async fn release(&self, a: &str, root: &str) -> Result<()> {
         {
             let mut lives = self.lives.lock().unwrap_or_else(PoisonError::into_inner);
@@ -3418,6 +3450,12 @@ impl Daemon {
                     .unwrap_or_else(PoisonError::into_inner);
                 if pins.get(a).is_some_and(|r| r == root) {
                     pins.remove(a);
+                    // The renditions bound with it end with it: a later watch holds every one.
+                    self.shared
+                        .renditions
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .remove(a);
                 }
             }
             let mut leaving = Leaving {
@@ -3506,18 +3544,36 @@ impl Daemon {
         .then_some(finished)
     }
 
-    /// End `a`'s life `generation` if it holds nothing (no kept job, no watch of it played)
-    /// and nothing else is under way in it (a watch that joined it): what [`Daemon::add`] or
-    /// [`Daemon::seed`] began and could not start. It is let go of as a release lets go of a
-    /// life it ends: its beacon watch and swarm learner stop, and its seeders, resolved
-    /// manifest and state are forgotten. A life that holds or does something by then, or one
-    /// that has ended already, is left as it is. Waited for until `deadline`, when there is
-    /// one: what is left then goes on in a task of the daemon's ([`Daemon::finish_leaving`]).
-    async fn abandon(&self, a: &str, generation: u64, deadline: Option<tokio::time::Instant>) {
+    /// An add or a seed in `a`'s life `generation` failed, and is no longer under way in it:
+    /// what [`Daemon::add`] or [`Daemon::seed`] began and could not start ends, if it holds
+    /// nothing (no kept job, no watch of it played) and nothing else is under way in it. The
+    /// add or seed that `began` the life ends it; one that finds another watch, add or seed
+    /// still under way leaves ending it to them ([`Life::abandoned`]), and the last add or seed
+    /// in it to fail ends it then. A watch ends no life: one that was the last under way leaves
+    /// it as a failed watch leaves its own, to the next release. An ended life is let go of as a
+    /// release lets go of a life it ends: its beacon watch and swarm learner stop, and its
+    /// seeders, resolved manifest and state are forgotten. A life that holds something by
+    /// then, one this add or seed joined that nobody left to it (a watch's), or one that has
+    /// ended already, is left as it is. Waited for until `deadline`, when there is one: what is
+    /// left then goes on in a task of the daemon's ([`Daemon::finish_leaving`]).
+    async fn abandon(
+        &self,
+        a: &str,
+        generation: u64,
+        began: bool,
+        deadline: Option<tokio::time::Instant>,
+    ) {
         let ended = {
             let mut lives = self.lives.lock().unwrap_or_else(PoisonError::into_inner);
             let empty = lives.current(a, generation).is_some_and(|life| {
-                life.kept.is_none() && life.watched.is_none() && life.under_way == 0
+                let holds = life.kept.is_some() || life.watched.is_some();
+                if holds || !(began || life.abandoned) {
+                    return false;
+                }
+                if life.under_way > 0 {
+                    life.abandoned = true;
+                }
+                life.under_way == 0
             });
             if empty {
                 let mut leaving = Leaving::default();
@@ -4617,14 +4673,16 @@ mod tests {
     }
 
     /// A binding of a video to a revision ([`Config::revisions`]: what a library's entry pins at
-    /// a start) lasts until that revision is released. Until then an add of the creator's
-    /// current revision is refused; once a removal released it, the add is a new decision.
+    /// a start) lasts until that revision is released, and the renditions bound with it
+    /// ([`Config::renditions`]) as long. Until then an add of the creator's current revision is
+    /// refused; once a removal released it, the add is a new decision. A release of another
+    /// revision ends neither.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_released_revision_binds_no_later_add() {
         let s = Served::start_keyed("pinned", unix_now() - 40, Some(Keys::generate())).await;
         let _dir = Scratch(s.dir.clone());
-        // Bound to the first revision; its creator has published a newer one since, its hash
-        // list and playlists here.
+        // Bound to the first revision in one rendition; its creator has published a newer one
+        // since, its hash list and playlists here.
         let (a, old) = (s.m.a_tag(), s.m.root_hex());
         s.daemon
             .shared
@@ -4632,6 +4690,17 @@ mod tests {
             .lock()
             .unwrap()
             .insert(a.clone(), old.clone());
+        s.daemon
+            .shared
+            .renditions
+            .lock()
+            .unwrap()
+            .insert(a.clone(), vec!["720p".to_owned()]);
+        let both_bound = |what: &str| {
+            let revision = s.daemon.shared.revisions.lock().unwrap().contains_key(&a);
+            let renditions = s.daemon.shared.renditions.lock().unwrap().contains_key(&a);
+            assert_eq!((revision, renditions), (true, true), "{what}");
+        };
         let (event, newer, _) = with_init(&s, unix_now() - 30, false).await;
         s.relays.publish(&event).await.unwrap();
         let wait = Duration::from_secs(10);
@@ -4642,8 +4711,16 @@ mod tests {
         })
         .await;
 
+        both_bound("an add refused keeps both");
+        s.daemon.release(&a, &newer.root_hex()).await.unwrap();
+        both_bound("a release of another revision keeps both");
+
         s.daemon.release(&a, &old).await.unwrap();
         assert!(!s.daemon.shared.revisions.lock().unwrap().contains_key(&a));
+        assert!(
+            !s.daemon.shared.renditions.lock().unwrap().contains_key(&a),
+            "the renditions bound with it end with it"
+        );
         let added = s.daemon.add(&a, wait, |_, _| true).await.unwrap();
         assert_eq!(added.manifest.root_hex(), newer.root_hex());
         s.daemon.release(&a, &newer.root_hex()).await.unwrap();
@@ -4708,6 +4785,70 @@ mod tests {
                 .is_some_and(|l| l.watched.is_some() && l.under_way == 0)
         );
         s.daemon.release(&a, &root).await.unwrap();
+        s.relays.shutdown().await;
+        s.daemon.shutdown().await;
+    }
+
+    /// An add whose life a release ended while it resolved writes nothing of what it found into
+    /// the life the address began since: no manifest by which that life would hold its
+    /// revision, and no state.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_add_a_release_overtook_writes_nothing_into_the_next_life() {
+        let s = Served::start_keyed("add-overtaken", unix_now() - 40, Some(Keys::generate())).await;
+        let _dir = Scratch(s.dir.clone());
+        let a = s.m.a_tag();
+        let (_, video) = parse_a_tag(&a).unwrap();
+        let (old, began, under_way) = s.daemon.begin_keeping(&a).unwrap();
+        assert!(began);
+        drop(under_way);
+        // A release ends that life, and a watch begins the next, which learns the seeders.
+        end_life(&s.daemon, &a);
+        let (next, watching) = s.daemon.enter(&a).unwrap();
+        assert!(s.daemon.learn_sources(&a, &video, next).await.unwrap());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let added = s
+            .daemon
+            .add_in(&a, &video, old, deadline, |_, _| true)
+            .await;
+        assert!(matches!(added, Err(StartError::Released)), "{added:?}");
+        assert!(
+            !s.daemon.shared.manifests.lock().unwrap().contains_key(&a),
+            "no revision held for the next life"
+        );
+        assert_eq!(s.daemon.state().get(&a), Some(&VideoState::Resolving));
+        drop(watching);
+        s.relays.shutdown().await;
+        s.daemon.shutdown().await;
+    }
+
+    /// An add that began a life and failed while another add was under way in it leaves ending
+    /// that life to the other: the last of them to fail ends it, and what they began is let go
+    /// of.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_last_add_to_fail_ends_the_life_the_first_began() {
+        let s = Served::start_keyed("add-last", unix_now() - 40, Some(Keys::generate())).await;
+        let _dir = Scratch(s.dir.clone());
+        // A revision whose hash list and playlists are here: an add reaches the lock at once.
+        let (event, m, _) = with_init(&s, unix_now() - 30, false).await;
+        s.relays.publish(&event).await.unwrap();
+        let a = m.a_tag();
+        let life = || s.daemon.lives.lock().unwrap().videos.contains_key(&a);
+        // Both wait for the lock a release lets go under, past their deadlines.
+        let held = s.daemon.letting_go.clone().lock_owned().await;
+        let first = s.daemon.add(&a, Duration::from_secs(3), |_, _| true);
+        let second = async {
+            until("the first add began its life", life).await;
+            s.daemon.add(&a, Duration::from_secs(6), |_, _| true).await
+        };
+        let (first, second) = tokio::time::timeout(Duration::from_secs(60), async {
+            tokio::join!(first, second)
+        })
+        .await
+        .expect("both ended");
+        assert!(first.is_err() && second.is_err(), "{first:?} {second:?}");
+        assert!(!life(), "the last to fail ended it");
+        drop(held);
+        until("what they began let go of", || s.daemon.state().is_empty()).await;
         s.relays.shutdown().await;
         s.daemon.shutdown().await;
     }

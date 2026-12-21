@@ -18,6 +18,11 @@
 //! - **Lookup** ([`Library::lookup`]): one creator's current videos on a network, newest first,
 //!   a page at a time.
 //!
+//! A video the node's command line names (`seed`, `fetch` or `pull`) is the command line's
+//! ([`Library::configure`]): an add, a pause, a resume and a removal of it are refused
+//! ([`LibraryError::Pinned`]) and change nothing, so the library never stops a job the command
+//! line runs, nor deletes the files it serves.
+//!
 //! What starts a video (an add, a resume) is recorded in `kept.json` only once the node has
 //! taken it on, and when it cannot be recorded the node lets go of it again: a start that
 //! failed is never found recorded at the next start. What stops one (a pause, a removal) is
@@ -29,7 +34,8 @@
 //! publish code records it ([`Library::record_published`]); nothing takes anything out of it.
 //! A removal refuses to delete the files of a recorded address, or of a video whose reasons
 //! include `published`, and never deletes a file the record names, whatever video it is of.
-//! Removing an entry and adding it again does not lift that.
+//! A video kept for `published` is recorded there before it leaves `kept.json`. Removing an
+//! entry and adding it again does not lift that.
 //!
 //! One change runs at a time (add, pause, resume, remove, and a record of what was published),
 //! held across the daemon's work for it, so a slow add holds up a pause by as long as its
@@ -89,6 +95,10 @@ pub enum LibraryError {
     /// Its files are not deleted: this node published it.
     #[error("the files of a video this node published are not deleted")]
     Denied,
+    /// The node's command line names it (`seed`, `fetch` or `pull`): the node runs it as the
+    /// command line says, and the library changes nothing of it ([`Library::configure`]).
+    #[error("the node's command line names it")]
+    Pinned,
     /// Not now: no relay, no seeder in time, no key, or the node is shutting down.
     #[error("{0}")]
     Unavailable(String),
@@ -110,6 +120,7 @@ impl LibraryError {
             Self::Conflict(_) => ErrorCode::Conflict,
             Self::OverCap { .. } | Self::Full => ErrorCode::OverCap,
             Self::Denied => ErrorCode::Denied,
+            Self::Pinned => ErrorCode::Pinned,
             Self::Unavailable(_) => ErrorCode::Unavailable,
             Self::Io(_) | Self::Node(_) => ErrorCode::Internal,
         }
@@ -241,6 +252,9 @@ struct Inner {
     /// pause, or a removal, tries it again.
     unreleased: BTreeSet<String>,
     published: Published,
+    /// The videos the node's command line names (`seed`, `fetch` or `pull`), as the last
+    /// [`Library::configure`] found them: the command line's, which no change here touches.
+    commanded: BTreeSet<String>,
 }
 
 impl Inner {
@@ -250,6 +264,27 @@ impl Inner {
         self.epoch += 1;
         self.epochs.insert(a.to_owned(), self.epoch);
         self.held.remove(a);
+    }
+
+    /// `bytes` as what `a` holds now, in a lifecycle of its own ([`Inner::renew`]): a count a
+    /// list began before this and records after it is dropped, not taken over it.
+    fn counted(&mut self, a: &str, bytes: u64) {
+        self.renew(a);
+        self.held.insert(
+            a.to_owned(),
+            Held {
+                bytes,
+                at: Instant::now(),
+            },
+        );
+    }
+
+    /// An add, a pause, a resume or a removal of `a`, refused when the command line names it.
+    fn changeable(&self, a: &str) -> Result<(), LibraryError> {
+        if self.commanded.contains(a) {
+            return Err(LibraryError::Pinned);
+        }
+        Ok(())
     }
 
     /// Forget all that is known of `a` while the node runs: it left the library.
@@ -337,6 +372,7 @@ impl Library {
                 epoch: 0,
                 unreleased: BTreeSet::new(),
                 published,
+                commanded: BTreeSet::new(),
             }),
             ops: tokio::sync::Mutex::new(()),
         })
@@ -362,11 +398,10 @@ impl Library {
     /// in part, as a `fetch` item bound to its revision and renditions, which a video whole in
     /// the store seeds with no fetch. A video the command line names already (`seed`, `fetch`
     /// or `pull`) is left to it, and a node without a key, which cannot seed, gets none. Call it
-    /// before [`Daemon::start`].
+    /// before [`Daemon::start`], with `cfg` as the command line set it: the videos it names are
+    /// the command line's from then on, until the next call, and an add, a pause, a resume or
+    /// a removal of one is [`LibraryError::Pinned`]. A library never configured knows of none.
     pub fn configure(&self, cfg: &mut Config) {
-        if cfg.keys.is_none() {
-            return;
-        }
         let named: BTreeSet<String> = cfg
             .seed
             .iter()
@@ -374,7 +409,11 @@ impl Library {
             .chain(&cfg.pull)
             .cloned()
             .collect();
-        let inner = self.lock();
+        let mut inner = self.lock();
+        inner.commanded.clone_from(&named);
+        if cfg.keys.is_none() {
+            return;
+        }
         for v in inner.kept.videos() {
             if v.paused || v.partial || named.contains(&v.a) || parse_a_tag(&v.a).is_err() {
                 continue;
@@ -414,8 +453,10 @@ impl Library {
     /// node lets go of it again, and the error says why. A video in the library already gains
     /// the reason (at the revision it is kept at, paused or not), and one that has it already
     /// is [`LibraryError::Conflict`]. A library of [`MAX_KEPT`] videos is
-    /// [`LibraryError::Full`]. `timeout` bounds the node's work for it ([`ADD_WAIT`]). What the
-    /// video is now, as [`Library::list`] would show it, its held bytes counted.
+    /// [`LibraryError::Full`], and a video the command line names [`LibraryError::Pinned`].
+    /// `timeout` bounds the node's work for it ([`ADD_WAIT`]), and the wait for the node to let
+    /// go of one it could not record too: what is left of that then goes on in the node's own
+    /// task. What the video is now, as [`Library::list`] would show it, its held bytes counted.
     pub async fn add(
         &self,
         daemon: &Daemon,
@@ -426,6 +467,7 @@ impl Library {
         let _ops = self.ops.lock().await;
         {
             let mut inner = self.lock();
+            inner.changeable(a)?;
             if let Some(v) = inner.kept.get(a) {
                 if v.reasons.contains(&Reason::Downloaded) {
                     return Err(LibraryError::Conflict("added already"));
@@ -443,6 +485,7 @@ impl Library {
             }
         }
         let mut refusal = None;
+        let deadline = tokio::time::Instant::now() + timeout;
         let added = daemon
             .add(a, timeout, |_, size| {
                 let inner = self.lock();
@@ -484,21 +527,17 @@ impl Library {
             let mut inner = self.lock();
             let recorded = self.commit(&mut inner, |k| k.insert(entry));
             if recorded.is_ok() {
-                inner.renew(a);
-                inner.held.insert(
-                    a.to_owned(),
-                    Held {
-                        bytes: held,
-                        at: Instant::now(),
-                    },
-                );
+                inner.counted(a, held);
             }
             recorded
         };
         if let Err(e) = recorded {
-            // Not recorded: nothing of it runs. The release error names the address, which is
-            // not logged (its video id may hold a key).
-            if daemon.release(a, &root).await.is_err() {
+            // Not recorded: nothing of it runs. Waited for until the add's deadline at most (a
+            // change waits for this one meanwhile); the node's own task finishes the release
+            // after that. The release error names the address, which is not logged (its video
+            // id may hold a key).
+            let released = tokio::time::timeout_at(deadline, daemon.release(a, &root)).await;
+            if !matches!(released, Ok(Ok(()))) {
                 crate::status!(
                     "nutflixd: add: the node has not let go of all of a video it could not record yet"
                 );
@@ -515,7 +554,8 @@ impl Library {
     /// says so, and it stays recorded paused: pausing it again tries again, and succeeds once
     /// that is done. Paused already, with nothing left to let go of:
     /// [`LibraryError::Conflict`], and the node is not asked (a watch of it since plays on).
-    /// Not in the library: [`LibraryError::NotFound`].
+    /// Not in the library: [`LibraryError::NotFound`]; named by the command line:
+    /// [`LibraryError::Pinned`].
     ///
     /// What is left to let go of is known while the node runs. A release cut short in an
     /// earlier run left tags at most: the node neither serves nor announces a paused video
@@ -527,6 +567,7 @@ impl Library {
             let mut inner = self.lock();
             let v = inner.kept.get(a).ok_or(LibraryError::NotFound)?;
             let (root, renditions) = (v.root.clone(), v.renditions.clone());
+            inner.changeable(a)?;
             if v.paused {
                 if !inner.unreleased.contains(a) {
                     return Err(LibraryError::Conflict("paused already"));
@@ -549,15 +590,10 @@ impl Library {
             return Err(e.into());
         }
         self.lock().unreleased.remove(a);
-        // Counted once: nothing of it changes while it is paused.
+        // Counted once: nothing of it changes while it is paused. A list that began to count
+        // it while the node let go of it may have seen less: its count is dropped.
         let held = count(daemon.store(), &root, renditions.as_deref());
-        self.lock().held.insert(
-            a.to_owned(),
-            Held {
-                bytes: held,
-                at: Instant::now(),
-            },
-        );
+        self.lock().counted(a, held);
         Ok(())
     }
 
@@ -565,13 +601,15 @@ impl Library {
     /// seeded at once when it is whole, fetched first when not; then it is recorded resumed.
     /// When the node cannot start it, or it cannot be recorded (the node then lets go of it
     /// again), it stays paused, and the error says why. Not in the library:
-    /// [`LibraryError::NotFound`]; not paused: [`LibraryError::Conflict`].
+    /// [`LibraryError::NotFound`]; not paused: [`LibraryError::Conflict`]; named by the command
+    /// line: [`LibraryError::Pinned`].
     pub async fn resume(&self, daemon: &Daemon, a: &str) -> Result<(), LibraryError> {
         parse_a_tag(a).map_err(|_| LibraryError::Invalid("a"))?;
         let _ops = self.ops.lock().await;
         let (root, renditions, partial) = {
             let inner = self.lock();
             let v = inner.kept.get(a).ok_or(LibraryError::NotFound)?;
+            inner.changeable(a)?;
             if !v.paused {
                 return Err(LibraryError::Conflict("not paused"));
             }
@@ -613,7 +651,14 @@ impl Library {
     /// deleted, as the deletion measured them; 0 when the files stay. With `delete_files`, a
     /// video this node published (recorded, or with the reason `published`) is
     /// [`LibraryError::Denied`], and nothing changes. Not in the library:
-    /// [`LibraryError::NotFound`].
+    /// [`LibraryError::NotFound`]; named by the command line: [`LibraryError::Pinned`], and
+    /// nothing changes either.
+    ///
+    /// A video kept for the reason `published` is recorded published first
+    /// ([`Library::record_published`]: its address, and the files its hash list names, or its
+    /// root alone when that is not here), before anything else changes: its files stay
+    /// protected once it has left `kept.json`, and when that record cannot be written the
+    /// error says so and the entry stays as it was.
     ///
     /// Until it has left `kept.json` it can be removed again to finish what failed, and it
     /// stays paused meanwhile, so that a removal cut short never starts it again at the next
@@ -626,12 +671,23 @@ impl Library {
     ) -> Result<u64, LibraryError> {
         parse_a_tag(a).map_err(|_| LibraryError::Invalid("a"))?;
         let _ops = self.ops.lock().await;
-        let (v, spare) = {
-            let mut inner = self.lock();
+        let v = {
+            let inner = self.lock();
             let v = inner.kept.get(a).cloned().ok_or(LibraryError::NotFound)?;
+            inner.changeable(a)?;
             if delete_files && (!v.files_deletable() || inner.published.videos.contains_key(a)) {
                 return Err(LibraryError::Denied);
             }
+            v
+        };
+        if !v.files_deletable() {
+            // The reason leaves with the entry; the record of what was published stays.
+            let files = keep::video_files(daemon.store(), &v.root)
+                .map_or_else(|| BTreeSet::from([v.root.clone()]), |(files, _)| files);
+            self.publish(a, files)?;
+        }
+        let spare = {
+            let mut inner = self.lock();
             if !v.paused {
                 self.commit(&mut inner, |k| {
                     if let Some(v) = k.get_mut(a) {
@@ -643,7 +699,7 @@ impl Library {
                 }
             }
             inner.renew(a);
-            (v, inner.published.files())
+            inner.published.files()
         };
         if let Err(e) = daemon.release(a, &v.root).await {
             self.lock().unreleased.insert(a.to_owned());
@@ -692,6 +748,13 @@ impl Library {
             return Err(LibraryError::Invalid("files"));
         }
         let _ops = self.ops.lock().await;
+        self.publish(a, files).map_err(LibraryError::Io)
+    }
+
+    /// [`Library::record_published`] of `files`, under the change lock its caller holds:
+    /// written to [`PUBLISHED_FILE`] before this returns, unless the record names them all for
+    /// `a` already. When it cannot be written, nothing changed.
+    fn publish(&self, a: &str, files: BTreeSet<String>) -> io::Result<()> {
         let mut inner = self.lock();
         if inner
             .published
@@ -707,7 +770,7 @@ impl Library {
         match keep::write_atomic(&self.published_path, &bytes) {
             Ok(()) => {}
             Err(e) if keep::renamed(&e) => crate::status!("nutflixd: {PUBLISHED_FILE}: {e}"),
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(e),
         }
         inner.published = next;
         Ok(())
@@ -957,8 +1020,15 @@ fn room(kept: &Kept, cap: u64) -> u128 {
 }
 
 /// What the video `root` holds in `store` in `renditions`: 0 while its hash list is not here.
+/// When which files those renditions have cannot be read (a playlist gone: a deletion cut
+/// short), every file the hash list names that is here counts ([`keep::stored_bytes`]), so the
+/// files left are never shown as none. (A video kept in some renditions may then count a file
+/// of another; [`Library::list`] shows no more than its size.)
 fn count(store: &FsStore, root: &str, renditions: Option<&[String]>) -> u64 {
-    keep::held_bytes(store, root, renditions).map_or(0, |(held, _)| held)
+    keep::held_bytes(store, root, renditions)
+        .map(|(held, _)| held)
+        .or_else(|| keep::stored_bytes(store, root))
+        .unwrap_or(0)
 }
 
 /// A title as the library shows it: at most [`MAX_TITLE`] characters.
@@ -999,6 +1069,8 @@ mod tests {
 
     use std::fs;
 
+    use nfx_node::store::ContentStore as _;
+    use nfx_proto::hashlist::{FileEntry, HashList, Rendition, Role};
     use nostr_sdk::prelude::{Keys, ToBech32 as _};
 
     use super::*;
@@ -1013,6 +1085,17 @@ mod tests {
 
     fn address(creator: &str, id: &str) -> String {
         format!("38504:{creator}:nfx:testnet:1:{id}")
+    }
+
+    /// A node with no key, no relay and no video, its store in `dir`: what a change is asked of.
+    async fn node(dir: &std::path::Path) -> Daemon {
+        Daemon::start(Config {
+            store: dir.join("store"),
+            no_portmapper: true,
+            ..Config::default()
+        })
+        .await
+        .unwrap()
     }
 
     fn entry(a: &str, root: &str, size: u64, at: u64) -> KeptVideo {
@@ -1088,6 +1171,7 @@ mod tests {
             ),
             (LibraryError::Full, ErrorCode::OverCap),
             (LibraryError::Denied, ErrorCode::Denied),
+            (LibraryError::Pinned, ErrorCode::Pinned),
             (
                 LibraryError::Unavailable("no relay".into()),
                 ErrorCode::Unavailable,
@@ -1283,6 +1367,204 @@ mod tests {
             };
             assert!(e.to_string().contains("not a record"), "{e}");
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A video the command line names is the command line's: an add, a pause, a resume and a
+    /// removal of it are refused and change nothing; one the library does not hold is not
+    /// found, as any other. The next configure (a node with no key, here) names only what its
+    /// own command line names.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_video_the_command_line_names_is_left_to_it() {
+        let dir = tmp("commanded");
+        let path = dir.join("kept.json");
+        let daemon = node(&dir).await;
+        let creator = Keys::generate().public_key().to_hex();
+        let (kept_too, only_named) = (
+            address(&creator, "kept-named-1"),
+            address(&creator, "only-named-1"),
+        );
+        let mut kept = Kept::default();
+        kept.insert(KeptVideo {
+            paused: true,
+            ..entry(&kept_too, &"1".repeat(64), 1, 1)
+        });
+        kept.save(&path).unwrap();
+        let before = fs::read(&path).unwrap();
+        let library = Library::open(&path, 10).unwrap();
+        let mut cfg = Config {
+            keys: Some(Keys::generate()),
+            seed: vec![kept_too.clone()],
+            pull: vec![only_named.clone()],
+            ..Config::default()
+        };
+        library.configure(&mut cfg);
+        assert!(cfg.fetch.is_empty());
+
+        for a in [&kept_too, &only_named] {
+            let e = library
+                .add(&daemon, a, Duration::from_secs(1))
+                .await
+                .unwrap_err();
+            assert!(matches!(e, LibraryError::Pinned), "{e}");
+        }
+        let refused = [
+            library.pause(&daemon, &kept_too).await,
+            library.resume(&daemon, &kept_too).await,
+            library.remove(&daemon, &kept_too, false).await.map(|_| ()),
+            library.remove(&daemon, &kept_too, true).await.map(|_| ()),
+        ];
+        for e in refused.into_iter().map(Result::unwrap_err) {
+            assert!(matches!(e, LibraryError::Pinned), "{e}");
+            assert_eq!(e.code(), ErrorCode::Pinned);
+        }
+        let e = library.pause(&daemon, &only_named).await.unwrap_err();
+        assert!(matches!(e, LibraryError::NotFound), "{e}");
+        assert_eq!(fs::read(&path).unwrap(), before, "nothing changed");
+
+        library.configure(&mut Config::default());
+        assert_eq!(library.remove(&daemon, &kept_too, false).await.unwrap(), 0);
+        assert!(Kept::load(&path).unwrap().videos().is_empty());
+        daemon.shutdown().await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A video kept for `published` is recorded published before it leaves the list. When that
+    /// record cannot be written, a removal changes nothing. When the node stops between the
+    /// record and the list (here the list cannot be written), the next library finds both, and
+    /// once the entry is gone and the video added again, its files still stay.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_published_video_is_recorded_before_it_leaves_the_list() {
+        let dir = tmp("published-first");
+        let path = dir.join("kept.json");
+        let (aside, published) = (dir.join("kept.json.aside"), dir.join(PUBLISHED_FILE));
+        let daemon = node(&dir).await;
+        let creator = Keys::generate().public_key().to_hex();
+        let a = address(&creator, "own-video-1");
+        // Its hash list in the store, naming one segment.
+        let segment = daemon.store().put(b"a segment").unwrap();
+        let list = HashList {
+            v: 1,
+            video: "nfx:testnet:1:own-video-1".into(),
+            files: vec![FileEntry {
+                name: "s1.m4s".into(),
+                role: Role::Segment,
+                sha256: segment.clone(),
+                size: 9,
+                dur_ms: None,
+            }],
+            renditions: vec![],
+        };
+        let root = daemon.store().put(&list.render()).unwrap();
+        let mut kept = Kept::default();
+        kept.insert(KeptVideo {
+            reasons: Reasons::of(Reason::Published),
+            ..entry(&a, &root, 1, 1)
+        });
+        kept.save(&path).unwrap();
+        let library = Library::open(&path, 10).unwrap();
+
+        // The record cannot be written (a directory stands where it goes).
+        fs::create_dir(&published).unwrap();
+        let e = library.remove(&daemon, &a, false).await.unwrap_err();
+        assert!(matches!(e, LibraryError::Io(_)), "{e}");
+        let v = Kept::load(&path).unwrap().get(&a).cloned().unwrap();
+        assert!(!v.paused && !v.files_deletable(), "unchanged: {v:?}");
+        fs::remove_dir(&published).unwrap();
+
+        // Recorded; then the list cannot be written, as if the node stopped there.
+        fs::rename(&path, &aside).unwrap();
+        fs::create_dir(&path).unwrap();
+        let e = library.remove(&daemon, &a, false).await.unwrap_err();
+        assert!(matches!(e, LibraryError::Io(_)), "{e}");
+        fs::remove_dir(&path).unwrap();
+        fs::rename(&aside, &path).unwrap();
+        let again = Library::open(&path, 10).unwrap();
+        {
+            let inner = again.lock();
+            assert!(inner.kept.contains(&a), "still listed");
+            assert_eq!(
+                inner.published.videos.get(&a),
+                Some(&BTreeSet::from([root.clone(), segment.clone()]))
+            );
+        }
+
+        // Removed, then added again, for another reason: its files stay.
+        assert_eq!(again.remove(&daemon, &a, false).await.unwrap(), 0);
+        let mut kept = Kept::load(&path).unwrap();
+        assert!(!kept.contains(&a));
+        kept.insert(entry(&a, &root, 1, 2));
+        kept.save(&path).unwrap();
+        let added = Library::open(&path, 10).unwrap();
+        let e = added.remove(&daemon, &a, true).await.unwrap_err();
+        assert!(matches!(e, LibraryError::Denied), "{e}");
+        assert!(daemon.store().has(&segment) && daemon.store().has(&root));
+        daemon.shutdown().await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The count a pause takes once the node has let go of a video is what a list shows: a
+    /// count a list began while the node let go of it, and records after the pause's, is
+    /// dropped.
+    #[test]
+    fn a_count_a_list_began_before_a_pause_counted_is_dropped() {
+        let dir = tmp("pause-count");
+        let path = dir.join("kept.json");
+        let x = address(&Keys::generate().public_key().to_hex(), "x-video-1");
+        let mut kept = Kept::default();
+        kept.insert(entry(&x, &"1".repeat(64), 10, 1));
+        kept.save(&path).unwrap();
+        let library = Library::open(&path, 100).unwrap();
+        let now = Instant::now();
+        let due = library.due(now);
+        assert_eq!(due.len(), 1);
+        library.lock().counted(&x, 10);
+        library.record(due.into_iter().map(|d| (d, 4)).collect(), now);
+        assert_eq!(
+            library.lock().held[&x].bytes,
+            10,
+            "the pause's count stands"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// With its playlist gone (a deletion cut short), what a video holds is the files its hash
+    /// list names that are here, not none. With no hash list, it is none.
+    #[test]
+    fn what_is_left_of_a_video_whose_playlist_went_is_counted() {
+        let dir = tmp("playlist-gone");
+        let store = FsStore::open(dir.join("store")).unwrap();
+        let segment = store.put(b"a segment").unwrap();
+        let file = |name: &str, role, sha256: String, size| FileEntry {
+            name: name.into(),
+            role,
+            sha256,
+            size,
+            dur_ms: None,
+        };
+        let list = HashList {
+            v: 1,
+            video: "nfx:testnet:1:cut-short".into(),
+            files: vec![
+                file("720p.m3u8", Role::Playlist, "c".repeat(64), 5),
+                file("s1.m4s", Role::Segment, segment, 9),
+            ],
+            renditions: vec![Rendition {
+                id: "720p".into(),
+                playlist: "720p.m3u8".into(),
+                bandwidth: 1,
+                codecs: None,
+                resolution: None,
+            }],
+        };
+        let bytes = list.render();
+        let root = store.put(&bytes).unwrap();
+        assert!(keep::held_bytes(&store, &root, None).is_none());
+        let left = bytes.len() as u64 + 9;
+        assert_eq!(count(&store, &root, None), left);
+        let ids = ["720p".to_owned()];
+        assert_eq!(count(&store, &root, Some(&ids[..])), left);
+        assert_eq!(count(&store, &"d".repeat(64), None), 0);
         let _ = fs::remove_dir_all(&dir);
     }
 

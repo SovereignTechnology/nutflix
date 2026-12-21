@@ -503,6 +503,23 @@ pub fn held_bytes(
     )
 }
 
+/// How many bytes of the video `root`'s files are in the store: its hash list, and each file it
+/// names that is here, at the size the hash list declares (counted as often as it is named).
+/// Which files a rendition has is not read, so a playlist that is gone (a deletion cut short)
+/// hides none of the files left. `None` when the store lacks the hash list or it is not one.
+#[must_use]
+pub(crate) fn stored_bytes(store: &FsStore, root: &str) -> Option<u64> {
+    let bytes = store.get(root).ok()?;
+    let list: HashList = serde_json::from_slice(&bytes).ok()?;
+    Some(
+        list.files
+            .iter()
+            .filter(|f| is_sha256_name(&f.sha256) && store.has(&f.sha256))
+            .map(|f| f.size)
+            .fold(bytes.len() as u64, u64::saturating_add),
+    )
+}
+
 /// The hash list's length and the files [`kept_files`] counts with their declared sizes, the
 /// hash list itself left out. A file the hash list names twice is counted twice, as declared.
 fn kept_entries(

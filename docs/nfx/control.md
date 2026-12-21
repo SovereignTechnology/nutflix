@@ -131,7 +131,7 @@ OpenSSH sets the socket's mode, not the directory's.
 | `not_found` | No such video, key or page |
 | `conflict` | Already so: the video is already held, already paused, a `publish` is running, and so on |
 | `invalid` | A value was refused (an address, a relay URL, an npub, a path, a length) |
-| `pinned` | The setting is fixed by the node's command line |
+| `pinned` | The setting, or the video, is fixed by the node's command line |
 | `over_cap` | Adding this would pass the storage cap |
 | `rate_limited` | Too many requests, or `settings.set` again inside 10 s |
 | `too_large` | The frame is over the limit |
@@ -326,10 +326,12 @@ The node asks its relays for that creator's manifests in that namespace, verifie
 - A page holds at most 100 videos, and fewer when one more would take the reply past the
   frame limit (§2), as in `list`; `next` is absent on the last page. `title` is at most
   200 characters; the node caps it.
-- The node reads at most 1000 of the creator's manifests. When its relays have more, every
-  page of that lookup says `"incomplete": true`: the creator may have videos the pages do
-  not show. A deletion is read once per address, so deletions never crowd out the
-  manifests left.
+- The node reads at most 1000 of the creator's manifests. When its relays may have more,
+  every page of that lookup says `"incomplete": true`: the creator may have videos the pages
+  do not show. That is so when the read stops at 1000, and also when a relay sent as many
+  of the creator's manifest events as the node asked it for, counting those that fail
+  verification: a relay's limit counts them too, so it may hold more it did not send. A
+  deletion is read once per address, so deletions never crowd out the manifests left.
 - Only an npub is accepted: `npub1` and 58 characters of the bech32 alphabet, lowercase.
   Hex is refused: a pasted secret key would pass for a public key and go out to relays as
   a filter. An nsec is refused as one. Anything else: `invalid`, field `npub`.
@@ -343,7 +345,8 @@ All take `{"a": "<address>"}`.
   rendition) against the cap before any segment is fetched, fetches it, and seeds it, with
   the reason `downloaded`. The reply comes once the fetch has begun and gives the video's
   state then: `{"state": "fetching"}`. The library records it only then: one the node
-  cannot record it lets go of again, and answers `internal`. Already held with that reason:
+  cannot record it lets go of again, and answers `internal`, waiting for that no longer than
+  the add's own wait. Already held with that reason:
   `conflict`; held for another reason, it gains this one. Over the cap, or 100 videos held
   already: `over_cap`; nothing is evicted to make room. No relay has its manifest:
   `not_found`. No seeder served its hash list within the node's wait: `unavailable`.
@@ -356,6 +359,10 @@ All take `{"a": "<address>"}`.
   `{}`. When the node cannot start it (`unavailable`) or the library cannot record it
   (`internal`), it stays paused. Not paused: `conflict`.
 - An address the library does not hold: `not_found`, for `pause`, `resume` and `remove`.
+- A video the node's command line names (`--seed`, `--fetch` or `--pull`) is the command
+  line's, and the library changes nothing of it: `add` answers `pinned`, and so do `pause`,
+  `resume` and `remove` of one the library holds. The library never stops a job the command
+  line runs, nor deletes the files it serves.
 
 ### 4.8 `remove` (destructive)
 
@@ -379,7 +386,11 @@ beside the library's `kept.json`): each address, and the files its hash list nam
 published address, and a file the record names is never deleted over the socket,
 whatever reasons the video has now; another video's files it names stay and are not
 counted. That copy may be the only one, and removing a video and adding it again does not
-lift the refusal. (`nutflixd` on a terminal can still delete them.)
+lift the refusal. (`nutflixd` on a terminal can still delete them.) A video kept with the
+reason `published` is added to the record (its address, and the files its hash list
+names) before anything else of a `remove` without its files: once it has left the
+library, the record keeps that protection. When the record cannot be written, the reply is
+`internal` and nothing changed.
 
 ### 4.9 `keys` and `publish.status` (read), `key.create` and `publish` (change)
 

@@ -400,3 +400,59 @@ async fn a_bounded_read_settles_every_address_and_says_when_it_stopped_at_its_ca
     client.shutdown().await;
     relay.shutdown();
 }
+
+/// A relay's limit counts every event of the creator it sends, one that fails NFX-02 too: a
+/// bounded read that got as many as it asked a relay for says it may be incomplete, though
+/// validation left no more than its cap. One that got fewer is complete.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bounded_read_counts_what_a_relay_sent_not_what_passed() {
+    let relay = MockRelay::run().await.unwrap();
+    let url = relay.url().await.to_string();
+    let (vector, creator, _) = vector();
+    let client = Relays::connect(std::slice::from_ref(&url), WAIT)
+        .await
+        .unwrap();
+    let namespace = vector.addr.namespace().clone();
+    let now = unix_now();
+    // X, Y and Z, oldest first.
+    for (at, id) in [
+        (now - 30, "salt-flats-x"),
+        (now - 20, "salt-flats-y"),
+        (now - 10, "salt-flats-z"),
+    ] {
+        let m = Manifest {
+            addr: nfx_proto::namespace::VideoAddr::new(namespace.clone(), id).unwrap(),
+            ..vector.clone().into_inner()
+        };
+        let (ev, _) = sign_manifest(&creator, &m, at).await.unwrap();
+        client.publish(&ev).await.unwrap();
+    }
+    // Newer than all three, the creator's, in the namespace, and no NFX-02 manifest (no `root`).
+    let (d, n) = (format!("{namespace}:broken"), namespace.to_string());
+    let broken = EventBuilder::new(Kind::from(38504u16), "")
+        .tags([
+            Tag::parse(["d", d.as_str()]).unwrap(),
+            Tag::parse(["n", n.as_str()]).unwrap(),
+            Tag::parse(["title", "x"]).unwrap(),
+        ])
+        .custom_created_at(Timestamp::from(now))
+        .finalize(&creator)
+        .unwrap();
+    let broken: Event = serde_json::from_str(&broken.as_json()).unwrap();
+    assert_eq!(client.publish(&broken).await.unwrap(), 1);
+    let query = ManifestQuery {
+        namespace,
+        authors: vec![creator.public_key().to_hex()],
+        videos: vec![],
+    };
+    // A cap of two asks for three: the relay sends the broken one, Z and Y, and X stays unread
+    // though only two passed.
+    let read = client.manifests_at_most(&query, WAIT, 2).await.unwrap();
+    assert!(read.incomplete, "{read:?}");
+    assert_eq!(read.manifests.len(), 2, "{read:?}");
+    // A cap of four asks for five: the relay sends all four, and the read is complete.
+    let read = client.manifests_at_most(&query, WAIT, 4).await.unwrap();
+    assert!(!read.incomplete, "{read:?}");
+    assert_eq!(read.manifests.len(), 3, "{read:?}");
+    client.shutdown().await;
+}
