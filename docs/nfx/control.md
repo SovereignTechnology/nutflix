@@ -502,13 +502,18 @@ it holds a lock on the directory: an exclusive `flock` of `library.lock` there (
 always empty, made when it is missing and never removed). It reads a file and writes it back
 under one hold, and changes only the entry it means to, so neither writes over what the
 other wrote meanwhile: a file one recorded published stays recorded, and an entry one removed
-or paused is not brought back, nor resumed, by the other's next write. A deletion reads both
+or paused is not brought back, nor resumed, by the other's next write. An entry the other
+moved to another revision meanwhile is the other's: a removal, a video making room or a change
+undone here leaves it as it is (a `pause`, a `resume` and a `publish` act on the address,
+whichever revision it is at). A deletion reads both
 files under the same hold and spares what either names; one that takes longer than a second
 lets go of the lock between steps, and each step reads them again. Neither holds it while it
 waits for the network or for a job to stop. Whichever finds it held waits, 10 seconds at
 most; past that the change is refused (`internal` here, a line on stderr or an error in the
-viewer) and neither file has changed. The kernel lets go of the lock when its holder ends,
-however it ends. Neither program refuses to start because the other runs, and each still
+viewer), and nothing is done under the hold it did not get. That undoes nothing: a change that
+takes the lock more than once keeps what it did under an earlier hold. A `remove` refused
+after it recorded its pause leaves the video in the library, paused, and `remove` again
+finishes it (§4.8). The kernel lets go of the lock when its holder ends, however it ends. Neither program refuses to start because the other runs, and each still
 shows and seeds what its own list named when it started, with its own changes since.
 **Known limits:** a viewer built before the lock takes none, so what it writes may still undo
 a change made meanwhile (another reason to run none there). And the lock covers only what the

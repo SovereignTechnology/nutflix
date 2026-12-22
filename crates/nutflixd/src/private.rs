@@ -106,11 +106,14 @@ fn open_at(base: impl AsFd, dir: &Path, what: &str, group: Option<u32>) -> Resul
 /// refused. The caller checks that it is a regular file, locks it, and then sets its mode
 /// ([`own_alone`]).
 ///
-/// A flock needs no write access, so it is opened for reading: a lock file left 0400 by a
-/// start killed before it set the mode (under a umask that takes the owner's write, 0200)
-/// still opens, and is set right this time. One left 0200 (a umask that takes the owner's
-/// read) opens for writing. NONBLOCK: a FIFO here opens at once instead of waiting. It has no
-/// effect on a regular file or its lock.
+/// Opened for writing: an exclusive flock on NFS is a write lock of its bytes, refused
+/// (`EBADF`) on a file open for reading only. For reading where writing is refused, which a
+/// local flock takes as well: a lock file left 0400 by a start killed before it set the mode
+/// (under a umask that takes the owner's write, 0200) still opens, and is set right this
+/// time; so does one on a file system mounted read-only. One left 0200 (a umask that takes
+/// the owner's read) opens for writing. NONBLOCK: a FIFO here opens at once instead of
+/// waiting, for reading (for writing it has no reader, `ENXIO`), and the caller refuses it. It
+/// has no effect on a regular file or its lock. Nothing is ever written to it.
 pub(crate) fn open_lock(dir: impl AsFd, name: &str) -> rustix::io::Result<File> {
     let open = |access: OFlags| {
         rustix::fs::openat(
@@ -120,8 +123,9 @@ pub(crate) fn open_lock(dir: impl AsFd, name: &str) -> rustix::io::Result<File> 
             Mode::RUSR | Mode::WUSR,
         )
     };
-    match open(OFlags::RDONLY) {
-        Err(rustix::io::Errno::ACCESS) => open(OFlags::WRONLY),
+    use rustix::io::Errno;
+    match open(OFlags::WRONLY) {
+        Err(Errno::ACCESS | Errno::ROFS | Errno::NXIO) => open(OFlags::RDONLY),
         opened => opened,
     }
     .map(File::from)

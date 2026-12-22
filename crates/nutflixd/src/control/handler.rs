@@ -1063,7 +1063,7 @@ impl Manager {
     /// node published is not all known ([`Library::forget_added`]).
     async fn forget_added(&self, daemon: &Daemon, added: Vec<String>) {
         self.library
-            .forget_added(daemon.store().clone(), daemon.held_roots(), added)
+            .forget_added(daemon.store().clone(), || daemon.held_roots(), added)
             .await;
     }
 

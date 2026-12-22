@@ -290,6 +290,37 @@ impl Kept {
         }
     }
 
+    /// Undo an [`Kept::insert`] of `wrote` into the list `before`, in this list, which another
+    /// program may have written since: the address has the entry it had, or none. What the other
+    /// program did to it since stays: an entry it removed, or moved to another revision, is
+    /// left as it is now; so is one it keeps for a reason of its own that had none before; and
+    /// a pause, and a reason it gave, go with the entry put back.
+    pub fn undo_insert(&mut self, wrote: &KeptVideo, before: &Self) {
+        let Some(now) = self.get(&wrote.a).filter(|v| v.root == wrote.root) else {
+            return;
+        };
+        let was = before.get(&wrote.a);
+        let given: Vec<Reason> = now
+            .reasons
+            .iter()
+            .filter(|r| {
+                !wrote.reasons.contains(r) && !was.is_some_and(|was| was.reasons.contains(r))
+            })
+            .cloned()
+            .collect();
+        if was.is_none() && !given.is_empty() {
+            return;
+        }
+        let paused = now.paused && !wrote.paused;
+        self.restore(before, &BTreeSet::from([wrote.a.clone()]));
+        if let Some(v) = self.get_mut(&wrote.a) {
+            v.paused |= paused;
+            for reason in given {
+                v.reasons.insert(reason);
+            }
+        }
+    }
+
     /// `a` was watched again, so it is the last to make room. Whether it is kept.
     pub fn touch(&mut self, a: &str, now: u64) -> bool {
         let Some(mut v) = self.remove(a) else {
@@ -1580,6 +1611,56 @@ mod tests {
         assert_eq!((first, there()), (1, 0));
         assert!(done || sweep_until(&store, &[], &none, Some(now)).unwrap() == (0, true));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An insert undone in a list another program wrote since: its own changes stay.
+    #[test]
+    fn an_undone_insert_keeps_what_another_program_did_since() {
+        let old = kept("a", 1, 4);
+        let before = list_of(vec![old.clone(), kept("b", 1, 3)]);
+        let wrote = KeptVideo {
+            root: "f".repeat(64),
+            ..kept("a", 2, 9)
+        };
+        let undone = |before: &Kept, wrote: &KeptVideo, since: &dyn Fn(&mut Kept)| {
+            let mut now = before.clone();
+            now.insert(wrote.clone());
+            since(&mut now);
+            now.undo_insert(wrote, before);
+            now
+        };
+        assert_eq!(
+            undone(&before, &wrote, &|_| {}),
+            before,
+            "in its place again"
+        );
+        // Removed, or moved to another revision: left so.
+        assert!(!undone(&before, &wrote, &|k| drop(k.remove("a"))).contains("a"));
+        let moved = undone(&before, &wrote, &|k| {
+            k.get_mut("a").unwrap().root = "e".repeat(64);
+        });
+        assert_eq!(moved.get("a").unwrap().root, "e".repeat(64));
+        // Paused, and asked for: the entry put back is both.
+        let now = undone(&before, &wrote, &|k| {
+            let v = k.get_mut("a").unwrap();
+            v.paused = true;
+            v.reasons.insert(Reason::Downloaded);
+        });
+        let v = now.get("a").unwrap();
+        assert!(v.root == old.root && v.paused && v.reasons.contains(&Reason::Downloaded));
+        // Not there before: gone, unless another program keeps it now for a reason of its own.
+        let none = list_of(vec![kept("b", 1, 3)]);
+        assert_eq!(undone(&none, &wrote, &|_| {}), none);
+        let asked = undone(&none, &wrote, &|k| {
+            k.get_mut("a").unwrap().reasons.insert(Reason::Downloaded);
+        });
+        assert_eq!(asked.get("a").unwrap().root, wrote.root);
+        // Written paused: that is no pause of another program's.
+        let wrote = KeptVideo {
+            paused: true,
+            ..wrote
+        };
+        assert_eq!(undone(&before, &wrote, &|_| {}), before);
     }
 
     /// An undone change puts each entry it names back as it was, where it was, and leaves every

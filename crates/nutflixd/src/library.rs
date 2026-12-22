@@ -627,7 +627,7 @@ impl Library {
 
     /// The lock on the directory, waited for at most [`shared::LOCK_WAIT`]: a viewer may hold
     /// it. Taken with `ops` held and `inner` not. When it cannot be had, the change it is for
-    /// is refused, and nothing changes ([`LibraryError::Io`]).
+    /// is refused ([`LibraryError::Io`]); what it did under a hold before that one stays.
     async fn hold(&self) -> io::Result<Held> {
         Held::take(&self.dir).await
     }
@@ -760,22 +760,14 @@ impl Library {
         // Kept for `published` at another revision: that one is recorded published before it
         // leaves `kept.json`, as a removal records it; off the runtime.
         if let Some(old) = moved {
-            let (held, store, old) = (self.hold().await?, daemon.store().clone(), old.clone());
-            let to = root.clone();
-            tokio::task::spawn_blocking(move || record_leaving(&held, &store, &old, Some(&to)))
-                .await
-                .map_err(io::Error::other)??;
+            record_moving(self.hold().await?, daemon.store(), old, &root).await?;
         }
         // Held at another revision: that one stops, recorded first.
-        if moved.is_some_and(|old| !old.paused) {
+        if let Some(old) = moved.filter(|old| !old.paused) {
             let was = daemon.state().get(&a).cloned();
-            let at = a.clone();
-            self.commit_off(self.hold().await?, move |k| {
-                if let Some(v) = k.get_mut(&at) {
-                    v.paused = true;
-                }
-            })
-            .await?;
+            let (at, old) = (a.clone(), old.root.clone());
+            self.commit_off(self.hold().await?, move |k| pause_at(k, &at, &old))
+                .await?;
             let mut inner = self.lock();
             if let Some(s) = was {
                 inner.paused_in.insert(a.clone(), s);
@@ -819,10 +811,15 @@ impl Library {
             paused: false,
         };
         let recorded = match self.hold().await {
-            Ok(held) => {
-                self.commit_off(held, move |k| k.insert(entry.clone()))
-                    .await
-            }
+            // The entry there now goes, which a viewer may have moved since: recorded, when it
+            // is one of this node's own.
+            Ok(held) => match record_moving(held.clone(), daemon.store(), &entry, &root).await {
+                Ok(()) => {
+                    self.commit_off(held, move |k| k.insert(entry.clone()))
+                        .await
+                }
+                Err(e) => Err(e),
+            },
             Err(e) => Err(e),
         };
         if recorded.is_ok() {
@@ -853,6 +850,18 @@ impl Library {
     /// written it since, and what it wrote of other entries stays. So `change` touches only the
     /// entries it means to. When the file cannot be read or written nothing changed: an error.
     fn commit(&self, held: &Held, inner: &mut Inner, change: impl Fn(&mut Kept)) -> io::Result<()> {
+        self.commit_each(held, inner, &change, &change)
+    }
+
+    /// [`Library::commit`], with a change for each list: `on_disk` in the file, `here` in the
+    /// list here.
+    fn commit_each(
+        &self,
+        held: &Held,
+        inner: &mut Inner,
+        on_disk: impl FnOnce(&mut Kept),
+        here: impl FnOnce(&mut Kept),
+    ) -> io::Result<()> {
         #[cfg(test)]
         match inner.fail_commit_after {
             Some(0) => {
@@ -862,8 +871,8 @@ impl Library {
             Some(n) => inner.fail_commit_after = Some(n - 1),
             None => {}
         }
-        change_kept("nutflixd", held, &change)?;
-        change(&mut inner.kept);
+        change_kept("nutflixd", held, on_disk)?;
+        here(&mut inner.kept);
         Ok(())
     }
 
@@ -895,15 +904,20 @@ impl Library {
     /// ([`protected`]: the record cannot be read, or a video it published has a hash
     /// list that cannot be read here), as no removal deletes anything then; nor when the lock
     /// on the directory cannot be had. Under the change lock and that one, and off the runtime;
-    /// the record, and what a viewer keeps, are read from disk.
-    pub async fn forget_added(&self, store: FsStore, held: BTreeSet<String>, added: Vec<String>) {
+    /// the record, and what a viewer keeps, are read from disk. `held` is asked once both are
+    /// had, so that it names what the node came to hold while this waited.
+    pub async fn forget_added(
+        &self,
+        store: FsStore,
+        held: impl FnOnce() -> BTreeSet<String>,
+        added: Vec<String>,
+    ) {
         if added.is_empty() {
             return;
         }
         let _ops = self.ops.lock().await;
         let list = self.lock().kept.clone();
         let mut roots: BTreeSet<String> = list.videos().iter().map(|v| v.root.clone()).collect();
-        roots.extend(held);
         let dir = match self.hold().await {
             Ok(dir) => dir,
             Err(e) => {
@@ -911,6 +925,7 @@ impl Library {
                 return;
             }
         };
+        roots.extend(held());
         let done = tokio::task::spawn_blocking(move || {
             let Ok(there) = protected(&dir, &list, &store) else {
                 return false;
@@ -984,17 +999,17 @@ impl Library {
             return Ok(self.listed_counted(daemon, a));
         }
         let mut refusal = None;
-        // Whether the admission recorded it paused.
-        let mut recorded = false;
+        // The entry the admission recorded, paused, and `kept.json` as it was before.
+        let mut recorded = None;
         let deadline = tokio::time::Instant::now() + timeout;
         let (refused, admitted) = (&mut refusal, &mut recorded);
         let added = daemon
             .add_when(a, timeout, move |manifest, size| async move {
                 match self.admit(a, &manifest, size, deadline).await {
-                    Ok(()) => *admitted = true,
+                    Ok(wrote) => *admitted = Some(wrote),
                     Err(e) => *refused = Some(e),
                 }
-                *admitted
+                admitted.is_some()
             })
             .await;
         let added = match added {
@@ -1005,20 +1020,10 @@ impl Library {
             Err(e) => {
                 // Recorded paused, and then the node took nothing on (a release or shutdown came
                 // first): the record goes. When it cannot, it stays paused, and nothing runs.
-                if recorded {
-                    let removed = match self.hold().await {
-                        Ok(held) => {
-                            let mut inner = self.lock();
-                            self.commit(&held, &mut inner, |k| {
-                                k.remove(a);
-                            })
-                            .map(|()| inner.forget(a))
-                        }
-                        Err(w) => Err(w),
-                    };
-                    if let Err(w) = removed {
-                        crate::status!("nutflixd: add: kept.json: {w}");
-                    }
+                if let Some((wrote, before)) = recorded
+                    && let Err(w) = self.unrecord(&wrote, &before).await
+                {
+                    crate::status!("nutflixd: add: kept.json: {w}");
                 }
                 return Err(e.into());
             }
@@ -1057,16 +1062,17 @@ impl Library {
 
     /// The admission of [`Library::add`]: `manifest`'s video fits, and is recorded paused before
     /// the node takes it on. Whatever comes of what follows, the library holds a record of it
-    /// that a pause, a resume and a removal act on, and that the next start does not start. An
-    /// error, and it is not taken on, when it does not fit or cannot be recorded; the wait for
-    /// the lock on the directory ends `by` the add's deadline.
+    /// that a pause, a resume and a removal act on, and that the next start does not start:
+    /// that record, and `kept.json` as it was before ([`Library::unrecord`]). An error, and it
+    /// is not taken on, when it does not fit or cannot be recorded; the wait for the lock on
+    /// the directory ends `by` the add's deadline.
     async fn admit(
         &self,
         a: &str,
         manifest: &Verified<Manifest>,
         size: u64,
         by: tokio::time::Instant,
-    ) -> Result<(), LibraryError> {
+    ) -> Result<(KeptVideo, Kept), LibraryError> {
         let room = {
             let inner = self.lock();
             room(&inner.kept, inner.cap)
@@ -1094,9 +1100,26 @@ impl Library {
             reasons: Reasons::of(Reason::Downloaded),
             paused: true,
         };
+        let before = Kept::load(&self.dir.join(KEPT_FILE))?;
         let mut inner = self.lock();
         self.commit(&held, &mut inner, |k| k.insert(entry.clone()))?;
         inner.renew(a);
+        Ok((entry, before))
+    }
+
+    /// Undo an admission ([`Library::admit`]) of an add that came to nothing: the video leaves
+    /// the library, and `kept.json` has again the entry a viewer kept at its address, if it had
+    /// one, with what the viewer did to it since ([`Kept::undo_insert`]).
+    async fn unrecord(&self, wrote: &KeptVideo, before: &Kept) -> io::Result<()> {
+        let held = self.hold().await?;
+        let mut inner = self.lock();
+        self.commit_each(
+            &held,
+            &mut inner,
+            |k| k.undo_insert(wrote, before),
+            |k| drop(k.remove(&wrote.a)),
+        )?;
+        inner.forget(&wrote.a);
         Ok(())
     }
 
@@ -1158,7 +1181,12 @@ impl Library {
         };
         if left.is_none() {
             let held = self.hold().await?;
-            self.stop_recorded(&held, daemon, a)?;
+            // By address, at whichever revision a viewer has it now: neither starts it again.
+            self.stop_recorded(&held, daemon, a, |k| {
+                if let Some(v) = k.get_mut(a) {
+                    v.paused = true;
+                }
+            })?;
         }
         // A retry never releases the video as it runs now: a watch of it admitted since the
         // release that failed is a life of its own, which only its own release ends.
@@ -1179,14 +1207,16 @@ impl Library {
         Ok(())
     }
 
-    /// Record `a` paused, with the state it was in, before the node lets go of it.
-    fn stop_recorded(&self, held: &Held, daemon: &Daemon, a: &str) -> io::Result<()> {
+    /// Record `a` paused (`pause`), with the state it was in, before the node lets go of it.
+    fn stop_recorded(
+        &self,
+        held: &Held,
+        daemon: &Daemon,
+        a: &str,
+        pause: impl Fn(&mut Kept),
+    ) -> io::Result<()> {
         let mut inner = self.lock();
-        self.commit(held, &mut inner, |k| {
-            if let Some(v) = k.get_mut(a) {
-                v.paused = true;
-            }
-        })?;
+        self.commit(held, &mut inner, pause)?;
         if let Some(s) = daemon.state().get(a) {
             inner.paused_in.insert(a.to_owned(), s.clone());
         }
@@ -1295,7 +1325,7 @@ impl Library {
             if v.paused {
                 self.lock().renew(a);
             } else {
-                self.stop_recorded(&held, daemon, a)?;
+                self.stop_recorded(&held, daemon, a, |k| pause_at(k, a, &v.root))?;
             }
         }
         if let Err(e) = daemon.release(a, &v.root).await {
@@ -1315,8 +1345,11 @@ impl Library {
         // is recorded before it goes, when it is one of this node's own. Else nothing to add.
         record_leaving(&held, daemon.store(), &v, None)?;
         let mut inner = self.lock();
+        // This revision alone: one a viewer moved the entry to since is the viewer's.
         self.commit(&held, &mut inner, |k| {
-            k.remove(a);
+            if k.get(a).is_some_and(|there| there.root == v.root) {
+                k.remove(a);
+            }
         })?;
         inner.forget(a);
         Ok(deleted)
@@ -1663,13 +1696,15 @@ fn named_by(store: &FsStore, root: &str) -> Option<BTreeSet<String>> {
 /// Before the kept entry `v` leaves `kept.json`, or moves to the revision `to`: when it is
 /// kept for `published`, it is recorded published ([`publish_at`]): its address, and the files
 /// its hash list names, or, that list unreadable, its root alone with its files marked unknown.
-/// So is the entry `kept.json` has at its address now, when a viewer moved it to another
-/// revision since. When that cannot be written, an error, and the caller changes nothing.
+/// So is the entry `kept.json` has at its address now, which a viewer may have changed since,
+/// when it goes too: at `v`'s revision when `v` leaves, at any but `to` when it moves. When
+/// that cannot be written, an error, and the caller goes no further.
 fn record_leaving(held: &Held, store: &FsStore, v: &KeptVideo, to: Option<&str>) -> io::Result<()> {
     let on_disk = Kept::load(&held.dir().join(KEPT_FILE))?;
-    let there = on_disk.get(&v.a).filter(|there| there.root != v.root);
+    let there = on_disk.get(&v.a).filter(|there| *there != v);
+    let goes = |e: &KeptVideo| to.map_or(e.root == v.root, |to| e.root != to);
     for v in [Some(v), there].into_iter().flatten() {
-        if v.files_deletable() || to == Some(v.root.as_str()) {
+        if v.files_deletable() || !goes(v) {
             continue;
         }
         publish_at(held, |p| match entry_files(store, v) {
@@ -1678,6 +1713,22 @@ fn record_leaving(held: &Held, store: &FsStore, v: &KeptVideo, to: Option<&str>)
         })?;
     }
     Ok(())
+}
+
+/// [`record_leaving`], off the runtime, for a video that moves to the revision `to`.
+async fn record_moving(held: Held, store: &FsStore, v: &KeptVideo, to: &str) -> io::Result<()> {
+    let (store, v, to) = (store.clone(), v.clone(), to.to_owned());
+    tokio::task::spawn_blocking(move || record_leaving(&held, &store, &v, Some(&to)))
+        .await
+        .map_err(io::Error::other)?
+}
+
+/// Pause the entry of `a` in `list`, when it is at the revision `root`: at another, a viewer
+/// has moved it since, and it is the viewer's.
+fn pause_at(list: &mut Kept, a: &str, root: &str) {
+    if let Some(v) = list.get_mut(a).filter(|v| v.root == root) {
+        v.paused = true;
+    }
 }
 
 /// `change` made to the entry of `v`'s address in `list`, or to `v` itself, put in the list,
@@ -2097,7 +2148,7 @@ mod tests {
         let stray = store.put(b"a file no hash list names").unwrap();
         let added = vec![named[0].clone(), stray.clone()];
         library
-            .forget_added(store.clone(), BTreeSet::new(), added)
+            .forget_added(store.clone(), BTreeSet::new, added)
             .await;
         assert!(store.has(&named[0]), "a kept video names it");
         assert!(!store.has(&stray));
@@ -2107,7 +2158,7 @@ mod tests {
         let stray = store.put(b"another file no hash list names").unwrap();
         let held = BTreeSet::from(["cd".repeat(32)]);
         library
-            .forget_added(store.clone(), held, vec![stray.clone()])
+            .forget_added(store.clone(), || held, vec![stray.clone()])
             .await;
         assert!(store.has(&stray));
         let _ = fs::remove_dir_all(&dir);
@@ -2132,7 +2183,7 @@ mod tests {
         };
         unknown.write(&record).unwrap();
         let stray = store.put(b"a file a failed publish copied").unwrap();
-        let forget = || library.forget_added(store.clone(), BTreeSet::new(), vec![stray.clone()]);
+        let forget = || library.forget_added(store.clone(), BTreeSet::new, vec![stray.clone()]);
 
         forget().await;
         assert!(
@@ -2892,9 +2943,71 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// An entry a viewer moved to another revision since is the viewer's: a removal here takes
+    /// this library's revision and its files, and leaves that one as it is, not paused; and an
+    /// add that came to nothing puts back the entry it had replaced.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_revision_a_viewer_moved_an_entry_to_stays_the_viewer_s() {
+        let dir = tmp("moved");
+        let path = dir.join(KEPT_FILE);
+        let daemon = node(&dir).await;
+        let store = daemon.store();
+        let creator = Keys::generate().public_key().to_hex();
+        let (a, added) = (
+            address(&creator, "moved-video-1"),
+            address(&creator, "added-video-1"),
+        );
+        let mine = store.put(b"a segment of this one alone").unwrap();
+        let theirs = store.put(b"a segment of the viewer's").unwrap();
+        let root = store.put(&list_naming("moved-video-1", &[&mine])).unwrap();
+        let next = store
+            .put(&list_naming("moved-video-1", &[&theirs]))
+            .unwrap();
+        let mut kept = Kept::default();
+        kept.insert(entry(&a, &root, 1, 1));
+        kept.save(&path).unwrap();
+        let library = Library::open(&path, 10).unwrap();
+        let watched = |a: &str, root: &str| KeptVideo {
+            reasons: Reasons::default(),
+            ..entry(a, root, 1, 2)
+        };
+        change_kept("viewer", &locked(&dir), |k| {
+            k.insert(watched(&a, &next));
+            k.insert(watched(&added, &"5".repeat(64)));
+        })
+        .unwrap();
+        let before = Kept::load(&path).unwrap();
+
+        assert!(library.remove(&daemon, &a, true).await.unwrap() > 0);
+        assert!(!library.lock().kept.contains(&a));
+        assert!(!store.has(&mine) && !store.has(&root));
+        assert!(store.has(&theirs) && store.has(&next));
+        assert_eq!(
+            Kept::load(&path).unwrap(),
+            before,
+            "the viewer's, as it was"
+        );
+
+        let wrote = KeptVideo {
+            paused: true,
+            ..entry(&added, &"6".repeat(64), 1, 3)
+        };
+        library
+            .commit(&locked(&dir), &mut library.lock(), |k| {
+                k.insert(wrote.clone());
+            })
+            .unwrap();
+        assert!(Kept::load(&path).unwrap().get(&added).unwrap().paused);
+        library.unrecord(&wrote, &before).await.unwrap();
+        assert!(!library.lock().kept.contains(&added));
+        assert_eq!(Kept::load(&path).unwrap(), before);
+        daemon.shutdown().await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// While another program holds the lock on the directory and does not let go, a change is
-    /// refused after [`shared::LOCK_WAIT`], as `internal`, and neither file changes, nor what
-    /// the library knows; once it lets go, the change goes ahead.
+    /// refused after [`shared::LOCK_WAIT`], as `internal`: at its first hold neither file
+    /// changes, nor what the library knows; once it lets go, the change goes ahead.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_change_that_cannot_have_the_lock_changes_nothing() {
         let dir = tmp("lock-held");

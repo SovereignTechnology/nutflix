@@ -9,7 +9,8 @@
 //!   that would take longer than [`STEP`] is done in steps, the lock let go of between two
 //!   ([`BETWEEN`]), and each step reads again what is protected.
 //! - **Waited for at most [`LOCK_WAIT`]**, asleep and not on a thread of the runtime. Past
-//!   that the change is refused and nothing is changed: the other program hangs, or is stopped.
+//!   that nothing is done under that hold, and the change is refused: the other program hangs,
+//!   or is stopped. What a change did under an earlier hold of its own stays.
 //! - **Taken last**: after the lock a program keeps its own changes in order with, and after the
 //!   lock a daemon lets go of videos under ([`crate::daemon::Daemon::letting_go`]). A
 //!   function that needs it takes the [`Held`] its caller has, so that none waits for itself:
@@ -51,7 +52,7 @@ pub struct Held {
 impl Held {
     /// Take the lock on `dir`, waiting at most [`LOCK_WAIT`]. [`io::ErrorKind::TimedOut`] when
     /// another holds it for all of that; any other error when it cannot be taken at all (the
-    /// directory is not there, say). The caller then changes nothing.
+    /// directory is not there, say). The caller then does nothing of what it wanted it for.
     pub async fn take(dir: &Path) -> io::Result<Self> {
         Self::take_by(dir, Instant::now() + LOCK_WAIT).await
     }
@@ -68,7 +69,7 @@ impl Held {
                     io::ErrorKind::TimedOut,
                     format!(
                         "another program holds {LOCK_FILE} (a node or a viewer on the same \
-                         directory that hangs, or is stopped), so nothing was changed"
+                         directory that hangs, or is stopped), so what needed it was not done"
                     ),
                 ));
             }
@@ -151,6 +152,9 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o7777, 0o600);
+        // Open for writing, as an exclusive flock on NFS needs.
+        let open = rustix::fs::fcntl_getfl(&*held._lock).unwrap();
+        assert_eq!(open & OFlags::RWMODE, OFlags::WRONLY);
         assert!(Held::try_take(&dir).unwrap().is_none());
         let clone = held.clone();
         drop(held);
