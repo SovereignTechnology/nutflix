@@ -338,9 +338,9 @@ impl Library {
 
     /// Take `evict` off the kept list ([`evict_from`]), and put `entry` in it when there is one,
     /// in one write ([`Library::commit_held`]): what the node is to let go of. One that stays in
-    /// `kept.json`, given a reason there since, stays here too, with that reason, and paused or
-    /// not as it is there: it makes no room, its files stay, and the node lets go of it only
-    /// when it is paused.
+    /// `kept.json`, given a reason there since, stays here too, as it is there (a nutflixd may
+    /// have paused it, or completed it when it was kept in part): it makes no room, its files
+    /// stay, and the node lets go of it only when it is paused.
     fn commit_evict(
         &mut self,
         held: &Held,
@@ -354,8 +354,7 @@ impl Library {
                 let there = stay.borrow().get(&v.a).cloned();
                 if let Some(there) = there {
                     if let Some(here) = k.get_mut(&v.a) {
-                        here.reasons.merge(&there.reasons);
-                        here.paused = there.paused;
+                        *here = there;
                     }
                 } else if let Some(there) = evict_from(k, v) {
                     stay.borrow_mut().insert(v.a.clone(), there);
@@ -3462,9 +3461,10 @@ mod tests {
     }
 
     /// Two videos do not fit as the viewer starts, so its node starts without them. Before they
-    /// leave the list a nutflixd on the same directory gives both a reason, and pauses one.
-    /// Both stay, with their files. The node takes up the first at once. It lets go of what it
-    /// still held of the paused one, and does not start it the next time.
+    /// leave the list a nutflixd on the same directory gives both a reason, completes the first,
+    /// kept in part until then, and pauses the other. Both stay, with their files, as the file
+    /// has them. The node takes up the first at once. It lets go of what it still held of the
+    /// paused one, and does not start it the next time.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_video_that_stays_as_room_is_made_is_shared_unless_it_is_paused() {
         let dir = tmp("stays");
@@ -3508,8 +3508,11 @@ mod tests {
             .await
             .commit_kept(&dir, |k| {
                 for (at, root) in [(&asked, &asked_root), (&paused, &paused_root)] {
+                    let partial = at == &asked;
                     k.insert(KeptVideo {
                         size,
+                        partial,
+                        renditions: partial.then(|| vec!["720p".to_owned()]),
                         ..kept_video(at, root)
                     });
                 }
@@ -3533,6 +3536,8 @@ mod tests {
                 there.reasons.insert(keep::Reason::Downloaded);
                 there.paused = at == &paused;
             }
+            let whole = k.get_mut(&asked).unwrap();
+            (whole.partial, whole.renditions, whole.size) = (false, None, 1);
         })
         .unwrap();
         let on_disk = std::fs::read(dir.join("kept.json")).unwrap();
@@ -3558,6 +3563,7 @@ mod tests {
         {
             let lib = viewer.library.lock().await;
             let kept = lib.kept.as_ref().unwrap();
+            assert_eq!(kept, &Kept::load(&dir.join("kept.json")).unwrap());
             assert!(kept.get(&paused).unwrap().paused);
             let next: Vec<&str> = to_start(kept.videos()).map(|v| v.a.as_str()).collect();
             assert_eq!(next, [asked.as_str()]);
