@@ -22,7 +22,16 @@
 //!   that serves nothing, never the one beacons name (NFX-18 §4: nutflixd's `keep_on_request`
 //!   does that). Kept videos share a disk cap (20 GiB unless set): the least recently
 //!   watched make room, never the one playing. A play that ends before the minute keeps
-//!   nothing: its files go when the next play starts, or at the next start. A video paused in
+//!   nothing: its files go when the next play starts, or at the next start.
+//! - **Delete only what this app fetched itself.** A nutflixd may use the same store, and may
+//!   seed videos from it that only its command line names, whether or not it runs now. So each
+//!   file this app puts there is listed (`fetched.txt`, [`Written`]), and nothing else is ever
+//!   deleted: not at the end of a play, not by a removal or to make room, not at the start. A
+//!   video whose hash list this app did not put there is another program's, and loses no file.
+//!   Without the list (it is missing, or cannot be read) nothing in the store is known to be
+//!   this app's, and it stays. A file that no longer matches its sha256 is no copy of anything:
+//!   the node drops it, whoever's it is, to fetch it again, and the new one is still theirs.
+//! - **Share a directory with a nutflixd's library** (control.md §4.7). A video paused in
 //!   a nutflixd library that wrote this `kept.json` (control.md §4.7) is neither fetched nor
 //!   seeded, and no play keeps it again; whenever the list is written, each entry keeps why it
 //!   is kept and whether it is paused. A file that library's record of what this node
@@ -36,8 +45,8 @@
 //!   read (so which files are its is not known), the entry stays as it is.
 //! - **History**: what was watched, when, and where playback was, in `history.json` (at most
 //!   [`keep::MAX_HISTORY`] videos), shown with each one's kept and seeding state. Removing a
-//!   video from it deletes this computer's copy too, but never the files of a video this node
-//!   published. It never leaves this computer.
+//!   video from it deletes this computer's copy too, but never a file this app did not fetch,
+//!   nor the files of a video this node published. It never leaves this computer.
 //! - **Seeder ratings, if you choose to** (NFX-16, read-only): with the user's npub and at
 //!   least one general relay set, the node reads the user's follow and mute lists and the
 //!   ratings of those they follow, and tries well-rated seeders first. Ratings only order
@@ -48,7 +57,8 @@
 //!
 //! State lives in the app data directory: `node.key` (the node's Nostr key, mode 0600,
 //! never printed), `settings.json` (relays, sharing, the notice, the cap, ratings),
-//! `kept.json`, `history.json`, and `store/` (content by sha256).
+//! `kept.json`, `history.json`, `fetched.txt` (the files in the store this app put there), and
+//! `store/` (content by sha256).
 //!
 //! Test mode (`NUTFLIX_VIEWER_TEST` = `{"a", "relays", "iroh_relays", "share", "keep_after_s",
 //! "rating_root", "general_relays"}` JSON, optional `NUTFLIX_VIEWER_DATA` = data directory):
@@ -65,7 +75,7 @@ use http_body_util::BodyExt as _;
 use nfx_proto::Verified;
 use nfx_proto::manifest::Manifest;
 use nutflixd::daemon::{Config, Daemon, VideoState};
-use nutflixd::keep::{self, Budget, FsStore, History, Kept, KeptVideo};
+use nutflixd::keep::{self, Budget, FsStore, History, Kept, KeptVideo, Written};
 use nutflixd::key;
 use nutflixd::library::{Protected, change_kept};
 use nutflixd::shared::{self, Held};
@@ -78,6 +88,8 @@ use tokio::sync::{Mutex, RwLock};
 const WATCH_TIMEOUT: Duration = Duration::from_secs(150);
 /// Seconds of a video played before it is kept (NFX-18 §2.1).
 const KEEP_AFTER: f64 = 60.0;
+/// The list of the files in the store this app put there itself ([`Written`]).
+const FETCHED: &str = "fetched.txt";
 /// The settings file's format. A file without it is from before keeping, when sharing was
 /// opt-in.
 const SETTINGS_VERSION: u32 = 1;
@@ -396,6 +408,9 @@ struct AppState {
     /// The files the player was given, by root: what played, and so which renditions are
     /// kept. Only the playing video's are kept.
     served: StdMutex<BTreeMap<String, BTreeSet<String>>>,
+    /// The files in the store this app put there itself (`fetched.txt`): the only ones it ever
+    /// deletes ([`AppState::store`]).
+    fetched: Arc<Written>,
     /// Seconds played before a video is kept.
     keep_after: f64,
     test: Option<TestConfig>,
@@ -410,8 +425,12 @@ impl AppState {
         self.dir.join("store")
     }
 
+    /// The store, with what tells this app's own files in it from those another program put
+    /// there: a nutflixd may use the same one.
     fn store(&self) -> Result<FsStore, String> {
-        FsStore::open(self.store_dir()).map_err(|e| e.to_string())
+        FsStore::open(self.store_dir())
+            .map(|store| store.recording(self.fetched.clone()))
+            .map_err(|e| e.to_string())
     }
 
     /// A node for `settings`. While kept videos are seeded, each one [`to_start`] names is
@@ -440,6 +459,7 @@ impl AppState {
         let daemon = Daemon::start(Config {
             keys: Some(keys),
             store: self.store_dir(),
+            written: Some(self.fetched.clone()),
             relays: settings.relays.clone(),
             iroh_relays,
             internal_origin: true,
@@ -514,7 +534,7 @@ impl AppState {
             for v in to_start(&stay) {
                 seeded.insert(v.root.clone());
                 let started = daemon.seed(&v.a, &v.root, v.renditions.as_deref()).await;
-                logged("starting a video that stays kept", started.map(drop));
+                logged("starting a video that stays kept", started);
             }
         }
         evicted
@@ -579,9 +599,15 @@ impl AppState {
             let store = self.store()?;
             match sweep_store(&lib, &store, &self.dir).await {
                 Ok(0) => {}
-                Ok(n) => nutflixd::status!("nutflix-viewer: deleted {n} files no kept video uses"),
+                Ok(n) => nutflixd::status!(
+                    "nutflix-viewer: deleted {n} files of its own that no kept video uses"
+                ),
                 Err(e) => nutflixd::status!("nutflix-viewer: sweeping the store: {e}"),
             }
+            logged(
+                FETCHED,
+                self.fetched.compact(store.dir(), keep::write_atomic),
+            );
         }
         Ok(())
     }
@@ -743,7 +769,7 @@ fn write_settings(path: &Path, settings: &Settings) -> Result<(), String> {
     }
 }
 
-fn logged<E: std::fmt::Display>(what: &str, r: Result<(), E>) {
+fn logged<T, E: std::fmt::Display>(what: &str, r: Result<T, E>) {
     if let Err(e) = r {
         nutflixd::status!("nutflix-viewer: {what}: {e}");
     }
@@ -896,10 +922,12 @@ fn record_if_published(
     }
 }
 
-/// Delete every file in the store that no kept video uses, but those [`protected`] names: what
-/// plays left behind when the app stopped before they ended ([`keep::sweep`]). How many went.
-/// Nothing while `kept.json` cannot be read, and nothing, an error, while which files
-/// `published.json` protects is not known. In steps, as [`delete_unowned`].
+/// Delete the videos this app put in the store itself that no kept video uses, but the files
+/// [`protected`] names: what plays left behind when the app stopped before they ended
+/// ([`keep::sweep_own_until`]). How many files went. Every other file stays: a nutflixd may seed
+/// it, from the same store, for its command line alone, which no list here names. Nothing while
+/// `kept.json` cannot be read, and nothing, an error, while which files `published.json`
+/// protects is not known. In steps, as [`delete_unowned`].
 async fn sweep_store(lib: &Library, store: &FsStore, dir: &Path) -> Result<usize, String> {
     let Some(kept) = &lib.kept else {
         return Ok(0);
@@ -912,7 +940,7 @@ async fn sweep_store(lib: &Library, store: &FsStore, dir: &Path) -> Result<usize
             let there = protected(&held, kept, store)?;
             let mut roots = kept.roots();
             roots.extend(there.roots.iter().map(String::as_str));
-            let (went, done) = keep::sweep_until(store, &roots, &there.files, Some(until))
+            let (went, done) = keep::sweep_own_until(store, &roots, &there.files, Some(until))
                 .map_err(|e| e.to_string())?;
             deleted += went;
             if done {
@@ -923,20 +951,23 @@ async fn sweep_store(lib: &Library, store: &FsStore, dir: &Path) -> Result<usize
     }
 }
 
-/// Delete the files of the video `root` but those a kept video or the one playing uses,
-/// whatever its address (two addresses may share a hash list), and those [`protected`] names.
-/// Nothing while `kept.json` cannot be read; nothing, an error, while which files
-/// `published.json` protects is not known. In steps of a second at most, each under the lock
-/// on `dir` ([`hold`]) and each reading again what is protected, so that a nutflixd on the
-/// same directory never waits long, and what it comes to protect in between is spared.
+/// Delete the files of the video `root` that this app put in the store itself, but those a kept
+/// video or the one playing uses, whatever its address (two addresses may share a hash list),
+/// and those [`protected`] names ([`keep::delete_own_until`]). How many of its files stay
+/// though no kept video uses them. A video whose hash list this app did not put there loses
+/// nothing: a nutflixd may seed it from the same store. Nothing goes while `kept.json` cannot
+/// be read; nothing, an error, while which files `published.json` protects is not known. In
+/// steps of a second at most, each under the lock on `dir` ([`hold`]) and each reading again
+/// what is protected, so that a nutflixd on the same directory never waits long, and what it
+/// comes to protect in between is spared.
 async fn delete_unowned(
     lib: &Library,
     store: &FsStore,
     dir: &Path,
     root: &str,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     let Some(kept) = &lib.kept else {
-        return Ok(());
+        return Ok(0);
     };
     loop {
         {
@@ -945,11 +976,11 @@ async fn delete_unowned(
             let there = protected(&held, kept, store)?;
             let mut roots = lib.protected_roots();
             roots.extend(there.roots.iter().map(String::as_str));
-            let (_, done) =
-                keep::delete_video_until(store, root, &roots, &there.files, Some(until))
+            let (left, done) =
+                keep::delete_own_until(store, root, &roots, &there.files, Some(until))
                     .map_err(|e| format!("its files could not all be deleted: {e}"))?;
             if done {
-                return Ok(());
+                return Ok(left);
             }
         }
         tokio::time::sleep(shared::BETWEEN).await;
@@ -960,7 +991,8 @@ async fn delete_unowned(
 /// kept or playing at the address stays, [`Daemon::release`]), then delete its files as
 /// [`delete_unowned`] does. It waits in [`Library::pending`] until both are done, so that
 /// what fails is tried again ([`retry_pending`]): an error then. While `kept.json` cannot be
-/// read it waits too, and nothing is let go of or deleted: the list may name it.
+/// read it waits too, and nothing is let go of or deleted: the list may name it. How many of
+/// its files stay for good, as [`delete_unowned`] says.
 async fn drop_video(
     lib: &mut Library,
     daemon: Option<&Daemon>,
@@ -968,7 +1000,7 @@ async fn drop_video(
     dir: &Path,
     a: &str,
     root: &str,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     let key = (a.to_owned(), root.to_owned());
     lib.pending.insert(key.clone());
     if lib.kept.is_none() {
@@ -981,9 +1013,9 @@ async fn drop_video(
             "the node could not let go of it ({e}); its files stay until it does"
         ));
     }
-    delete_unowned(lib, store, dir, root).await?;
+    let left = delete_unowned(lib, store, dir, root).await?;
     lib.pending.remove(&key);
-    Ok(())
+    Ok(left)
 }
 
 /// Try again what [`drop_video`] could not finish ([`Library::pending`]). A revision that
@@ -1011,8 +1043,9 @@ async fn retry_pending(lib: &mut Library, daemon: Option<&Daemon>, store: &FsSto
 }
 
 /// The play ended. Unless it is kept at the revision that played, the node lets it go and
-/// its files are deleted: a play shorter than the minute keeps nothing (NFX-18 §2.1). While
-/// `kept.json` cannot be read, nothing is let go or deleted: it waits ([`drop_video`]).
+/// what this app fetched for it is deleted: a play shorter than the minute keeps nothing
+/// (NFX-18 §2.1). While `kept.json` cannot be read, nothing is let go or deleted: it waits
+/// ([`drop_video`]).
 async fn end_play(
     lib: &mut Library,
     daemon: Option<&Daemon>,
@@ -1025,7 +1058,9 @@ async fn end_play(
     let ended = if lib.kept_at(&play.a, &play.root).is_some() {
         Ok(())
     } else {
-        drop_video(lib, daemon, store, dir, &play.a, &play.root).await
+        drop_video(lib, daemon, store, dir, &play.a, &play.root)
+            .await
+            .map(drop)
     };
     retry_pending(lib, daemon, store, dir).await;
     ended
@@ -1273,13 +1308,15 @@ async fn undo_keep(
 /// cannot be written, or its hash list cannot be read, so which files are its is not known),
 /// nothing changes, and the error says why. The revision kept here alone leaves `kept.json`:
 /// one a nutflixd on the same directory added or published at the address since stays its own.
+/// How many of its files stay, though no kept video uses them: those this app did not put in
+/// the store ([`delete_unowned`]), and those `published.json` names.
 async fn remove_video(
     lib: &mut Library,
     daemon: Option<&Daemon>,
     store: &FsStore,
     dir: &Path,
     a: &str,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     if !lib.reload_kept(dir) {
         return Err(format!(
             "{UNREADABLE}; this computer's copy is left as it is"
@@ -1315,10 +1352,11 @@ async fn remove_video(
         .filter(|(p, _)| p == a)
         .map(|(_, root)| root.clone())
         .collect();
-    let mut failed = None;
+    let (mut left, mut failed) = (0, None);
     for root in &roots {
-        if let Err(e) = drop_video(lib, daemon, store, dir, a, root).await {
-            failed = failed.or(Some(e));
+        match drop_video(lib, daemon, store, dir, a, root).await {
+            Ok(stay) => left += stay,
+            Err(e) => failed = failed.or(Some(e)),
         }
     }
     if let Some(e) = failed {
@@ -1334,7 +1372,7 @@ async fn remove_video(
         ));
     }
     retry_pending(lib, daemon, store, dir).await;
-    Ok(())
+    Ok(left)
 }
 
 fn plain(status: StatusCode, text: &str) -> Response<Vec<u8>> {
@@ -1812,11 +1850,12 @@ fn history_items(
 }
 
 /// Remove a video from the history, and this computer's copy with it: it is no longer
-/// kept or seeded, and its files are deleted ([`remove_video`]), but never those of a video
-/// this node published. The page stops it first if it is playing. An error says what is left
-/// to do; removing it again does it.
+/// kept or seeded, and its files are deleted ([`remove_video`]), but never those this app did
+/// not fetch, nor those of a video this node published. The page stops it first if it is
+/// playing. How many of its files stay, which the page says. An error says what is left to do;
+/// removing it again does it.
 #[tauri::command]
-async fn remove(state: State<'_, AppState>, a: String) -> Result<(), String> {
+async fn remove(state: State<'_, AppState>, a: String) -> Result<usize, String> {
     // One at a time with settings changes: no node is started on a kept list this changes.
     let _ops = state.ops.lock().await;
     let daemon = state.daemon().await;
@@ -2007,6 +2046,17 @@ fn load_settings(path: &Path) -> Settings {
         .unwrap_or_default()
 }
 
+/// The list of the files this app put in the store itself. While it cannot be read, those of
+/// before this start are not known, so they stay, and the file is left as it is.
+fn load_fetched(dir: &Path) -> Written {
+    Written::open(dir.join(FETCHED)).unwrap_or_else(|e| {
+        nutflixd::status!(
+            "nutflix-viewer: {FETCHED}: {e}; nothing fetched before this start is deleted"
+        );
+        Written::default()
+    })
+}
+
 fn main() {
     let test: Option<TestConfig> = std::env::var("NUTFLIX_VIEWER_TEST")
         .ok()
@@ -2059,6 +2109,7 @@ fn main() {
                 nutflixd::status!("nutflix-viewer: history.json: {e}; starting a new one");
                 History::default()
             });
+            let fetched = load_fetched(&dir);
             let keep_after = test
                 .as_ref()
                 .and_then(|t| t.keep_after_s)
@@ -2071,6 +2122,7 @@ fn main() {
                 library: Mutex::new(Library::new(kept, history)),
                 ops: Mutex::new(()),
                 served: StdMutex::new(BTreeMap::new()),
+                fetched: Arc::new(fetched),
                 keep_after,
                 test: test.clone(),
             };
@@ -2114,10 +2166,11 @@ mod tests {
     use super::{
         DEFAULT_CAP_GIB, Decision, Library, PAUSED, Play, SETTINGS_VERSION, Settings, SettingsForm,
         UNREADABLE, UNREADABLE_PUBLISHED, checked, drop_video, end_play, history_items,
-        keep_playing, keep_state, load_settings, remove_video, served_file, sweep_store, to_start,
+        keep_playing, keep_state, load_fetched, load_settings, remove_video, retry_pending,
+        served_file, sweep_store, to_start,
     };
     use nutflixd::daemon::{Config, Daemon, VideoState};
-    use nutflixd::keep::{self, FsStore, History, Kept, KeptVideo};
+    use nutflixd::keep::{self, ContentStore as _, FsStore, History, Kept, KeptVideo};
     use nutflixd::library::{Library as NodeLibrary, change_kept};
     use nutflixd::shared::Held;
 
@@ -2347,15 +2400,20 @@ mod tests {
         d
     }
 
-    /// `bytes` written into `store` by hand, under their sha256 (this crate reaches no store
-    /// trait): that sha256.
+    /// The store in `dir` as this app opens it: what it puts there is this app's.
+    fn own_store(dir: &Path) -> FsStore {
+        node_store(dir).recording(std::sync::Arc::new(load_fetched(dir)))
+    }
+
+    /// The same store as another program opens it, a nutflixd say: what it puts there is not
+    /// this app's.
+    fn node_store(dir: &Path) -> FsStore {
+        FsStore::open(dir.join("store")).unwrap()
+    }
+
+    /// `bytes` put into `store`: their sha256.
     fn put(store: &FsStore, bytes: &[u8]) -> String {
-        let sha: String = nfx_proto::sha256(bytes)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        std::fs::write(store.dir().join(&sha), bytes).unwrap();
-        sha
+        store.put(bytes).unwrap()
     }
 
     /// A video of two renditions (720p, 360p: an init and two segments each) put whole in
@@ -2455,7 +2513,7 @@ mod tests {
     #[tokio::test]
     async fn with_the_budget_spent_what_played_is_kept_as_far_as_it_played() {
         let dir = tmp("partly");
-        let store = FsStore::open(dir.join("store")).unwrap();
+        let store = own_store(&dir);
         let (root, seg) = two_renditions(&store);
         let mut lib = library(&dir);
         lib.play = playing("v", &root);
@@ -2502,7 +2560,7 @@ mod tests {
     #[tokio::test]
     async fn an_unreadable_kept_list_is_never_taken_for_an_empty_one() {
         let dir = tmp("unreadable");
-        let store = FsStore::open(dir.join("store")).unwrap();
+        let store = own_store(&dir);
         let (root, seg) = two_renditions(&store);
         std::fs::write(dir.join("kept.json"), b"not a list").unwrap();
         let mut lib = Library::new(None, History::default());
@@ -2543,7 +2601,7 @@ mod tests {
     #[tokio::test]
     async fn nothing_is_let_go_of_while_the_kept_list_cannot_be_read() {
         let dir = tmp("unknown-owner");
-        let store = FsStore::open(dir.join("store")).unwrap();
+        let store = own_store(&dir);
         let (root, _) = small_video(&store, "w");
         let mut lib = Library::new(None, History::default());
         assert!(
@@ -2568,7 +2626,7 @@ mod tests {
     #[tokio::test]
     async fn a_removal_that_fails_halfway_loses_no_revision() {
         let dir = tmp("remove-halfway");
-        let store = FsStore::open(dir.join("store")).unwrap();
+        let store = own_store(&dir);
         let (kept_root, stuck) = small_video(&store, "old");
         let (played_root, _) = small_video(&store, "new");
         let mut lib = library(&dir);
@@ -2577,10 +2635,17 @@ mod tests {
             .unwrap();
         lib.history.record("v", "t", 1);
         lib.play = playing("v", &played_root);
-        // A directory under a file's name: unlinking it fails, whoever runs the test.
-        std::fs::remove_file(store.dir().join(&stuck)).unwrap();
-        std::fs::create_dir(store.dir().join(&stuck)).unwrap();
-        std::fs::write(store.dir().join(&stuck).join("in"), b"").unwrap();
+        // A directory under a file's name, with the file's time, so that it passes for this
+        // app's: unlinking it fails, whoever runs the test.
+        let path = store.dir().join(&stuck);
+        let at = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("in"), b"").unwrap();
+        std::fs::File::open(&path)
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
 
         assert!(
             remove_video(&mut lib, None, &store, &dir, "v")
@@ -2608,7 +2673,7 @@ mod tests {
     #[tokio::test]
     async fn a_minute_played_before_the_notice_is_answered_keeps_once_it_is() {
         let dir = tmp("notice");
-        let store = FsStore::open(dir.join("store")).unwrap();
+        let store = own_store(&dir);
         let (root, seg) = two_renditions(&store);
         let mut lib = library(&dir);
         lib.play = playing("v", &root);
@@ -2651,7 +2716,7 @@ mod tests {
     #[tokio::test]
     async fn a_removal_is_saved_before_anything_goes_and_spares_a_root_kept_elsewhere() {
         let dir = tmp("remove");
-        let store = FsStore::open(dir.join("store")).unwrap();
+        let store = own_store(&dir);
         let (root, _) = two_renditions(&store);
         let mut lib = library(&dir);
         lib.commit_kept(&dir, |k| {
@@ -2702,7 +2767,7 @@ mod tests {
     #[tokio::test]
     async fn a_video_paused_in_a_library_is_neither_started_nor_kept_again() {
         let dir = tmp("paused");
-        let store = FsStore::open(dir.join("store")).unwrap();
+        let store = own_store(&dir);
         let (root, seg) = two_renditions(&store);
         let (old, _) = small_video(&store, "old");
         let a = |id: &str| format!("38504:{}:nfx:testnet:1:{id}", "a".repeat(64));
@@ -2763,12 +2828,12 @@ mod tests {
 
     /// A video this node published, removed from a nutflixd library without its files: it
     /// leaves `kept.json` and stays in `published.json`. The sweep at the viewer's next start
-    /// leaves its files (they may be the only copy), and so does the end of a play of it; a file
-    /// nothing names still goes.
+    /// leaves its files (they may be the only copy), and so does the end of a play of it; a video
+    /// of this app's own that nothing names still goes.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_published_video_removed_without_its_files_keeps_them_through_the_start_sweep() {
         let dir = tmp("published-sweep");
-        let store = FsStore::open(dir.join("store")).unwrap();
+        let store = own_store(&dir);
         let (root, seg) = small_video(&store, "own");
         let a = format!("38504:{}:nfx:testnet:1:video-own", "a".repeat(64));
         let path = dir.join("kept.json");
@@ -2790,12 +2855,12 @@ mod tests {
         let node_library = NodeLibrary::open(&path, u64::MAX).unwrap();
         assert_eq!(node_library.remove(&node, &a, false).await.unwrap(), 0);
         node.shutdown().await;
-        let left = put(&store, b"what a play left");
+        let (left, _) = small_video(&store, "left");
 
         // The viewer starts on the same directory: its list no longer names the video.
         let mut lib = library(&dir);
         assert!(!lib.kept.as_ref().unwrap().contains(&a));
-        assert_eq!(sweep_store(&lib, &store, &dir).await, Ok(1));
+        assert_eq!(sweep_store(&lib, &store, &dir).await, Ok(3));
         assert!(keep::is_whole(&store, &root), "the published copy stays");
         assert!(!store.dir().join(&left).exists());
         // A play of it ends: the node lets go of it, and none of its files is deleted.
@@ -2813,9 +2878,9 @@ mod tests {
     #[tokio::test]
     async fn nothing_is_deleted_while_the_published_record_cannot_be_read() {
         let dir = tmp("published-unreadable");
-        let store = FsStore::open(dir.join("store")).unwrap();
+        let store = own_store(&dir);
         let (root, _) = small_video(&store, "w");
-        let left = put(&store, b"what a play left");
+        let (left, _) = small_video(&store, "left");
         std::fs::write(dir.join("published.json"), b"[{}]").unwrap();
         let mut lib = Library::new(Some(Kept::default()), History::default());
 
@@ -2837,7 +2902,7 @@ mod tests {
             .unwrap();
         assert!(lib.pending.is_empty());
         assert!(!store.dir().join(&root).exists());
-        assert_eq!(sweep_store(&lib, &store, &dir).await, Ok(1));
+        assert_eq!(sweep_store(&lib, &store, &dir).await, Ok(3));
         assert!(!store.dir().join(&left).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2850,7 +2915,7 @@ mod tests {
     #[tokio::test]
     async fn a_published_entry_is_recorded_before_it_leaves_the_list() {
         let dir = tmp("published-first");
-        let store = FsStore::open(dir.join("store")).unwrap();
+        let store = own_store(&dir);
         let (old, old_seg) = small_video(&store, "old");
         let (gone, gone_seg) = small_video(&store, "gone");
         let (new, seg) = two_renditions(&store);
@@ -2933,10 +2998,10 @@ mod tests {
     #[tokio::test]
     async fn a_published_entry_whose_hash_list_cannot_be_read_stays_as_it_is() {
         let dir = tmp("published-no-list");
-        let store = FsStore::open(dir.join("store")).unwrap();
+        let store = own_store(&dir);
         let (old, old_seg) = small_video(&store, "old");
         let (new, seg) = two_renditions(&store);
-        let left = put(&store, b"what a play left");
+        let (left, _) = small_video(&store, "left");
         let a = format!("38504:{}:nfx:testnet:1:video-own", "a".repeat(64));
         let mut lib = library(&dir);
         lib.commit_kept(&dir, |k| {
@@ -2993,7 +3058,7 @@ mod tests {
                 .get(&a)
                 .is_some_and(|v| v.root == new)
         );
-        assert_eq!(sweep_store(&lib, &store, &dir).await, Ok(1));
+        assert_eq!(sweep_store(&lib, &store, &dir).await, Ok(3));
         assert!(keep::is_whole(&store, &old) && keep::is_whole(&store, &new));
         assert!(!store.dir().join(&left).exists());
         let _ = std::fs::remove_dir_all(&dir);
@@ -3002,11 +3067,11 @@ mod tests {
     /// A video this node published, its hash list damaged and its segment still here, removed
     /// from a nutflixd library without its files: the record names its root and marks its files
     /// unknown. The sweep at the viewer's next start then deletes nothing, and says why. Once
-    /// the hash list is back, the sweep spares the video's files and deletes what nothing names.
+    /// the hash list is back, the sweep spares the video's files and deletes what a play left.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_published_video_removed_with_its_files_unknown_stops_the_start_sweep() {
         let dir = tmp("published-unknown-sweep");
-        let store = FsStore::open(dir.join("store")).unwrap();
+        let store = own_store(&dir);
         let (root, seg) = small_video(&store, "own");
         let a = format!("38504:{}:nfx:testnet:1:video-own", "a".repeat(64));
         let path = dir.join("kept.json");
@@ -3030,7 +3095,7 @@ mod tests {
         let node_library = NodeLibrary::open(&path, u64::MAX).unwrap();
         assert_eq!(node_library.remove(&node, &a, false).await.unwrap(), 0);
         node.shutdown().await;
-        let left = put(&store, b"what a play left");
+        let (left, _) = small_video(&store, "left");
 
         // The viewer starts on the same directory: its sweep deletes nothing.
         let lib = library(&dir);
@@ -3039,9 +3104,9 @@ mod tests {
         assert!(e.starts_with(UNREADABLE_PUBLISHED), "{e}");
         assert!(store.dir().join(&seg).exists() && store.dir().join(&left).exists());
 
-        // Its hash list back: the sweep spares the video and deletes what nothing names.
+        // Its hash list back: the sweep spares the video and deletes what a play left.
         std::fs::write(store.dir().join(&root), &list).unwrap();
-        assert_eq!(sweep_store(&lib, &store, &dir).await, Ok(1));
+        assert_eq!(sweep_store(&lib, &store, &dir).await, Ok(3));
         assert!(keep::is_whole(&store, &root));
         assert!(!store.dir().join(&left).exists());
         let _ = std::fs::remove_dir_all(&dir);
@@ -3055,11 +3120,11 @@ mod tests {
     #[tokio::test]
     async fn what_a_node_changed_in_the_list_since_stays_changed() {
         let dir = tmp("list-shared");
-        let store = FsStore::open(dir.join("store")).unwrap();
+        let store = own_store(&dir);
         let (new, seg) = two_renditions(&store);
         let (old, _) = small_video(&store, "old");
         let (theirs, _) = small_video(&store, "theirs");
-        let left = put(&store, b"what a play left");
+        let (left, _) = small_video(&store, "left");
         let a = |id: &str| format!("38504:{}:nfx:testnet:1:{id}", "a".repeat(64));
         let (gone, paused, asked, watched, added) = (
             a("video-gone"),
@@ -3153,7 +3218,7 @@ mod tests {
         super::delete_unowned(&lib, &store, &dir, &theirs)
             .await
             .unwrap();
-        assert_eq!(sweep_store(&lib, &store, &dir).await, Ok(1));
+        assert_eq!(sweep_store(&lib, &store, &dir).await, Ok(3));
         assert!(!store.dir().join(&left).exists());
         for root in [&new, &old, &theirs] {
             assert!(keep::is_whole(&store, root), "{root}");
@@ -3231,7 +3296,7 @@ mod tests {
     #[tokio::test]
     async fn an_undone_keep_leaves_the_revision_a_node_published_meanwhile() {
         let dir = tmp("undo-published");
-        let store = FsStore::open(dir.join("store")).unwrap();
+        let store = own_store(&dir);
         let (old, _) = small_video(&store, "old");
         let (new, _) = small_video(&store, "new");
         let a = format!("38504:{}:nfx:testnet:1:video-play", "a".repeat(64));
@@ -3275,7 +3340,7 @@ mod tests {
     #[tokio::test]
     async fn room_that_could_not_be_made_is_made_at_the_end_of_a_play() {
         let dir = tmp("room-later");
-        let store = FsStore::open(dir.join("store")).unwrap();
+        let store = own_store(&dir);
         let (new, _) = small_video(&store, "new");
         let (old, _) = small_video(&store, "old");
         let a = |id: &str| format!("38504:{}:nfx:testnet:1:{id}", "a".repeat(64));
@@ -3327,7 +3392,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_keep_the_node_refuses_takes_nothing_off_the_list() {
         let dir = tmp("refused");
-        let store = FsStore::open(dir.join("store")).unwrap();
+        let store = own_store(&dir);
         let (new, seg) = two_renditions(&store);
         let (old, _) = small_video(&store, "old");
         let (room, _) = small_video(&store, "room");
@@ -3392,7 +3457,7 @@ mod tests {
     #[tokio::test]
     async fn a_revision_a_node_published_since_is_not_this_viewer_s_to_remove() {
         let dir = tmp("moved");
-        let store = FsStore::open(dir.join("store")).unwrap();
+        let store = own_store(&dir);
         let (third, seg) = two_renditions(&store);
         let (old, _) = small_video(&store, "old");
         let (theirs, _) = small_video(&store, "theirs");
@@ -3455,6 +3520,7 @@ mod tests {
             library: tokio::sync::Mutex::new(library(dir)),
             ops: tokio::sync::Mutex::new(()),
             served: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            fetched: std::sync::Arc::new(load_fetched(dir)),
             keep_after: super::KEEP_AFTER,
             test: None,
         }
@@ -3468,7 +3534,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_video_that_stays_as_room_is_made_is_shared_unless_it_is_paused() {
         let dir = tmp("stays");
-        let store = FsStore::open(dir.join("store")).unwrap();
+        let store = own_store(&dir);
         let (asked_root, _) = two_renditions_of(&store, "video-asked");
         let (paused_root, _) = two_renditions_of(&store, "video-paused");
         let meta = serde_json::json!({
@@ -3573,5 +3639,281 @@ mod tests {
         node.shutdown().await;
         relay.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A nutflixd that `nutflixd run --seed <a> --store <dir>/store [--state <state>]` starts,
+    /// seeding [`two_renditions`], put in that store before by another program than the viewer:
+    /// only its command line names it. With it the relay both use, the video's address, its
+    /// root and a segment.
+    async fn seeding_by_command_line(
+        dir: &Path,
+        state: Option<PathBuf>,
+    ) -> (Daemon, Daemon, String, String, String) {
+        let (root, seg) = two_renditions(&node_store(dir));
+        let meta =
+            serde_json::json!({ "root": root, "video": "nfx:testnet:1:video-two", "segs": 8 });
+        std::fs::write(dir.join("nfx.json"), meta.to_string()).unwrap();
+        let package = nutflixd::package::Package::open(dir).unwrap();
+        let creator = nutflixd::key::create(&dir.join("creator.key")).unwrap();
+        let about = nutflixd::publish::About {
+            title: "named",
+            ..Default::default()
+        };
+        let (event, manifest) = nutflixd::publish::sign_package(&creator, &package, about)
+            .await
+            .unwrap();
+        let relay = Daemon::start(Config {
+            store: dir.join("relay-store"),
+            embed_relay: Some("127.0.0.1:0".parse().unwrap()),
+            namespaces: vec![nfx_proto::namespace::Namespace::parse("nfx:testnet:1").unwrap()],
+            no_portmapper: true,
+            ..Config::default()
+        })
+        .await
+        .unwrap();
+        let a = manifest.a_tag();
+        let node = Daemon::start(Config {
+            keys: Some(nutflixd::key::create(&dir.join("seeder.key")).unwrap()),
+            store: dir.join("store"),
+            state,
+            relays: vec![relay.relay_url.clone().unwrap()],
+            seed: vec![a.clone()],
+            no_portmapper: true,
+            ..Config::default()
+        })
+        .await
+        .unwrap();
+        node.relays().publish(&event).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            while node.state().get(&a) != Some(&VideoState::Seeding) {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("never seeded: {:?}", node.state()));
+        (node, relay, a, root, seg)
+    }
+
+    /// The viewer on `dir`, started as the app starts it, its relay `relay`'s.
+    async fn started(dir: &Path, relay: &Daemon) -> super::AppState {
+        if !dir.join("node.key").exists() {
+            nutflixd::key::create(&dir.join("node.key")).unwrap();
+        }
+        let settings = Settings {
+            relays: vec![relay.relay_url.clone().unwrap()],
+            ..sharing()
+        };
+        let viewer = viewer(dir, &settings);
+        viewer.boot(&settings).await.unwrap();
+        viewer
+    }
+
+    async fn stop(viewer: super::AppState) {
+        let daemon = viewer.daemon.write().await.take();
+        daemon.unwrap().shutdown().await;
+    }
+
+    /// A nutflixd seeds a video that only its command line names, from the viewer's store and
+    /// with a state directory of its own, so both run at once. The viewer's start leaves the
+    /// video's files, and a write another program has under way.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_start_leaves_what_a_running_node_s_command_line_names() {
+        let dir = tmp("named-running");
+        let (node, relay, a, root, seg) =
+            seeding_by_command_line(&dir, Some(dir.join("node-state"))).await;
+        let store = node_store(&dir);
+        let write = store.dir().join(format!(".tmp-{}-1-0", "a".repeat(64)));
+        std::fs::write(&write, b"half a segm").unwrap();
+        let viewer = started(&dir, &relay).await;
+        assert_eq!(node.state().get(&a), Some(&VideoState::Seeding));
+        assert!(
+            store.dir().join(&seg).exists() && keep::is_whole(&store, &root),
+            "the viewer deleted what the node seeds"
+        );
+        assert!(write.exists(), "the viewer deleted a write under way");
+        stop(viewer).await;
+        node.shutdown().await;
+        relay.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// As [`a_start_leaves_what_a_running_node_s_command_line_names`], the node's state in the
+    /// store, where it is by default, and the node stopped: it finds its files at its next
+    /// start.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_start_leaves_what_a_stopped_node_s_command_line_named() {
+        let dir = tmp("named-stopped");
+        let (node, relay, _, root, seg) = seeding_by_command_line(&dir, None).await;
+        node.shutdown().await;
+        drop(node);
+        let store = node_store(&dir);
+        let viewer = started(&dir, &relay).await;
+        assert!(
+            store.dir().join(&seg).exists() && keep::is_whole(&store, &root),
+            "the viewer deleted what the node seeds at its next start"
+        );
+        stop(viewer).await;
+        relay.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A play too short to keep, in the viewer, of the video a running nutflixd's command line
+    /// names: its end leaves the files, which were there before it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_end_of_a_play_leaves_what_a_node_s_command_line_names() {
+        let dir = tmp("named-played");
+        let (node, relay, a, root, seg) =
+            seeding_by_command_line(&dir, Some(dir.join("node-state"))).await;
+        let viewer = started(&dir, &relay).await;
+        let daemon = viewer.daemon().await.unwrap();
+        daemon.watch(&a, super::WATCH_TIMEOUT).await.unwrap();
+        let store = viewer.store().unwrap();
+        {
+            let mut lib = viewer.library.lock().await;
+            lib.play = playing(&a, &root);
+            end_play(&mut lib, Some(&*daemon), &store, &dir)
+                .await
+                .unwrap();
+            assert!(lib.pending.is_empty(), "nothing is left to do");
+        }
+        assert!(
+            store.dir().join(&seg).exists() && keep::is_whole(&store, &root),
+            "the end of the play deleted what the node seeds"
+        );
+        drop(daemon);
+        stop(viewer).await;
+        node.shutdown().await;
+        relay.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What the viewer's node fetches from another is the viewer's own, and listed: when the app
+    /// stops before the play ends, its next start deletes it, and the list names nothing then.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_the_viewer_fetched_for_a_play_cut_short_goes_at_its_next_start() {
+        let (dir, seeder) = (tmp("fetched"), tmp("fetched-seeder"));
+        let (node, relay, a, root, _) = seeding_by_command_line(&seeder, None).await;
+        let viewer = started(&dir, &relay).await;
+        let daemon = viewer.daemon().await.unwrap();
+        daemon.watch(&a, super::WATCH_TIMEOUT).await.unwrap();
+        drop(daemon);
+        stop(viewer).await;
+        let store = own_store(&dir);
+        assert!(store.wrote(&root), "fetched, listed, and still here");
+
+        let viewer = started(&dir, &relay).await;
+        assert!(!store.has(&root));
+        assert_eq!(std::fs::read(dir.join(super::FETCHED)).unwrap(), b"");
+        stop(viewer).await;
+        node.shutdown().await;
+        relay.shutdown().await;
+        for d in [&dir, &seeder] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// A video is kept that another program put in the store, and one this app fetched, with a
+    /// file of the other's in it. Removed by the user, or making room (at the end of a play, or
+    /// as the node starts), both leave the list, and only what this app fetched is deleted. A
+    /// segment it fetched for the other program's video stays too. A removal says how many
+    /// files stay.
+    #[tokio::test]
+    async fn a_removal_and_making_room_leave_what_the_viewer_did_not_fetch() {
+        for how in ["removed", "room at an end", "room at a start"] {
+            let dir = tmp("not-ours");
+            let node = node_store(&dir);
+            let (theirs, seg) = small_video(&node, "theirs");
+            std::fs::remove_file(node.dir().join(&seg)).unwrap();
+            let shared = put(&node, b"ours segment");
+            let store = own_store(&dir);
+            assert_eq!(put(&store, b"theirs segment"), seg);
+            let (ours, first) = small_video(&store, "ours");
+            assert_eq!(first, shared, "a file of the other program's");
+            assert!(store.wrote(&seg) && store.wrote(&ours));
+            assert!(!store.wrote(&theirs) && !store.wrote(&shared));
+            let mut lib = library(&dir);
+            lib.commit_kept(&dir, |k| {
+                k.insert(kept_video("theirs", &theirs));
+                k.insert(kept_video("ours", &ours));
+            })
+            .await
+            .unwrap();
+            match how {
+                "removed" => {
+                    let theirs = remove_video(&mut lib, None, &store, &dir, "theirs").await;
+                    let ours = remove_video(&mut lib, None, &store, &dir, "ours").await;
+                    assert_eq!((theirs, ours), (Ok(3), Ok(1)));
+                }
+                "room at an end" => {
+                    lib.over_cap = Some(0);
+                    retry_pending(&mut lib, None, &store, &dir).await;
+                    assert!(lib.over_cap.is_none());
+                }
+                _ => {
+                    let viewer = viewer(&dir, &sharing());
+                    let (_, evict, known) = viewer.within_cap(0).await;
+                    let mut l = viewer.library.lock().await;
+                    let evicted = super::take_off(&mut l, &dir, evict, 0).await;
+                    assert_eq!(evicted.len(), 2);
+                    drop(l);
+                    viewer.settle(None, &BTreeSet::new(), &evicted, known).await;
+                }
+            }
+            assert!(lib.pending.is_empty(), "{how}");
+            assert!(
+                Kept::load(&dir.join("kept.json"))
+                    .unwrap()
+                    .videos()
+                    .is_empty()
+            );
+            assert!(keep::is_whole(&store, &theirs), "{how}");
+            assert!(store.has(&shared) && !store.has(&ours), "{how}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Without its list the viewer takes nothing in the store for its own, and deletes nothing:
+    /// the list missing, or there but not readable (it is then left as it is), or naming files
+    /// that are not the ones there, as when the app stopped before they came and a node fetched
+    /// them since.
+    #[tokio::test]
+    async fn without_its_list_the_viewer_deletes_nothing() {
+        for how in ["missing", "unreadable", "of other files"] {
+            let dir = tmp("no-list");
+            let (root, _) = small_video(&own_store(&dir), "played");
+            let list = dir.join(super::FETCHED);
+            match how {
+                "missing" => std::fs::remove_file(&list).unwrap(),
+                "unreadable" => {
+                    std::fs::remove_file(&list).unwrap();
+                    std::fs::create_dir(&list).unwrap();
+                }
+                _ => {
+                    let text = std::fs::read_to_string(&list).unwrap();
+                    let earlier: String = text
+                        .lines()
+                        .filter_map(|l| l.split_once(' '))
+                        .map(|(name, _)| format!("{name} 1797984000000000000\n"))
+                        .collect();
+                    assert_eq!(earlier.lines().count(), 3);
+                    std::fs::write(&list, earlier).unwrap();
+                }
+            }
+            let store = own_store(&dir);
+            let mut lib = library(&dir);
+            assert_eq!(sweep_store(&lib, &store, &dir).await, Ok(0), "{how}");
+            lib.play = playing("v", &root);
+            end_play(&mut lib, None, &store, &dir).await.unwrap();
+            assert!(lib.pending.is_empty(), "{how}");
+            assert_eq!(remove_video(&mut lib, None, &store, &dir, "v").await, Ok(0));
+            assert!(keep::is_whole(&store, &root), "{how}");
+            // What it fetches from now on is its own again, listed or not.
+            let (next, _) = small_video(&store, "next");
+            lib.play = playing("n", &next);
+            end_play(&mut lib, None, &store, &dir).await.unwrap();
+            assert!(!store.has(&next), "{how}");
+            assert_eq!(list.is_dir(), how == "unreadable");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

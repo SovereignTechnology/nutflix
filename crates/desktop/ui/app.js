@@ -200,7 +200,7 @@ async function refreshHistory() {
       remove.type = 'button';
       remove.dataset.a = h.a;
       remove.dataset.action = 'remove';
-      remove.title = h.kept ? 'Remove it from the history and delete the copy kept on this computer' : 'Remove it from the history';
+      remove.title = h.kept ? 'Remove it from the history and delete the copy this app fetched' : 'Remove it from the history';
       remove.addEventListener('click', () => removeVideo(h.a));
       li.append(info, again, remove);
       return li;
@@ -225,8 +225,11 @@ async function removeVideo(a) {
     $('title').textContent = '';
   }
   try {
-    await invoke('remove', { a });
-    say("Removed from the history, and this computer's copy deleted.");
+    // How many of its files stay: those that are not this app's to delete.
+    const stay = await invoke('remove', { a });
+    say(stay > 0
+      ? `Removed from the history. ${stay} of its files stay on this computer: this app has no record that it fetched them, or this node published them.`
+      : "Removed from the history, and this computer's copy deleted.");
   } catch (e) {
     say(String(e));
   }

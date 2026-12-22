@@ -481,8 +481,9 @@ true. A viewer built from this tree, started on a library's directory, honors bo
 neither fetches nor seeds a paused video and no play of it keeps it again, it makes room
 only with videos kept for `watched` alone, and it keeps both fields whenever it writes the
 list. It also reads the record of what the node published (`published.json`, §4.8) and
-never deletes a file the record names: not in the sweep of the store at its start, nor when
-a play ends or a video is removed. While the record is there but cannot be read, or the
+never deletes a file the record names: not when it clears the store at its start, nor when
+a play ends or a video is removed. The viewer deletes only files it put in the store itself,
+as the end of this section says. While the record is there but cannot be read, or the
 files of a video the node published are not known (§4.8), it deletes nothing at all, and
 says so on stderr. Before an entry kept for `published` leaves the list (a removal) or makes
 way for another revision (a play kept), it adds that entry to the record, as `remove` does
@@ -520,11 +521,28 @@ that would make room in the viewer, but was given a reason by the node meanwhile
 viewer's list as well: the viewer goes on with it as before, or takes it up when it makes the
 room as its own node starts, unless the node's user paused it. Then the viewer lets go of it,
 and its files stay.
-**Known limits:** a viewer built before the lock takes none, so what it writes may still undo
-a change made meanwhile (another reason to run none there). And the lock covers only what the
-two files name: the sweep at a viewer's start deletes the files of a video that only
-`nutflixd`'s command line names (`--seed`, `--fetch`, `--pull`) from a store the two share, and
-those of one only being watched there.
+**Known limit:** a viewer built before the lock takes none, so what it writes may still undo
+a change made meanwhile (another reason to run none there).
+
+The two files do not name everything `nutflixd` needs: a video that only its command line
+names (`--seed`, `--fetch`, `--pull`), one only being watched there, or the library of a node
+whose state is in another directory (`--state`; by default `<store>/.nutflixd`). So the viewer
+deletes only what it fetched itself. It lists each file it puts in the store in `fetched.txt`,
+in its own directory, once the file is in its place: the sha256 and the file's modification
+time. It deletes a file only when both are as listed, and only of a video whose hash list it
+put there too: a node fetches a video's hash list first, so one that another program had first
+loses nothing, not even what the viewer fetched for it. That holds for every deletion of the
+viewer's: at the end of a play, for a removal, to make room, and at its start, which clears
+what plays left behind when it stopped before they ended. Another program's temporary files
+stay as well. A list that is missing, cannot be read or misses a file never leads to a
+deletion: the file stays, and the viewer's README says how to clear such files by hand. A
+removal of a video in the shared library that `nutflixd` fetched takes it off the list, its
+files stay, and the viewer says so.
+**Known limits:** the viewer cannot know that a node came to count on a file after the viewer
+fetched it. A video the viewer put in the store first, and that a command line names later
+(or one that shares files with it), is still the viewer's to delete, and the node then has to
+fetch it again. Give a node that seeds from its command line a store of its own. And a viewer
+built before this deletes, at its start, every file its two lists do not name.
 
 ### 4.8 `remove` (destructive)
 

@@ -9,11 +9,13 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use nfx_proto::hashlist::verify_file;
 use nfx_proto::sha256;
 
+use crate::written::Written;
 use crate::{NodeError, Result};
 
 /// Whether `s` can name a file: 64 lowercase hex.
@@ -88,7 +90,9 @@ pub trait ContentStore: Send + Sync {
 pub struct FsStore {
     dir: PathBuf,
     /// Files dropped by [`ContentStore::remove`], shared by every clone.
-    removed: std::sync::Arc<AtomicU64>,
+    removed: Arc<AtomicU64>,
+    /// Where each file this store puts in the directory is noted ([`FsStore::recording`]).
+    written: Option<Arc<Written>>,
 }
 
 impl FsStore {
@@ -96,8 +100,33 @@ impl FsStore {
         fs::create_dir_all(dir.as_ref())?;
         Ok(Self {
             dir: dir.as_ref().canonicalize()?,
-            removed: std::sync::Arc::new(AtomicU64::new(0)),
+            removed: Arc::new(AtomicU64::new(0)),
+            written: None,
         })
+    }
+
+    /// Note each file this store, and every clone of it, puts in the directory in `written`,
+    /// so that they are told from those another program put there ([`FsStore::wrote`]).
+    #[must_use]
+    pub fn recording(mut self, written: Arc<Written>) -> Self {
+        self.written = Some(written);
+        self
+    }
+
+    /// Where what this store puts in the directory is noted, if anywhere.
+    #[must_use]
+    pub fn written(&self) -> Option<&Arc<Written>> {
+        self.written.as_ref()
+    }
+
+    /// Whether the file `sha256` is here and is one that the list this store notes its files in
+    /// names ([`Written`]). Never, for a store that notes none.
+    #[must_use]
+    pub fn wrote(&self, sha256: &str) -> bool {
+        let (Some(written), Some(path)) = (&self.written, self.file(sha256)) else {
+            return false;
+        };
+        fs::symlink_metadata(path).is_ok_and(|there| written.is_ours(sha256, &there))
     }
 
     #[must_use]
@@ -127,7 +156,8 @@ impl ContentStore for FsStore {
 
     /// A fresh temp file per write (created exclusively, never shared between writers),
     /// synced, then renamed over the final name: readers see the old file or the whole
-    /// new one, and concurrent writers of one sha256 cannot truncate each other.
+    /// new one, and concurrent writers of one sha256 cannot truncate each other. One that is
+    /// new there is noted as this program's, when it keeps a list ([`FsStore::recording`]).
     fn raw_write(&self, sha256: &str, bytes: &[u8]) -> Result<()> {
         let path = self
             .file(sha256)
@@ -141,7 +171,13 @@ impl ContentStore for FsStore {
             let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
             file.write_all(bytes)?;
             file.sync_all()?;
-            fs::rename(&tmp, &path)?;
+            match &self.written {
+                Some(written) => {
+                    drop(file);
+                    written.place(sha256, &tmp, &path)?;
+                }
+                None => fs::rename(&tmp, &path)?,
+            }
             File::open(&self.dir)?.sync_all()
         })();
         if written.is_err() {
@@ -154,6 +190,9 @@ impl ContentStore for FsStore {
         let Some(path) = self.file(sha256) else {
             return Ok(());
         };
+        if let Some(written) = &self.written {
+            written.dropping(sha256, &path);
+        }
         match fs::remove_file(path) {
             Ok(()) => {
                 self.removed.fetch_add(1, Ordering::Relaxed);
@@ -176,8 +215,6 @@ impl ContentStore for FsStore {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
-
-    use std::sync::Arc;
 
     use super::*;
 
