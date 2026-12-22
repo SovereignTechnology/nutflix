@@ -504,7 +504,8 @@ under one hold, and changes only the entry it means to, so neither writes over w
 other wrote meanwhile: a file one recorded published stays recorded, and an entry one removed
 or paused is not brought back, nor resumed, by the other's next write. An entry the other
 moved to another revision meanwhile is the other's: a removal, a video making room or a change
-undone here leaves it as it is (a `pause`, a `resume` and a `publish` act on the address,
+undone here leaves it as it is. So does a change undone here to one the other published, or
+gave a reason of its own, at the very revision this one had put there (a `pause`, a `resume` and a `publish` act on the address,
 whichever revision it is at). A deletion reads both
 files under the same hold and spares what either names; one that takes longer than a second
 lets go of the lock between steps, and each step reads them again. Neither holds it while it

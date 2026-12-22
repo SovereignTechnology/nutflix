@@ -298,11 +298,13 @@ struct Inner {
     epochs: BTreeMap<String, u64>,
     /// The last lifecycle given.
     epoch: u64,
-    /// Videos recorded stopped (paused, or paused on their way out or off a revision) whose
-    /// release failed, by address: the revision that release was to let go of. A pause
-    /// finishes that release and no more ([`Daemon::release_leftovers`]), so it never ends a
-    /// watch of the video begun since; a removal releases the video again.
-    unreleased: BTreeMap<String, String>,
+    /// The revisions whose release failed, by address, each until it is let go of or kept
+    /// again: of videos recorded stopped (paused, or paused on their way out or off a
+    /// revision), or one a publish started and could not record. Kept here, and not left to the
+    /// node, which forgets what it has to let go of when it is started again. A pause finishes
+    /// those releases and no more ([`Library::finish_releases`]), so it never ends a watch of
+    /// the video begun since; a removal releases the revision kept again, and finishes them.
+    unreleased: BTreeMap<String, BTreeSet<String>>,
     /// The videos the node's command line names (`seed`, `fetch` or `pull`), as the last
     /// [`Library::configure`] found them: the command line's, which no change here touches.
     commanded: BTreeSet<String>,
@@ -340,6 +342,22 @@ impl Inner {
             return Err(LibraryError::Pinned);
         }
         Ok(())
+    }
+
+    /// The release of `a` at `root` failed: what it left is let go of later.
+    fn left(&mut self, a: &str, root: &str) {
+        let left = self.unreleased.entry(a.to_owned()).or_default();
+        left.insert(root.to_owned());
+    }
+
+    /// `a` at `root` is let go of, or kept again: nothing of it is left to let go of.
+    fn settled(&mut self, a: &str, root: &str) {
+        if let Some(left) = self.unreleased.get_mut(a) {
+            left.remove(root);
+            if left.is_empty() {
+                self.unreleased.remove(a);
+            }
+        }
     }
 
     /// Forget all that is known of `a` while the node runs: it left the library.
@@ -777,23 +795,10 @@ impl Library {
         if let Some(old) = moved {
             // Paused at it already: only what an earlier release left there, as a pause tried
             // again; a watch of the video begun since is a life of its own, and plays on.
-            let left = if old.paused {
-                self.lock().unreleased.get(&a).cloned()
-            } else {
-                Some(old.root.clone())
-            };
-            if let Some(left) = left {
-                let released = if old.paused {
-                    daemon.release_leftovers(&a, &left).await
-                } else {
-                    daemon.release(&a, &left).await
-                };
-                if let Err(e) = released {
-                    self.lock().unreleased.insert(a.clone(), left);
-                    return Err(e.into());
-                }
+            if !old.paused {
+                self.release(daemon, &a, &old.root).await?;
             }
-            self.lock().unreleased.remove(&a);
+            self.finish_releases(daemon, &a).await?;
         }
         let started = daemon.seed(&a, &root, None).await?;
         let now = unix_now();
@@ -825,7 +830,7 @@ impl Library {
         if recorded.is_ok() {
             let mut inner = self.lock();
             inner.paused_in.remove(&a);
-            inner.unreleased.remove(&a);
+            inner.settled(&a, &root);
             inner.renew(&a);
         }
         if let Err(e) = recorded {
@@ -833,7 +838,7 @@ impl Library {
                 if before.is_some() {
                     // Recorded at this revision still, or paused at the one before: a pause
                     // or a removal of the entry finishes letting go of this one.
-                    self.lock().unreleased.insert(a.clone(), root.clone());
+                    self.lock().left(&a, &root);
                 } else {
                     crate::status!(
                         "nutflixd: publish: the node has not let go of all of a video it could not record yet"
@@ -902,7 +907,10 @@ impl Library {
     /// is not in the store yet, nothing is taken out: what it will name is not known. Nothing
     /// is taken out either while what this node published is not all known
     /// ([`protected`]: the record cannot be read, or a video it published has a hash
-    /// list that cannot be read here), as no removal deletes anything then; nor when the lock
+    /// list that cannot be read here), as no removal deletes anything then; and a hash list
+    /// this publish put back for a root the record marks unknown stays, with what it names:
+    /// without it, no file could be deleted again (the record names every file of this
+    /// publish by now, so the others it names say nothing here). Nothing either when the lock
     /// on the directory cannot be had. Under the change lock and that one, and off the runtime;
     /// the record, and what a viewer keeps, are read from disk. `held` is asked once both are
     /// had, so that it names what the node came to hold while this waited.
@@ -930,7 +938,11 @@ impl Library {
             let Ok(there) = protected(&dir, &list, &store) else {
                 return false;
             };
+            let Ok(record) = Published::load(&dir.dir().join(PUBLISHED_FILE)) else {
+                return false;
+            };
             roots.extend(there.roots);
+            roots.extend(record.files_unknown);
             let mut named = BTreeSet::new();
             for root in &roots {
                 let Some(files) = named_by(&store, root) else {
@@ -1005,7 +1017,10 @@ impl Library {
         let (refused, admitted) = (&mut refusal, &mut recorded);
         let added = daemon
             .add_when(a, timeout, move |manifest, size| async move {
-                match self.admit(a, &manifest, size, deadline).await {
+                match self
+                    .admit(daemon.store(), a, &manifest, size, deadline)
+                    .await
+                {
                     Ok(wrote) => *admitted = Some(wrote),
                     Err(e) => *refused = Some(e),
                 }
@@ -1047,7 +1062,7 @@ impl Library {
             // which is not logged (its video id may hold a key).
             let released = tokio::time::timeout_at(deadline, daemon.release(a, &root)).await;
             if !matches!(released, Ok(Ok(()))) {
-                self.lock().unreleased.insert(a.to_owned(), root.clone());
+                self.lock().left(a, &root);
                 crate::status!(
                     "nutflixd: add: the node has not let go of all of a video it could not record resumed yet"
                 );
@@ -1068,6 +1083,7 @@ impl Library {
     /// the directory ends `by` the add's deadline.
     async fn admit(
         &self,
+        store: &FsStore,
         a: &str,
         manifest: &Verified<Manifest>,
         size: u64,
@@ -1100,6 +1116,8 @@ impl Library {
             reasons: Reasons::of(Reason::Downloaded),
             paused: true,
         };
+        // An entry it replaces, which a viewer kept: recorded, when it is one of this node's own.
+        record_moving(held.clone(), store, &entry, &entry.root).await?;
         let before = Kept::load(&self.dir.join(KEPT_FILE))?;
         let mut inner = self.lock();
         self.commit(&held, &mut inner, |k| k.insert(entry.clone()))?;
@@ -1109,14 +1127,14 @@ impl Library {
 
     /// Undo an admission ([`Library::admit`]) of an add that came to nothing: the video leaves
     /// the library, and `kept.json` has again the entry a viewer kept at its address, if it had
-    /// one, with what the viewer did to it since ([`Kept::undo_insert`]).
+    /// one, with what the viewer did to it since ([`Kept::undo`]).
     async fn unrecord(&self, wrote: &KeptVideo, before: &Kept) -> io::Result<()> {
         let held = self.hold().await?;
         let mut inner = self.lock();
         self.commit_each(
             &held,
             &mut inner,
-            |k| k.undo_insert(wrote, before),
+            |k| k.undo(&wrote.a, before, |k| k.insert(wrote.clone())),
             |k| drop(k.remove(&wrote.a)),
         )?;
         inner.forget(&wrote.a);
@@ -1166,20 +1184,19 @@ impl Library {
     pub async fn pause(&self, daemon: &Daemon, a: &str) -> Result<(), LibraryError> {
         parse_a_tag(a).map_err(|_| LibraryError::Invalid("a"))?;
         let _ops = self.ops.lock().await;
-        let (root, renditions, left) = {
+        let (root, renditions, paused) = {
             let inner = self.lock();
             let v = inner.kept.get(a).ok_or(LibraryError::NotFound)?;
             inner.changeable(a)?;
             // Paused already: what an earlier release left is all there is to do.
-            let left = if v.paused {
-                let left = inner.unreleased.get(a).cloned();
-                Some(left.ok_or(LibraryError::Conflict("paused already"))?)
-            } else {
-                None
-            };
-            (v.root.clone(), v.renditions.clone(), left)
+            if v.paused && !inner.unreleased.contains_key(a) {
+                return Err(LibraryError::Conflict("paused already"));
+            }
+            (v.root.clone(), v.renditions.clone(), v.paused)
         };
-        if left.is_none() {
+        // A retry never releases the video as it runs now: a watch of it admitted since the
+        // release that failed is a life of its own, which only its own release ends.
+        if !paused {
             let held = self.hold().await?;
             // By address, at whichever revision a viewer has it now: neither starts it again.
             self.stop_recorded(&held, daemon, a, |k| {
@@ -1187,23 +1204,42 @@ impl Library {
                     v.paused = true;
                 }
             })?;
+            drop(held);
+            self.release(daemon, a, &root).await?;
         }
-        // A retry never releases the video as it runs now: a watch of it admitted since the
-        // release that failed is a life of its own, which only its own release ends.
-        let released = match &left {
-            Some(left) => daemon.release_leftovers(a, left).await,
-            None => daemon.release(a, &root).await,
-        };
-        if let Err(e) = released {
-            let root = left.unwrap_or(root);
-            self.lock().unreleased.insert(a.to_owned(), root);
-            return Err(e.into());
-        }
-        self.lock().unreleased.remove(a);
+        self.finish_releases(daemon, a).await?;
         // Counted once: nothing of it changes while it is paused. A list that began to count
         // it while the node let go of it may have seen less: its count is dropped.
         let held = count(daemon.store(), &root, renditions.as_deref());
         self.lock().counted(a, held);
+        Ok(())
+    }
+
+    /// The node lets go of `a` at `root` ([`Daemon::release`]). What a release that fails
+    /// leaves is noted ([`Inner::unreleased`]).
+    async fn release(&self, daemon: &Daemon, a: &str, root: &str) -> Result<(), LibraryError> {
+        let released = daemon.release(a, root).await;
+        let mut inner = self.lock();
+        match released {
+            Ok(()) => {
+                inner.settled(a, root);
+                Ok(())
+            }
+            Err(e) => {
+                inner.left(a, root);
+                Err(e.into())
+            }
+        }
+    }
+
+    /// Let go of what releases of `a` that failed left ([`Inner::unreleased`]), and no more
+    /// ([`Daemon::release_leftovers`]). One that fails again stays noted, and is the error.
+    async fn finish_releases(&self, daemon: &Daemon, a: &str) -> Result<(), LibraryError> {
+        let left = self.lock().unreleased.get(a).cloned().unwrap_or_default();
+        for root in left {
+            daemon.release_leftovers(a, &root).await?;
+            self.lock().settled(a, &root);
+        }
         Ok(())
     }
 
@@ -1253,7 +1289,7 @@ impl Library {
                 let mut inner = self.lock();
                 self.resumed(&held, &mut inner, a).map(|()| {
                     inner.paused_in.remove(a);
-                    inner.unreleased.remove(a);
+                    inner.settled(a, &root);
                     inner.renew(a);
                 })
             }
@@ -1261,7 +1297,7 @@ impl Library {
         };
         if let Err(e) = recorded {
             if started && daemon.release(a, &root).await.is_err() {
-                self.lock().unreleased.insert(a.to_owned(), root.clone());
+                self.lock().left(a, &root);
             }
             // The node may have fetched more of it meanwhile: the count its pause took goes,
             // and the next list counts again.
@@ -1328,11 +1364,8 @@ impl Library {
                 self.stop_recorded(&held, daemon, a, |k| pause_at(k, a, &v.root))?;
             }
         }
-        if let Err(e) = daemon.release(a, &v.root).await {
-            self.lock().unreleased.insert(a.to_owned(), v.root.clone());
-            return Err(e.into());
-        }
-        self.lock().unreleased.remove(a);
+        self.release(daemon, a, &v.root).await?;
+        self.finish_releases(daemon, a).await?;
         let mut deleted = 0;
         if delete_files {
             let gone = self.delete_in_steps(daemon, &v).await;
@@ -2178,7 +2211,7 @@ mod tests {
         let list = list_naming("own-video-1", &[&segment]);
         let root = hex::encode(nfx_proto::sha256(&list));
         let unknown = Published {
-            videos: BTreeMap::from([(own, BTreeSet::from([root.clone()]))]),
+            videos: BTreeMap::from([(own.clone(), BTreeSet::from([root.clone()]))]),
             files_unknown: BTreeSet::from([root.clone()]),
         };
         unknown.write(&record).unwrap();
@@ -2195,9 +2228,23 @@ mod tests {
         forget().await;
         assert!(store.has(&stray), "the record cannot be read");
 
-        unknown.write(&record).unwrap();
-        forget().await;
-        assert!(!store.has(&stray));
+        // Back by a publish that then failed: the hash list stays, or the files it names would
+        // be unknown again, and nothing deleted. A file of that publish it does not name goes,
+        // though the record names it.
+        let fresh = store.put(b"a file of the package alone").unwrap();
+        let both = BTreeSet::from([root.clone(), fresh.clone()]);
+        let recorded = unknown.adding(&own, both).unwrap();
+        recorded.write(&record).unwrap();
+        library
+            .forget_added(
+                store.clone(),
+                BTreeSet::new,
+                vec![stray.clone(), root.clone(), fresh.clone()],
+            )
+            .await;
+        assert!(!store.has(&stray) && !store.has(&fresh));
+        assert!(store.has(&root) && store.has(&segment));
+        assert!(protected(&locked(&dir), &Kept::default(), &store).is_ok());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3001,6 +3048,52 @@ mod tests {
         library.unrecord(&wrote, &before).await.unwrap();
         assert!(!library.lock().kept.contains(&added));
         assert_eq!(Kept::load(&path).unwrap(), before);
+        daemon.shutdown().await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A revision a publish started, could not record and could not let go of is let go of by the
+    /// next pause or removal of the entry, though the entry is at another revision and the node
+    /// was started again since, which forgets what it had left to let go of.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pause_and_a_removal_let_go_of_what_a_failed_publish_left() {
+        let dir = tmp("left");
+        let path = dir.join(KEPT_FILE);
+        let creator = Keys::generate().public_key().to_hex();
+        let ids = ["paused-video-1", "removed-video-1"];
+        let mut daemon = node(&dir).await;
+        let mut kept = Kept::default();
+        let mut left = Vec::new();
+        for (n, id) in ids.into_iter().enumerate() {
+            let old = daemon.store().put(&list_naming(id, &[])).unwrap();
+            let segment = daemon.store().put(format!("{n}").as_bytes()).unwrap();
+            let new = list_naming(id, &[&segment]);
+            let new = daemon.store().put(&new).unwrap();
+            let a = address(&creator, id);
+            // Kept at the older revision; the newer one's tags are there.
+            let tag = format!("{}meta", nfx_node::seed::tag_prefix(&new));
+            let hash = iroh_blobs::HashAndFormat::raw(iroh_blobs::Hash::new(&new));
+            let tags = daemon.node().blobs().tags();
+            tags.set(tag, hash).await.unwrap();
+            kept.insert(entry(&a, &old, 1, 1));
+            left.push((a, new));
+        }
+        kept.save(&path).unwrap();
+        let library = Library::open(&path, u64::MAX).unwrap();
+        for (a, new) in &left {
+            library.lock().left(a, new);
+        }
+        daemon.shutdown().await;
+        daemon = node(&dir).await;
+        let roots = daemon.node().seeded_roots().await.unwrap();
+        assert!(left.iter().all(|(_, new)| roots.contains(new)), "{roots:?}");
+
+        library.pause(&daemon, &left[0].0).await.unwrap();
+        let roots = daemon.node().seeded_roots().await.unwrap();
+        assert!(!roots.contains(&left[0].1) && roots.contains(&left[1].1));
+        library.remove(&daemon, &left[1].0, false).await.unwrap();
+        assert!(daemon.node().seeded_roots().await.unwrap().is_empty());
+        assert!(library.lock().unreleased.is_empty());
         daemon.shutdown().await;
         let _ = fs::remove_dir_all(&dir);
     }
