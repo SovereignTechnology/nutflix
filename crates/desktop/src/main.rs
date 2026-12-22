@@ -55,6 +55,7 @@
 //! the page plays that address by itself, reports each step on stdout as JSON lines and
 //! exits with `RESULT PASS|FAIL`.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
@@ -333,6 +334,38 @@ impl Library {
             .map_err(|e| format!("the list of kept videos could not be saved: {e}"))?;
         change(kept);
         Ok(())
+    }
+
+    /// Take `evict` off the kept list ([`evict_from`]), and put `entry` in it when there is one,
+    /// in one write ([`Library::commit_held`]): those that left it. One that stays in
+    /// `kept.json`, given a reason there since, stays here too, with that reason: it makes no
+    /// room, and the node goes on with it.
+    fn commit_evict(
+        &mut self,
+        held: &Held,
+        mut evict: Vec<KeptVideo>,
+        entry: Option<&KeptVideo>,
+    ) -> Result<Vec<KeptVideo>, String> {
+        // What the file says, which is changed first, holds for the list here.
+        let stay: RefCell<BTreeMap<String, keep::Reasons>> = RefCell::default();
+        self.commit_held(held, |k| {
+            for v in &evict {
+                let there = stay.borrow().get(&v.a).cloned();
+                if let Some(reasons) = there {
+                    if let Some(here) = k.get_mut(&v.a) {
+                        here.reasons.merge(&reasons);
+                    }
+                } else if let Some(reasons) = evict_from(k, v) {
+                    stay.borrow_mut().insert(v.a.clone(), reasons);
+                }
+            }
+            if let Some(entry) = entry {
+                keep_in(k, entry);
+            }
+        })?;
+        let stay = stay.into_inner();
+        evict.retain(|v| !stay.contains_key(&v.a));
+        Ok(evict)
     }
 
     /// Save the history: an error only when the file was left as it was ([`keep::renamed`]).
@@ -713,18 +746,18 @@ async fn hold(dir: &Path) -> Result<Held, String> {
 
 /// Take the kept video `v`, evicted to make room, off `list`, unless it is there at another
 /// revision, or for more than having been watched: a nutflixd on the same directory may have
-/// added or published it for its user since.
-fn evict_from(list: &mut Kept, v: &KeptVideo) {
-    if list
-        .get(&v.a)
-        .is_some_and(|there| there.root == v.root && there.reasons.watched_only())
-    {
-        list.remove(&v.a);
+/// added or published it for its user since. Its reasons, when that revision stays for them.
+fn evict_from(list: &mut Kept, v: &KeptVideo) -> Option<keep::Reasons> {
+    let there = list.get(&v.a).filter(|there| there.root == v.root)?;
+    if !there.reasons.watched_only() {
+        return Some(there.reasons.clone());
     }
+    list.remove(&v.a);
+    None
 }
 
-/// Take `evict` off the kept list, saved ([`evict_from`]), so that it fits under `cap`: what
-/// made room. When it cannot be saved, nothing: they stay kept, and room is made at the next
+/// Take `evict` off the kept list, saved ([`Library::commit_evict`]), so that it fits under
+/// `cap`: what made room. When it cannot be saved, nothing: they stay kept, and room is made at the next
 /// removal or end of a play ([`Library::over_cap`]).
 async fn take_off(
     lib: &mut Library,
@@ -733,17 +766,21 @@ async fn take_off(
     cap: u64,
 ) -> Vec<KeptVideo> {
     lib.over_cap = Some(cap);
-    if !evict.is_empty()
-        && let Err(e) = lib
-            .commit_kept(dir, |k| {
-                for v in &evict {
-                    evict_from(k, v);
-                }
-            })
-            .await
-    {
-        nutflixd::status!("nutflix-viewer: making room under the cap: {e}; tried again later");
-        return Vec::new();
+    let mut evicted = Vec::new();
+    if !evict.is_empty() {
+        let left = match hold(dir).await {
+            Ok(held) => lib.commit_evict(&held, evict, None),
+            Err(e) => Err(e),
+        };
+        match left {
+            Ok(left) => evicted = left,
+            Err(e) => {
+                nutflixd::status!(
+                    "nutflix-viewer: making room under the cap: {e}; tried again later"
+                );
+                return Vec::new();
+            }
+        }
     }
     // Still over it when one that plays, or is being watched, would have to go.
     if let Some(kept) = &lib.kept
@@ -751,7 +788,7 @@ async fn take_off(
     {
         lib.over_cap = None;
     }
-    evict
+    evicted
 }
 
 /// Make the room that could not be made before ([`Library::over_cap`]), as the list is now: the
@@ -1052,7 +1089,7 @@ async fn keep_playing(
     // gone already: this one replaces it.
     let mut after = kept.clone();
     let replaced = after.remove(&play.a);
-    let (evict, fits) = after.to_evict(settings.cap(), Some(size), &[]);
+    let (mut evict, fits) = after.to_evict(settings.cap(), Some(size), &[]);
     if !fits {
         return Decision::Not(format!(
             "it takes {:.1} GiB, more than the space set for kept videos",
@@ -1087,6 +1124,7 @@ async fn keep_playing(
     // when the list is full: otherwise once the node has it, since a keep that fails must
     // leave them as they are, whatever a nutflixd does to them meanwhile.
     let at_once;
+    let mut evicted;
     let on_disk = {
         let held = match hold(dir).await {
             Ok(held) => held,
@@ -1118,15 +1156,14 @@ async fn keep_playing(
             ));
         }
         at_once = !whole || (there.is_none() && on_disk.videos().len() >= keep::MAX_KEPT);
-        if let Err(e) = lib.commit_held(&held, |k| {
-            if at_once {
-                for v in &evict {
-                    evict_from(k, v);
-                }
-            }
-            keep_in(k, &entry);
-        }) {
-            return Decision::Not(e);
+        let now_out = if at_once {
+            std::mem::take(&mut evict)
+        } else {
+            Vec::new()
+        };
+        match lib.commit_evict(&held, now_out, Some(&entry)) {
+            Ok(left) => evicted = left,
+            Err(e) => return Decision::Not(e),
         }
         on_disk
     };
@@ -1144,13 +1181,9 @@ async fn keep_playing(
         }
     }
     // The keep stands though the room cannot be made now: it is made later ([`meet_cap`]).
-    let evicted = if at_once {
-        evict
-    } else if failed.is_some() {
-        Vec::new()
-    } else {
-        take_off(lib, dir, evict, settings.cap()).await
-    };
+    if !at_once && failed.is_none() {
+        evicted = take_off(lib, dir, evict, settings.cap()).await;
+    }
     for v in evicted {
         logged(
             "letting go of a video that made room",
@@ -3044,9 +3077,16 @@ mod tests {
         as_they_left_it(&on_disk());
         assert!(!on_disk().contains(&watched));
         let made = super::take_off(&mut lib, &dir, vec![kept_video(&asked, &new)], 0).await;
-        assert_eq!(made.len(), 1);
+        assert!(
+            made.is_empty(),
+            "it stays there, so nothing of it is let go of"
+        );
         as_they_left_it(&on_disk());
-        assert!(!lib.kept.as_ref().unwrap().contains(&asked));
+        // It stays here too, and makes no room any more.
+        let here = lib.kept.as_mut().unwrap();
+        assert!(!here.get(&asked).unwrap().reasons.watched_only());
+        assert!(here.to_evict(0, None, &[]).0.iter().all(|v| v.a != asked));
+        here.remove(&asked);
 
         // A minute of another revision of the paused one keeps nothing.
         for _ in 0..keep::BUDGET_VIDEOS {

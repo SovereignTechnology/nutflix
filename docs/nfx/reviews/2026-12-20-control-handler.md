@@ -369,3 +369,15 @@ Four findings, each checked against the code first; all held.
 
 Found on reading: an `add` that replaces an entry a viewer kept for `published` at another
 revision now records that one first, as a publish does. No test of its own.
+
+## The pull request's fifth review (2026-12-22)
+
+Five findings, none Major, each checked against the code first.
+
+| # | Finding | Severity | Resolution |
+|---|---|---|---|
+| V1 | **A publish within the second of the viewer's write could be undone.** When the entry had the reason `published` already, only its time told the publish from the viewer's own write. In the case described its `kept_at` differs too; it does not when the node was started again since a viewer kept that revision in part. | Minor | **Fixed.** A publish is always later than the entry it replaces, by a second when the clock has not moved. Test: `a_publish_in_the_same_second_is_not_undone_by_a_viewer`. |
+| V2 | **A watch between a keep and its undo reads as a publish**, so the failed keep stays. Marked unverified by the reviewer. | Minor | **Not reached, not changed.** A viewer holds its list from the keep to the undo, and a second viewer on the directory gets no node (the blob store admits one), so it can watch nothing. Were it reached, keeping the entry is the safer mistake; the code says so. |
+| V3 | **A failed publish takes out a file it put back for an earlier publication** that had lost it. | Minor | **Said in `control.md` §4.9, not changed.** The store is as it was before, and nothing that was there goes. To spare every file the record named before would keep the files of a publish that failed twice: its first try recorded them, and nothing could delete them again. |
+| V4 | **A first publish neither recorded nor let go of was only logged.** No entry was there to pause or remove, and a node started again forgets what it had left to do. | Minor | **Fixed.** It is noted as any other is; the next publish, pause or removal of any video lets go of it, or the node once `settings.set` has started it again. Tests: `a_first_publish_neither_recorded_nor_let_go_of_is_finished_by_the_next_change`, `a_pause_and_a_removal_let_go_of_what_a_failed_publish_left`. |
+| V5 | **Making room, the viewer stopped its own job for a video that stayed in the list** since a node had given it a reason. Its files were safe. | Trivial | **Fixed.** Only what left the list is let go of; one that stays keeps its reason in the viewer's list too, and makes no room any more. Test: `what_a_node_changed_in_the_list_since_stays_changed`, extended. |

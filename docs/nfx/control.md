@@ -619,8 +619,9 @@ neither loses what the other recorded.
   While the hash list of such a video is not in the store yet, what it names is not
   known, and the copied files all stay (recorded, as above). They all stay too while the
   record cannot be read, or the files of a video the node published are not known (§4.8),
-  as no `remove` deletes anything then. The node runs one `publish` at a time; a second
-  while one runs: `conflict`.
+  as no `remove` deletes anything then. What it takes out it had put there: a file of an
+  earlier publication that was missing before is missing again, and the store is as it was.
+  The node runs one `publish` at a time; a second while one runs: `conflict`.
 
   The library keeps the video with the reason `published` only once the package's hash
   list and every file it names are in the store, after the copy: a `publish` that fails
@@ -637,7 +638,9 @@ neither loses what the other recorded.
   took the library's last place meanwhile: `internal`. The manifest is out by then (the
   node's stderr says which address went out), its files stay recorded, and the video stays
   as it was, or paused at its old revision; what the node could not let go of then,
-  `pause` or `remove` finishes.
+  `pause` or `remove` finishes. A video that was not in the library has no entry to pause or
+  remove: the next `publish`, `pause` or `remove` of any video finishes it, whatever that
+  call answers, or `settings.set` once it has started the node again.
 
   `key` is an npub, as in `lookup` (§4.6); hex is refused. `title` 1 to 200 characters;
   `description` at most 10000; `alt` at most 1000; at most 16 tags of at most 64

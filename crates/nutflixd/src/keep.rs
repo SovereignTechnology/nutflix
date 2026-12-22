@@ -308,8 +308,11 @@ impl Kept {
             last_watched: now.last_watched,
             ..wrote.clone()
         };
-        // Published again at this revision, an entry kept for that already shows it by its
-        // time alone.
+        // Published again at this revision, an entry kept for that already may show it by its
+        // time alone, always a later one ([`crate::library::Library::keep_published`]). A later
+        // watch reads the same, and the entry then stays too: its loss would be the worse
+        // mistake. No watch comes between today: a viewer changes its list one thing at a time,
+        // and only one viewer has a node on a directory.
         let published = watched.is_some() && now.reasons.contains(&Reason::Published);
         if *now != but_for_these || published {
             return;
