@@ -515,7 +515,11 @@ viewer), and nothing is done under the hold it did not get. That undoes nothing:
 takes the lock more than once keeps what it did under an earlier hold. A `remove` refused
 after it recorded its pause leaves the video in the library, paused, and `remove` again
 finishes it (§4.8). The kernel lets go of the lock when its holder ends, however it ends. Neither program refuses to start because the other runs, and each still
-shows and seeds what its own list named when it started, with its own changes since.
+shows and seeds what its own list named when it started, with its own changes since. A video
+that would make room in the viewer, but was given a reason by the node meanwhile, stays in the
+viewer's list as well: the viewer goes on with it as before, or takes it up when it makes the
+room as its own node starts, unless the node's user paused it. Then the viewer lets go of it,
+and its files stay.
 **Known limits:** a viewer built before the lock takes none, so what it writes may still undo
 a change made meanwhile (another reason to run none there). And the lock covers only what the
 two files name: the sweep at a viewer's start deletes the files of a video that only
@@ -639,8 +643,13 @@ neither loses what the other recorded.
   node's stderr says which address went out), its files stay recorded, and the video stays
   as it was, or paused at its old revision; what the node could not let go of then,
   `pause` or `remove` finishes. A video that was not in the library has no entry to pause or
-  remove: the next `publish`, `pause` or `remove` of any video finishes it, whatever that
-  call answers, or `settings.set` once it has started the node again.
+  remove. The node notes what it could not let go of, and tries again at the next `pause` or
+  `remove` of any video (one not in the library, too), at the next `publish` that gets as far
+  as keeping its video, and once `settings.set` has started the node again. A `publish` that
+  fails before that, as with no relay, tries nothing. What fails again stays noted for the next
+  of these. No reply says whether it was let go of: a failure is a line on stderr, and until
+  one of these succeeds a peer that knows the hashes can still fetch the files. The note is
+  lost when `nutflixd` stops, and what it named then stays in the blob store.
 
   `key` is an npub, as in `lookup` (§4.6); hex is refused. `title` 1 to 200 characters;
   `description` at most 10000; `alt` at most 1000; at most 16 tags of at most 64

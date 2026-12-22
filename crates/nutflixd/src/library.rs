@@ -304,8 +304,8 @@ struct Inner {
     /// node, which forgets what it has to let go of when it is started again. A pause finishes
     /// those releases and no more ([`Library::finish_releases`]), so it never ends a watch of
     /// the video begun since; a removal releases the revision kept again, and finishes them.
-    /// Those of a video not in the library, the next publish, pause or removal of any finishes,
-    /// and a node started again ([`Library::finish_unkept`]).
+    /// Those of a video not in the library are tried again by the next publish that keeps its
+    /// video, pause or removal of any, and by a node started again ([`Library::finish_unkept`]).
     unreleased: BTreeMap<String, BTreeSet<String>>,
     /// The videos the node's command line names (`seed`, `fetch` or `pull`), as the last
     /// [`Library::configure`] found them: the command line's, which no change here touches.
@@ -759,7 +759,7 @@ impl Library {
     /// of it again), the error says why, and the entry stays as it was, or paused at the
     /// revision before when it was held at another; what the node could not let go of then a
     /// pause or a removal of the entry lets go of, or, with no entry, the next publish, pause or
-    /// removal of any video.
+    /// removal of any video tries to ([`Library::finish_unkept`]).
     ///
     /// Not held, in a library of [`MAX_KEPT`] videos: [`LibraryError::Full`]
     /// ([`Library::has_room_for`] tells first). Named by the command line:
