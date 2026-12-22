@@ -27,7 +27,9 @@ use crate::{Error, Result};
 /// one open to others, writable by its group, or open to a group other than `group`; one
 /// in a group this user could not put it back in, were a start to fail part way; one with
 /// an access ACL beyond its mode bits (0710 would open its mask to the entries it names);
-/// and a `group` of -1, which `chown` reads as "no change".
+/// one with a default ACL (what is made in it would take that ACL's entries in place of the
+/// modes the node sets: its group entry may let the group in to nothing, and its named
+/// entries let others in); and a `group` of -1, which `chown` reads as "no change".
 ///
 /// The directory is returned open, as it was checked: work relative to it, and a directory
 /// put at the same path afterwards is never used.
@@ -98,6 +100,45 @@ fn open_at(base: impl AsFd, dir: &Path, what: &str, group: Option<u32>) -> Resul
     };
     private.check()?;
     Ok(private)
+}
+
+/// Open the lock file `name` in the directory `dir`, made if it is not there; a symlink is
+/// refused. The caller checks that it is a regular file, locks it, and then sets its mode
+/// ([`own_alone`]).
+///
+/// Opened for writing: an exclusive flock on NFS is a write lock of its bytes, refused
+/// (`EBADF`) on a file open for reading only. For reading where writing is refused, which a
+/// local flock takes as well: a lock file left 0400 by a start killed before it set the mode
+/// (under a umask that takes the owner's write, 0200) still opens, and is set right this
+/// time; so does one on a file system mounted read-only. One left 0200 (a umask that takes
+/// the owner's read) opens for writing. NONBLOCK: a FIFO here opens at once instead of
+/// waiting, for reading (for writing it has no reader, `ENXIO`), and the caller refuses it. It
+/// has no effect on a regular file or its lock. Nothing is ever written to it.
+pub(crate) fn open_lock(dir: impl AsFd, name: &str) -> rustix::io::Result<File> {
+    let open = |access: OFlags| {
+        rustix::fs::openat(
+            &dir,
+            name,
+            access | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+    };
+    use rustix::io::Errno;
+    match open(OFlags::WRONLY) {
+        Err(Errno::ACCESS | Errno::ROFS | Errno::NXIO) => open(OFlags::RDONLY),
+        opened => opened,
+    }
+    .map(File::from)
+}
+
+/// Set the lock file `lock` to 0600: made under a umask that takes the owner's read or write,
+/// it is 0200 or 0400. Called by the one that holds the lock, so that one refused changes
+/// nothing.
+pub(crate) fn own_alone(lock: &File) -> rustix::io::Result<()> {
+    if rustix::fs::fstat(lock)?.st_mode & 0o7777 != 0o600 {
+        rustix::fs::fchmod(lock, Mode::from_raw_mode(0o600))?;
+    }
+    Ok(())
 }
 
 /// A directory that [`open`] checked and holds open. With a group named, it is given to
@@ -221,6 +262,12 @@ impl Private {
                  and groups it names; remove it (setfacl -b) or name no group",
             ));
         }
+        if default_acl(&self.file)? {
+            return Err(self.refuse(
+                "has a default ACL, which what is made in it would take in place of the modes \
+                 the node sets; remove it (setfacl -k) or name no group",
+            ));
+        }
         Ok(meta)
     }
 }
@@ -242,6 +289,18 @@ fn extended_acl(dir: impl AsFd) -> Result<bool> {
     let mut acl = [0u8; 4 + 8 * 31];
     match rustix::fs::fgetxattr(dir, "system.posix_acl_access", &mut acl[..]) {
         Ok(len) => Ok(acl_is_extended(&acl[..len])),
+        Err(rustix::io::Errno::NODATA | rustix::io::Errno::NOTSUP) => Ok(false),
+        Err(rustix::io::Errno::RANGE) => Ok(true),
+        Err(e) => Err(io(e)),
+    }
+}
+
+/// Whether the directory held has a default ACL, of any kind: what is made in it takes that
+/// ACL's entries ahead of the umask and of the mode it is made with.
+fn default_acl(dir: impl AsFd) -> Result<bool> {
+    let mut acl = [0u8; 4 + 8 * 31];
+    match rustix::fs::fgetxattr(dir, "system.posix_acl_default", &mut acl[..]) {
+        Ok(len) => Ok(len > 0),
         Err(rustix::io::Errno::NODATA | rustix::io::Errno::NOTSUP) => Ok(false),
         Err(rustix::io::Errno::RANGE) => Ok(true),
         Err(e) => Err(io(e)),
@@ -371,6 +430,7 @@ pub(crate) mod tests {
     const OTHER: u16 = 0x20;
     const NONE: u32 = u32::MAX;
     const ACCESS_ACL: &str = "system.posix_acl_access";
+    const DEFAULT_ACL: &str = "system.posix_acl_default";
 
     fn scratch(name: &str) -> PathBuf {
         let d =
@@ -783,6 +843,22 @@ pub(crate) mod tests {
         assert_eq!(mode_and_gid(&path), (0o700, egid()));
         // Once the ACL is gone (`setfacl -b`), it is given to the group as any other.
         rustix::fs::fremovexattr(&held, ACCESS_ACL).unwrap();
+        // But not with a default ACL, of any kind: what is made in it (the socket) would take
+        // its entries, here a group entry that lets the group in to nothing, in place of the
+        // modes the node sets. Refused with the directory left as it was.
+        chmod(&path, 0o700);
+        let plain = acl(&[(USER_OBJ, 7, NONE), (GROUP_OBJ, 0, NONE), (OTHER, 0, NONE)]);
+        for default in [&named, &plain] {
+            rustix::fs::fsetxattr(&held, DEFAULT_ACL, default, flags).unwrap();
+            let e = dir(&path, "test directory", Some(egid()))
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("has a default ACL"), "{e}");
+            assert_eq!(mode_and_gid(&path), (0o700, egid()));
+            // Without a group it is private as it is: no one but its owner enters it.
+            dir(&path, "test directory", None).unwrap();
+        }
+        rustix::fs::fremovexattr(&held, DEFAULT_ACL).unwrap();
         dir(&path, "test directory", Some(egid())).unwrap();
         assert_eq!(mode_and_gid(&path), (0o710, egid()));
         // Shared memory is not cleared between runs.

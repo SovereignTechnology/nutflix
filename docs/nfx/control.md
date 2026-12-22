@@ -5,8 +5,11 @@ Decided in [ADR 0113](../decisions/0113-manager-window-and-control-socket.md). T
 not an NFX wire document: it never leaves one machine, and it may change with a `proto`
 bump without touching `spec/`.
 
-Status: **design**. Nothing here is built yet; the types will live in
-`crates/nutflixd/src/control/proto.rs`.
+Status: **built** in `nutflixd run --control` (`crates/nutflixd/src/control/`): the
+protocol's types in `proto.rs`, the socket in `server.rs`, the node behind it in
+`handler.rs` and `settings.rs`, the flags in `run.rs`. The `wallet` capability (§6) is
+reserved, not built. Security reviews: `reviews/2026-12-18-control-transport.md`,
+`reviews/2026-12-20-control-handler.md`.
 
 ## 1. Transport
 
@@ -32,8 +35,29 @@ Status: **design**. Nothing here is built yet; the types will live in
     has a mask. In a 0700 directory the mask lets those entries in to nothing; mode 0710
     would open the mask, and let them pass through as the group does. A directory without
     one, the usual case, is not affected, nor is any directory without `--control-group`.
+  - a directory with a default ACL (`system.posix_acl_default`): what is made in it would
+    take that ACL in place of the modes the node sets. `setfacl -k` removes it.
+- The socket's directory is its own. The node refuses one that is its key directory
+  (`<state>/creator-keys/`). With `--control-group` it also refuses one that is its state
+  directory, its store or its key directory, or any directory above one of them: the
+  group's members may pass through it to any name in it they know, and on from there.
+  Directories are compared by device and inode, walking up through `..` one directory at a
+  time, so no spelling of the path, symlink, `..` or depth hides one. A directory on the way
+  that cannot be opened or looked at is refused too: it could be one of them. The store is
+  made before this check if it is not there yet.
+- The node's state directory (`--state`, or `<store>/.nutflixd`) is its user's alone. With
+  `--control` the node makes it mode 0700 if it is not there, and refuses to start when it
+  is a symlink, belongs to another user, or grants anything to group or other: `chmod 700`
+  it. It writes `node-settings.json`, `kept.json` and `published.json` there mode 0600
+  whatever its umask: the mode is set on the open file, which the umask does not change.
+  `nutflixd run` without `--control` neither checks the directory nor writes these files,
+  so a seeder that runs without the socket is unchanged.
 - The node checks the directory, then takes an exclusive lock on `control.lock` in it. The
-  lock file is mode 0600 whatever the node's umask, so the next start can open it. With
+  lock file is mode 0600 whatever the node's umask, so the next start can open it. A start
+  killed between making the file and setting its mode (under a umask such as 0200) leaves
+  it 0400 or 0200: the next start opens it for reading, or else for writing, and sets
+  0600. One left with no permission at all is refused with its fix: `chmod 600
+  control.lock`. A `control.lock` that is not a regular file is refused. With
   the lock held, the node checks the socket's name and removes an old socket file there
   (below), binds, and sets the socket's mode and group. Only then, as its last step, does
   it open the directory to the `--control-group` group (0710 in that group). A start that
@@ -41,6 +65,9 @@ Status: **design**. Nothing here is built yet; the types will live in
   fails after the directory has moved into the group, the node puts the group back, and
   if it cannot, its error says so. A second node on the same directory fails to take the
   lock and stops; it never removes the first one's socket or changes the directory.
+  `nutflixd run --control` holds the lock until its process exits, past the stop: work a
+  stop cut off may still be writing for up to 5 s (§4.10), and no second node takes the
+  directory meanwhile.
 - A start refused with `--control-group` leaves the directory as it was, so a start
   without the group works only if the directory already passed the checks without one. A
   directory left 0710 by an earlier start with the group is refused without it:
@@ -223,18 +250,32 @@ reports changes. When a request without `cursor` carries the current `rev`, the 
   fits. The field limits keep one video's entry under 6 KiB, so every page but the last
   holds at least 40. `next` is absent on the last page; otherwise the client sends it
   back as `cursor`, with no `rev`, for the following page. A cursor the node did not
-  make: `invalid`.
+  make: `invalid`. It carries a tag keyed by a secret the node draws at each start, so a
+  cursor from another node, or from before a restart, is refused too.
 - A cursor names the last video of its page, not a revision: a video added while a client
   pages shows in its next pass, and one removed is skipped. Every page carries the `rev`
   it was read at. A client keeps the first page's, so a list that changed while it paged
   is read again on its next pass.
 - A `rev` holds only on the connection that got it. A node that restarts counts again from
   the start, so a client forgets its `rev` when the connection ends and reads the whole
-  list on its first pass over a new one.
+  list on its first pass over a new one. The node keeps the `rev` of the 8 connections
+  that listed most recently; another's next `list` is answered in full.
 
 - `state` is one of `resolving`, `fetching`, `seeding`, `unannounced`, `awaiting_relay`,
-  `serving`, `deleted`, `failed`. `detail` (at most 200 characters) says why for
-  `unannounced`, `awaiting_relay` and `failed`.
+  `serving`, `deleted`, `failed`. `detail` says why for `unannounced`, `awaiting_relay`
+  and `failed`, in one of these texts and no other (a client may show it as it is, and
+  must still accept any text of at most 200 characters from a newer node):
+
+  | `state` | `detail` | When |
+  |---|---|---|
+  | `unannounced` | `sharing is off` | `seeding` is false: the library's videos are not started |
+  | `unannounced` | `not started` | The node runs nothing for it (kept in part, or not started yet) |
+  | `unannounced` | `no relay took its beacon` | Its last beacon was not taken by a relay it was due on |
+  | `awaiting_relay` | `waiting for an iroh relay` | No iroh relay reached yet, so a beacon would name none |
+  | `failed` | `failed; the node's log says why` | Its fetch or seed stopped on an error |
+
+  The cause in full (it may name a path, a relay or a peer) goes to the node's stderr,
+  never to a client.
 - `paused` is true for a video the user paused; its `state` is then the last one it had.
 - `reasons` are NFX-18's: `watched`, `downloaded`, `published`.
 - `size` is the bytes of the renditions the node keeps, 0 while it is not known. `held`
@@ -270,6 +311,9 @@ it:
 
 `path` is `direct`, `relay` or `unknown`.
 
+Both name at most 100 peers. An address the library does not hold: `not_found`. A relay's
+URL is the peer's to choose: an `addr` longer than 255 characters is left out.
+
 ### 4.5 `settings.get` (read) and `settings.set` (change)
 
 `settings.get` takes no parameters:
@@ -281,11 +325,46 @@ it:
 ```
 
 `settings.set` takes `{"settings": {…}}` with any of the four fields; a field left out
-keeps its value. The node checks every field, writes the settings file atomically,
-restarts its node with them. Reply: `{"restarted": true}`. If the new settings do not
-start, the node writes the old settings file back, starts again on the old settings and
-answers `internal` with `field` `settings`: nothing changed, and a later start reads the
-old settings too. Until the restart is done other methods answer `unavailable`.
+keeps its value. The node checks every field, writes the new settings beside the settings
+file (synced, not yet in its place), stops its node, starts it again with them, and only
+then puts the new file in place of the old. Reply: `{"restarted": true}`. If the new
+settings do not start, the old file was never replaced: the node starts again on the old
+settings and answers `internal` with `field` `settings`. Nothing changed, and a later
+start reads the old settings too. A node that does not start on the old settings either
+stops, with an error. Until the restart is done other methods answer `unavailable`.
+
+- The settings file always holds settings a node started on. A node stopped or killed in
+  the middle of a restart, before the new file is in place, leaves the old file; its next
+  start runs on the old settings. A kill leaves at most a temporary file beside it
+  (`.node-settings.json.tmp-…`) that no start reads. A node that started on the new settings but cannot put the file in place
+  goes back to the old ones, as when they do not start.
+- A stop is final (§4.10). From the moment the node stops, a restart under way starts no
+  node and puts no file in place: it answers `unavailable` and removes its temporary file.
+  One that is already putting its file in place finishes that first, and the node then
+  stops on the new settings. A `settings.set` after the stop answers `unavailable`.
+- A restart finds the old node's addresses free. Stopping the node closes everything it
+  listens on: the origin, the embedded relay and tracker, the STUN responder, the WebRTC
+  bridge and the mesh endpoint. The iroh socket closes only once nothing holds the old
+  node, so the new node is started once nothing does any more (a read under way, a
+  `lookup` up to its 10 s) and every fixed address the command line gave can be bound
+  again, waiting at most 15 s. Past that the start goes ahead, and fails if an address is
+  still taken, as above. A start that fails part way frees what it bound the same way
+  before the old settings start again.
+
+- The settings file is `<state>/node-settings.json`, the node's own. The desktop viewer
+  keeps its own `settings.json`, and may be started on the same directory (§4.7): its
+  fields mean other things, and its relays are not held to these rules, so neither program
+  reads the other's. Without one: no relays, a cap of 20 GiB, seeding on. A file the node
+  cannot read as settings, or that holds a value these rules refuse (a relay, more relays
+  than a list takes, a URL over 255 characters, a cap outside 1 GiB to 1 PiB), stops the
+  node at start with an error that names the file and the setting.
+- A change of `cap_bytes` alone is made without a restart: `{"restarted": false}`.
+  Settings equal to those in force: `{"restarted": false}`, nothing written.
+- A restart waits for no change: while an `add`, `pause`, `resume`, `remove` or `publish`
+  runs, `settings.set` answers `unavailable`.
+- With `seeding` off the library's videos are neither fetched nor seeded: `list` shows
+  each as `unannounced`, detail `sharing is off`, and `add`, `resume` and `publish` answer
+  `unavailable`.
 
 - `relays`: 1 to 16 URLs. `wss://` only; a host name or a public IP address; no user info,
   query or fragment; at most 255 characters. `ws://`, `localhost` and non-public addresses
@@ -300,12 +379,20 @@ old settings too. Until the restart is done other methods answer `unavailable`.
   too. A node that needs a `ws://` or local relay names it on the command line, which pins
   it; relays from the command line are not checked.
 - `iroh_relays`: 0 to 8 URLs, `https://` only, the same rules. iroh resolves and connects
-  to these itself, so a name is checked when it is set and each time the node starts; one
-  that moves to a private address in between is not caught.
+  to these itself, so a name is checked when it is set (every address it resolves to,
+  within 5 s, must be public) and each time the node starts (one that fails is left out,
+  with a line on stderr); one that moves to a private address in between is not caught.
 - `cap_bytes`: 1 GiB to 1 PiB.
 - `seeding`: off stops announcing and serving; files stay.
 - A pinned field: `pinned`. Any refused value: `invalid`. Both name the setting in `field`.
-- One `settings.set` per 10 s: `rate_limited`.
+- `settings.get` reports a pinned field's relays as the command line gave them, but
+  without user info, query or fragment, any of which may carry a token:
+  `wss://user:pw@relay.example.org/nfx?auth=x` is reported as
+  `wss://relay.example.org/nfx`. One that is not a URL is left out. A relay that has none
+  of them is reported exactly as given.
+- One `settings.set` per 10 s: `rate_limited`. Only one that changed the settings, or
+  tried to restart on them, counts; a refused one or one that changed nothing does not;
+  within 10 s of one that did, every `settings.set` is refused, whatever it asks.
 - The store, the state directory and the key files are not settings. Nothing sets them
   after the node starts.
 
@@ -327,13 +414,13 @@ The node asks its relays for that creator's manifests in that namespace, verifie
   frame limit (§2), as in `list`; `next` is absent on the last page. `title` is at most
   200 characters; the node caps it.
 - The node reads at most 1000 of the creator's manifests. When its relays may have more,
-  every page of that lookup says `"incomplete": true`: the creator may have videos the pages
-  do not show. That is so when the read stops at 1000, and also when a relay sent as many
-  of the creator's manifest events as the node asked it for, counting those that fail
-  verification: a relay's limit counts them too, so it may hold more it did not send. A
-  deletion is read once per address, so deletions never crowd out the manifests left. A
-  video shows at the newest revision the node read, the last one read included: never at
-  one it read a newer revision of.
+  every page of that lookup says `"incomplete": true` (absent otherwise): the creator may
+  have videos the pages do not show. That is so when the read stops at 1000, and also when
+  a relay sent as many of the creator's manifest events as the node asked it for, counting
+  those that fail verification: a relay's limit counts them too, so it may hold more it did
+  not send. A deletion is read once per address, so deletions never crowd out the manifests
+  left. A video shows at the newest revision the node read, the last one read included:
+  never at one it read a newer revision of.
 - Only an npub is accepted: `npub1` and 58 characters of the bech32 alphabet, lowercase.
   Hex is refused: a pasted secret key would pass for a public key and go out to relays as
   a filter. An nsec is refused as one. Anything else: `invalid`, field `npub`.
@@ -357,6 +444,7 @@ All take `{"a": "<address>"}`.
   `conflict`; held for another reason, it gains this one. Over the cap, or 100 videos held
   already: `over_cap`; nothing is evicted to make room. No relay has its manifest:
   `not_found`. No seeder served its hash list within the node's wait: `unavailable`.
+  With `seeding` off: `unavailable`.
 - `pause` stops fetching, announcing and seeding one video at once, and the node stops
   serving it from its origin and to browsers. Its iroh-blobs tags are dropped too, but its
   blobs leave the node's blob store only at the next garbage collection (one runs every
@@ -371,15 +459,21 @@ All take `{"a": "<address>"}`.
   one the command line names), the origin goes on serving it and its iroh-blobs tags stay,
   so its media stays fetchable after a `pause` that answered `{}`, past any garbage
   collection, until the node lets go of that other video too. Only the paused address's
-  own fetch, beacons and browser swarms stop.
+  own fetch, beacons and browser swarms stop. A pause lets go of the revision the library
+  keeps, and so of a watch of that revision. A watch already under way of another revision
+  of the same address (a player that resumed an older one) is a hold of its own: it plays
+  on, and the node goes on serving that revision to it, until it ends. So does a watch
+  begun after the pause. `{}` means the library's revision is let go of, not that nothing
+  of the address is served.
 - `resume` undoes it: the node starts the video again, then it is recorded resumed. Reply
   `{}`. When the node cannot start it (`unavailable`) or the library cannot record it
   (`internal`), it stays paused. Not paused: `conflict`.
 - An address the library does not hold: `not_found`, for `pause`, `resume` and `remove`.
 - A video the node's command line names (`--seed`, `--fetch` or `--pull`) is the command
   line's, and the library changes nothing of it: `add` answers `pinned`, and so do `pause`,
-  `resume` and `remove` of one the library holds. The library never stops a job the command
-  line runs, nor deletes the files it serves.
+  `resume` and `remove` of one the library holds, and `publish` of its address (§4.9). The
+  library never stops a job the command line runs, nor deletes the files it serves. This
+  holds with `seeding` off too.
 
 The library's `kept.json` is the desktop viewer's list (NFX-18) with two more fields per
 video: `reasons`, written when they are not `watched` alone, and `paused`, written when
@@ -388,18 +482,45 @@ neither fetches nor seeds a paused video and no play of it keeps it again, it ma
 only with videos kept for `watched` alone, and it keeps both fields whenever it writes the
 list. It also reads the record of what the node published (`published.json`, §4.8) and
 never deletes a file the record names: not in the sweep of the store at its start, nor when
-a play ends or a video is removed. While the record is there but cannot be read, it deletes
-nothing at all, and says so on stderr. Before an entry kept for `published` leaves the list
-(a removal) or makes way for another revision (a play kept), it adds that entry to the
-record, as `remove` does (§4.8); when the record cannot be written, the entry stays as it
-is, and nothing of it is deleted. **Known limit:** a viewer built before them reads
+a play ends or a video is removed. While the record is there but cannot be read, or the
+files of a video the node published are not known (§4.8), it deletes nothing at all, and
+says so on stderr. Before an entry kept for `published` leaves the list (a removal) or makes
+way for another revision (a play kept), it adds that entry to the record, as `remove` does
+(§4.8); when the record cannot be written, or the entry's hash list cannot be read, the entry
+stays as it is, and nothing of it is deleted. **Known limit:** a viewer built before them reads
 the list but knows neither field, nor the record. It starts a paused video, and it drops
 `reasons` and `paused` from every entry it writes back, which then reads as watched and not
 paused. At its start (with relays set) it deletes every file in the store that no entry of
 the list names, so the files of a published video removed without its files, which may be
 the only copy, are lost. The list carries no version an older build checks, so it cannot
 be made to refuse the file without changing its format. Run no older viewer on a library's
-directory.
+directory. The two share `kept.json` and `published.json` only: each keeps its settings in a
+file of its own (§4.5).
+
+Both may run at once. Each changes the two files, and deletes files of the store, only while
+it holds a lock on the directory: an exclusive `flock` of `library.lock` there (mode 0600,
+always empty, made when it is missing and never removed). It reads a file and writes it back
+under one hold, and changes only the entry it means to, so neither writes over what the
+other wrote meanwhile: a file one recorded published stays recorded, and an entry one removed
+or paused is not brought back, nor resumed, by the other's next write. An entry the other
+moved to another revision meanwhile is the other's: a removal, a video making room or a change
+undone here leaves it as it is. So does a change undone here to one the other published, or
+gave a reason of its own, at the very revision this one had put there (a `pause`, a `resume` and a `publish` act on the address,
+whichever revision it is at). A deletion reads both
+files under the same hold and spares what either names; one that takes longer than a second
+lets go of the lock between steps, and each step reads them again. Neither holds it while it
+waits for the network or for a job to stop. Whichever finds it held waits, 10 seconds at
+most; past that the change is refused (`internal` here, a line on stderr or an error in the
+viewer), and nothing is done under the hold it did not get. That undoes nothing: a change that
+takes the lock more than once keeps what it did under an earlier hold. A `remove` refused
+after it recorded its pause leaves the video in the library, paused, and `remove` again
+finishes it (§4.8). The kernel lets go of the lock when its holder ends, however it ends. Neither program refuses to start because the other runs, and each still
+shows and seeds what its own list named when it started, with its own changes since.
+**Known limits:** a viewer built before the lock takes none, so what it writes may still undo
+a change made meanwhile (another reason to run none there). And the lock covers only what the
+two files name: the sweep at a viewer's start deletes the files of a video that only
+`nutflixd`'s command line names (`--seed`, `--fetch`, `--pull`) from a store the two share, and
+those of one only being watched there.
 
 ### 4.8 `remove` (destructive)
 
@@ -415,28 +536,52 @@ files stayed.
 
 The video is recorded paused first, then the node lets go of it, deletes its files, and
 forgets it last. A `remove` cut short answers `internal`: the video stays in the library,
-paused, and `remove` again finishes it.
+paused, and `remove` again finishes it. A `remove` lets go of the revision the library keeps
+as a `pause` does (§4.7): a watch of another revision of the same address, under way or
+begun since, plays on and is served until it ends, and `delete_files` leaves its files. A
+reply means the library's entry is gone and its revision let go of, not that nothing of the
+address is served.
 
-The node keeps a record of what it published, apart from the library (`published.json`
-beside the library's `kept.json`): each address, and the files its hash list names.
-`remove` never takes anything out of it. `delete_files` is refused with `denied` for a
-published address, and a file the record names is never deleted over the socket,
-whatever reasons the video has now; another video's files it names stay and are not
-counted. That copy may be the only one, and removing a video and adding it again does not
-lift the refusal. (`nutflixd` on a terminal can still delete them.) A video kept with the
-reason `published` is added to the record (its address, and the files its hash list
-names) before anything else of a `remove` without its files: once it has left the
-library, the record keeps that protection. When the record cannot be written, the reply is
-`internal` and nothing changed. A desktop viewer built from this tree, started on the
-library's directory, never deletes a file the record names either (§4.7).
+The node keeps a record of what it published, apart from the library
+(`<state>/published.json`, beside the library's `kept.json`): each address, and the files
+its hash list names. `publish` (§4.9) writes it before it copies those files into the
+store, and `remove` never takes anything out of it. `delete_files` is refused with `denied`
+for a recorded address, and for a video kept with the reason `published`. A file the
+record names is never deleted over the socket, whatever video it belongs to and whatever
+reasons that video has now: a video that shares files with a published one loses only its
+own, and the shared ones are not counted. That copy may be the only one, and removing a
+video and adding it again does not lift the refusal. (`nutflixd` on a terminal can still
+delete them.) A video kept with the reason `published` is added to the record (its
+address, and the files its hash list names) before anything else of a `remove` without its
+files: once it has left the library, the record keeps that protection. So is one kept for
+`published` before it moves to another revision (§4.9). When the record cannot be written,
+the reply is `internal` and nothing changed. A desktop viewer built from
+this tree, started on the library's directory, never deletes a file the record names
+either (§4.7). A file there the node cannot read as a record (a JSON object of addresses
+and files) stops it at start; one that turns so later makes each change that reads it
+(`publish`, and a `remove` with its files or of a video kept for `published`) answer
+`internal`, with nothing changed.
+
+Which files a video has is known only from its hash list. When the hash list of a video kept
+for `published` cannot be read (it is gone, or damaged), a `remove` without its files still
+goes ahead: the record names its root and marks its files unknown. While a video so marked,
+or one still kept for `published`, has a hash list that cannot be read, no file is deleted:
+`delete_files` answers `internal` and nothing changes, and the viewer deletes nothing either.
+Once that hash list is back in the store (publishing the package again puts it there), its
+files are spared like any other published file. Each change reads the record from disk, so
+what a viewer added since stays, and writes it back under the lock the two share (§4.7), so
+neither loses what the other recorded.
 
 ### 4.9 `keys` and `publish.status` (read), `key.create` and `publish` (change)
 
 - `keys`: no parameters. Reply `{"keys": ["npub1…"]}`: the creator keys in the node's
   key directory (`<state>/creator-keys/`, mode 0700; each file 0600).
 - `key.create`: no parameters. The node makes a key there and replies `{"npub": "npub1…"}`.
-  At most 16 keys. There is no request that returns, imports or deletes a key: a key
-  comes in by copying its file into the directory on a terminal.
+  At most 16 keys; past that, `over_cap`. There is no request that returns, imports or
+  deletes a key: a key comes in by copying its file into the directory on a terminal.
+- A key directory or key file the node cannot use (a key file readable by others, one
+  that is not the key its name says): `internal`, with the cause on the node's stderr
+  only. A key error names paths, so none of its text reaches a client.
 - `publish`:
 
 ```json
@@ -448,16 +593,51 @@ library's directory, never deletes a file the record names either (§4.7).
   already holds an outcome for: `conflict`. `package` is the absolute path of a directory
   made by `nutflix-package`. The node refuses a path that is not absolute, is not a
   directory, is reached through a symlink at its last component, is not owned by the
-  node's user, or is writable by group or other. Inside it the node follows no symbolic
-  link: it opens every entry without following one, and refuses the package when any entry
-  is a symbolic link, is not a regular file or a directory, or is not owned by the node's
-  user. It checks each file's sha256 against the package's hash list as it copies it into
-  its store, so a file that is not what the package says (a key file planted there among
-  them) is never kept or served. Any of these: `invalid`, and nothing is kept. It then
-  signs the manifest with the named key, publishes it to its relays, and seeds the video
-  with the reason `published`. Reply: `{"a": "38504:…", "relays": 3}`. No relay took it:
-  `unavailable`, and nothing is kept. The node runs one `publish` at a time; a second
+  node's user, or is writable by group or other, and the same of its `store` directory.
+  Inside it the node follows no symbolic link: it opens every entry without following
+  one, and refuses the package when any entry is a symbolic link, is not a regular file or
+  a directory, or is not owned by the node's user. It checks each file's sha256 against
+  the package's hash list as it copies it into its store, so a file that is not what the
+  package says (a key file planted there among them) is never kept or served. A file over
+  256 MiB is refused over the socket (publish it with `nutflixd publish`). Any of these:
+  `invalid`, field `package`, and the store keeps nothing of it but what is said below of
+  a failed `publish`. A key the key directory does not hold: `not_found`, field `key`. A
+  library of 100 videos that does not hold the address: `over_cap`, and an address the
+  node's command line names (§4.7): `pinned`, both before anything is recorded, copied or
+  sent. With `seeding` off: `unavailable`.
+
+  The node records the address and the files of the package's hash list (§4.8) before it
+  copies any of them, so a `remove` running meanwhile never deletes one. The record only
+  grows: a `publish` that fails after that point (a file that is not what the hash list
+  says, a manifest that cannot be made, no relay) leaves the address recorded. It then
+  copies the files, signs the manifest with the named key, publishes it to its relays, and
+  seeds the video with the reason `published`. Reply: `{"a": "38504:…", "relays": 3}`. No
+  relay took it: `unavailable`. A `publish` that fails once it began to copy (no relay, a
+  file that is not what the hash list says, a manifest that cannot be made) takes the
+  files it copied out again, but those a video the library keeps names, or a revision the
+  node holds: another fetch may have stored one of them since the copy found it missing.
+  While the hash list of such a video is not in the store yet, what it names is not
+  known, and the copied files all stay (recorded, as above). They all stay too while the
+  record cannot be read, or the files of a video the node published are not known (§4.8),
+  as no `remove` deletes anything then. The node runs one `publish` at a time; a second
   while one runs: `conflict`.
+
+  The library keeps the video with the reason `published` only once the package's hash
+  list and every file it names are in the store, after the copy: a `publish` that fails
+  before that adds no such entry, and so never leaves one whose files are not known.
+
+  A video published again is kept at its new revision, and no longer paused. In the order
+  of §4.7: one kept for `published` at another revision is added to the record first, as a
+  `remove` adds it (§4.8), its files marked unknown when its hash list cannot be read; one
+  held at another revision is recorded paused, and the node lets go of that revision; one
+  paused at it already is not let go of again: only what a `pause` could not finish is, so
+  a watch of the video begun since plays on. The node then starts the new one, and the
+  library records it only then. When the record cannot be written, the node cannot let go
+  of the old revision or start the new one, or the library cannot record it, or an `add`
+  took the library's last place meanwhile: `internal`. The manifest is out by then (the
+  node's stderr says which address went out), its files stay recorded, and the video stays
+  as it was, or paused at its old revision; what the node could not let go of then,
+  `pause` or `remove` finishes.
 
   `key` is an npub, as in `lookup` (§4.6); hex is refused. `title` 1 to 200 characters;
   `description` at most 10000; `alt` at most 1000; at most 16 tags of at most 64
@@ -486,9 +666,19 @@ library's directory, never deletes a file the record names either (§4.7).
 
 ### 4.10 `shutdown` (destructive)
 
-No parameters. The node answers `{}`, then shuts down as it does on SIGTERM. Allowed only
-on a node started with `--control-allow-shutdown` (a manager passes it to a node it
-starts itself); otherwise `denied`. A node run by a service manager is stopped there.
+No parameters. The node answers `{}`, then shuts down as it does on SIGTERM. On any stop
+the node waits at most 10 s for the requests still running (a `publish` among them), then
+cuts them off; such a `publish` has no outcome. A `settings.set` restart is cut off at
+once: from the moment the node stops it starts no node and puts no new settings in place
+(§4.5). The node waits for it to end before it stops its node, so once the node has
+stopped its settings file is the one the next start reads. A `publish` still copying a
+package stops at its next file, or its next mebibyte of a large one, and the files it
+copied stay in the store: the record (§4.8) names them already, so a `remove` never
+deletes them, and a `publish` of the same package later finds them there. The process then
+waits at most 5 s more for such work before it exits, and holds the socket's lock until it
+does (§1). Allowed only on a node started with `--control-allow-shutdown` (a manager
+passes it to a node it starts itself); otherwise `denied`. A node run by a service manager
+is stopped there.
 
 ## 5. Versions
 

@@ -22,6 +22,7 @@ pub mod library;
 pub mod package;
 pub mod private;
 pub mod publish;
+pub mod shared;
 pub mod stun;
 pub mod stun_server;
 mod web_swarms;

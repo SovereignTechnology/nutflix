@@ -16,6 +16,7 @@
 //!           [--mesh-stun-from-nostr=false]]
 //!          [--allow-creator <hex>]… [--gossip [--gossip-peer <id>@<ip:port|relay-url>]…]
 //!          [--rating-root <npub|hex> --general-relay <url>… [--rating-trusted <npub|hex>]…]
+//!          [--control <path> [--control-allow-uid <uid>]… [--control-group <group>] [--control-allow-shutdown]]
 //! nutflixd stun --bind <ip:port> [--public <ip:port>]
 //!           [--announce --key <file> --relay <url>… --network <ns>…]   a STUN server, nothing else
 //! ```
@@ -199,6 +200,19 @@
 //! `--mesh-bind`'s family. `--mesh-stun` stays optional beside it: a mapping that equals it is
 //! offered once, one that is not public not at all.
 //!
+//! `--control <path>` opens the control socket at that absolute path (`docs/nfx/control.md`):
+//! a local program, such as `nutflix-manager`, reads the node's library and changes it, sets
+//! its relays, cap and sharing (kept in `<state>/node-settings.json`; `--relay` and
+//! `--iroh-relay` fix theirs, and a relay set over the socket is reached at public addresses
+//! only), and publishes with the creator keys in `<state>/creator-keys/`. The socket is the
+//! node's user's alone; `--control-allow-uid` lets another uid in, which also needs
+//! `--control-group`, a group (name or gid) that user is in; `--control-allow-shutdown` lets a
+//! client stop the node.
+//! The library's videos (`<state>/kept.json`) are fetched and seeded beside any `--seed`.
+//!
+//! `run` makes itself non-dumpable at start: no core file, and no other process of its user
+//! reads its memory or its `/proc` entries, the keys it holds among them.
+//!
 //! `nutflixd stun` runs a STUN server and nothing else, for anyone who wants to give a network one:
 //! no store, no videos, no iroh, the same Binding responder and rate limits as `--stun`, and
 //! nothing about a client logged. `--bind` is the UDP address it answers on; on a host with
@@ -219,6 +233,9 @@ use nfx_node::nostr::Relays;
 use nfx_node::unix_now;
 use nfx_proto::namespace::Namespace;
 use nostr_sdk::prelude::ToBech32 as _;
+use nutflixd::control::handler::Pinned;
+use nutflixd::control::run::{ControlOptions, Served, group_id};
+use nutflixd::control::server::Options as SocketOptions;
 use nutflixd::daemon::{Config, Daemon};
 use nutflixd::package::Package;
 use nutflixd::publish::{About, sign_package};
@@ -230,7 +247,7 @@ const USAGE: &str = "usage:
   nutflixd key show <file>
   nutflixd publish --key <file> --relay <url>... --package <dir> --title <text> [--description <md>] [--alt <text>] [--tag <t>]...
   nutflixd delete --key <file> --relay <url>... --a <a>...
-  nutflixd run [--key <file>] --store <dir> [--state <dir>] [--relay <url>]... [--iroh-relay <url>]... [--iroh-relay-ca <pem>]... [--relay-only] [--iroh-bind <ip:port> [--iroh-external <ip:port>]...] [--public-addrs-only] [--seed <a>[#<id>,...]]... [--fetch <a>[#<id>,...]]... [--pull <a>[#<id>,...]]... [--origin <addr:port>] [--https-url <url>] [--embed-relay <addr:port> [--embed-relay-mesh] [--embed-relay-stun-ads] [--embed-relay-stun-port <port>] [--embed-relay-lookup]] [--embed-tracker <addr:port> [--bridge <ip:port> [--bridge-public <ip:port>] [--bridge-max-peers <n>] [--tracker-url <wss url>]]] [--namespace <ns>]... [--allow-creator <hex>]... [--gossip [--gossip-peer <id>@<ip:port|relay-url>]...] [--rating-root <npub|hex> --general-relay <url>... [--rating-trusted <npub|hex>]...] [--stun <ip:port> [--stun-public <ip:port>]] [--mesh-relay <wss url>... [--mesh-bind <ip:port> [--mesh-public <ip:port>]] [--mesh-stun <ip:port|host:port>]... [--mesh-max-peers <n>] [--mesh-stun-from-nostr=false]]
+  nutflixd run [--key <file>] --store <dir> [--state <dir>] [--relay <url>]... [--iroh-relay <url>]... [--iroh-relay-ca <pem>]... [--relay-only] [--iroh-bind <ip:port> [--iroh-external <ip:port>]...] [--public-addrs-only] [--seed <a>[#<id>,...]]... [--fetch <a>[#<id>,...]]... [--pull <a>[#<id>,...]]... [--origin <addr:port>] [--https-url <url>] [--embed-relay <addr:port> [--embed-relay-mesh] [--embed-relay-stun-ads] [--embed-relay-stun-port <port>] [--embed-relay-lookup]] [--embed-tracker <addr:port> [--bridge <ip:port> [--bridge-public <ip:port>] [--bridge-max-peers <n>] [--tracker-url <wss url>]]] [--namespace <ns>]... [--allow-creator <hex>]... [--gossip [--gossip-peer <id>@<ip:port|relay-url>]...] [--rating-root <npub|hex> --general-relay <url>... [--rating-trusted <npub|hex>]...] [--stun <ip:port> [--stun-public <ip:port>]] [--mesh-relay <wss url>... [--mesh-bind <ip:port> [--mesh-public <ip:port>]] [--mesh-stun <ip:port|host:port>]... [--mesh-max-peers <n>] [--mesh-stun-from-nostr=false]] [--control <path> [--control-allow-uid <uid>]... [--control-group <group>] [--control-allow-shutdown]]
   nutflixd stun --bind <ip:port> [--public <ip:port>] [--announce --key <file> --relay <url>... --network <ns>...]
 
   --mesh-relay runs the mesh endpoint (NFX-10 §6): browsers meet this node in the rooms of
@@ -278,8 +295,32 @@ fn usage() -> ExitCode {
     ExitCode::from(2)
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+/// How long the exit waits for work a stop cut off and that still runs off the runtime (a
+/// `publish` copying a package stops at its next file or mebibyte): past it, the process ends
+/// anyway.
+const EXIT_WAIT: Duration = Duration::from_secs(5);
+
+/// The control directory's lock (`run --control`), kept until the process exits: never
+/// dropped, so no second node takes the directory while this one still writes.
+static CONTROL_LOCK: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
+
+fn main() -> ExitCode {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            status!("nutflixd: no runtime: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let code = runtime.block_on(main_on_runtime());
+    runtime.shutdown_timeout(EXIT_WAIT);
+    code
+}
+
+async fn main_on_runtime() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("key") => key_cmd(&args[1..]),
@@ -487,8 +528,12 @@ async fn delete(args: &[String]) -> Result<()> {
 }
 
 async fn run(args: &[String]) -> Result<()> {
+    // Its keys are in its memory: no core file, and no other process of this user reads it.
+    rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
+        .map_err(|e| Error::Io(e.into()))?;
     // The flags without a value.
     let relay_only = args.iter().any(|a| a == "--relay-only");
+    let control_allow_shutdown = args.iter().any(|a| a == "--control-allow-shutdown");
     let gossip = args.iter().any(|a| a == "--gossip");
     let embed_relay_mesh = args.iter().any(|a| a == "--embed-relay-mesh");
     let embed_relay_stun_ads = args.iter().any(|a| a == "--embed-relay-stun-ads");
@@ -507,6 +552,7 @@ async fn run(args: &[String]) -> Result<()> {
         "--public-addrs-only",
         "--mesh-stun-from-nostr=false",
         "--mesh-stun-from-nostr=true",
+        "--control-allow-shutdown",
     ];
     if args
         .iter()
@@ -558,8 +604,12 @@ async fn run(args: &[String]) -> Result<()> {
             "rating-root",
             "rating-trusted",
             "general-relay",
+            "control",
+            "control-allow-uid",
+            "control-group",
         ],
     )?;
+    let control = control_options(&f, control_allow_shutdown)?;
     let addr = |name: &str| -> Result<Option<std::net::SocketAddr>> {
         one(&f, name)?
             .map(|v| {
@@ -645,8 +695,85 @@ async fn run(args: &[String]) -> Result<()> {
         // `--public-addrs-only` keeps private ones from every relay.
         public_addrs_only,
         relay_classifier: nfx_node::relay_class::Classifier::default(),
+        public_relays: Vec::new(),
     };
-    let daemon = Daemon::start(cfg).await?;
+    // With --control the node is started, and started again, behind the socket. What the first
+    // one bound is said before the socket serves anything: a client may restart it at once.
+    let (plain, mut served) = match control {
+        Some(options) => {
+            let served = Served::start_with(cfg, options, |daemon| started(daemon, gossip)).await?;
+            match served.lock() {
+                Ok(lock) => {
+                    let _ = CONTROL_LOCK.set(lock);
+                }
+                Err(e) => status!("control: the lock is held until the stop only: {e}"),
+            }
+            (None, Some(served))
+        }
+        None => {
+            let daemon = std::sync::Arc::new(Daemon::start(cfg).await?);
+            started(&daemon, gossip);
+            (Some(daemon), None)
+        }
+    };
+    let mut last = std::collections::BTreeMap::new();
+    let mut last_mesh = None;
+    // The number of the last mesh connection that never opened and was printed.
+    let mut last_failure = 0;
+    let mut tick = tokio::time::interval(Duration::from_secs(2));
+    // SIGTERM (a service manager's stop) ends the run as SIGINT does: the mesh's rooms hear a
+    // `disconnect`, and the relays and the node close.
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    // Behind the socket the daemon changes when its settings do: each tick reads the one
+    // running, and lets go of it before the next wait, since a restart waits until nothing
+    // holds the daemon it stopped.
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => break,
+            _ = term.recv() => break,
+            () = stopped(&mut served) => break,
+            _ = tick.tick() => {
+                let Some(daemon) = plain
+                    .clone()
+                    .or_else(|| served.as_ref().and_then(Served::daemon))
+                else {
+                    continue;
+                };
+                let now = daemon.state();
+                for (a, s) in &now {
+                    if last.get(a) != Some(s) {
+                        status!("{a}: {s:?}");
+                    }
+                }
+                last = now;
+                let mesh_now = daemon.mesh_status();
+                if let Some(s) = &mesh_now {
+                    for line in link_failure_lines(&s.failures, &mut last_failure) {
+                        status!("{line}");
+                    }
+                }
+                let mesh = mesh_now.map(|s| mesh_line(&s));
+                if mesh != last_mesh {
+                    if let Some(line) = &mesh {
+                        status!("{line}");
+                    }
+                    last_mesh = mesh;
+                }
+            }
+        }
+    }
+    match (served, plain) {
+        (Some(served), _) => served.shutdown().await,
+        (None, Some(daemon)) => {
+            daemon.shutdown().await;
+            Ok(())
+        }
+        (None, None) => Ok(()),
+    }
+}
+
+/// Say what the node bound, once it has started.
+fn started(daemon: &Daemon, gossip: bool) {
     if let Some(url) = &daemon.relay_url {
         status!("embedded relay: {url}");
     }
@@ -688,44 +815,45 @@ async fn run(args: &[String]) -> Result<()> {
             }
         }
     }
-    let mut last = std::collections::BTreeMap::new();
-    let mut last_mesh = None;
-    // The number of the last mesh connection that never opened and was printed.
-    let mut last_failure = 0;
-    let mut tick = tokio::time::interval(Duration::from_secs(2));
-    // SIGTERM (a service manager's stop) ends the run as SIGINT does: the mesh's rooms hear a
-    // `disconnect`, and the relays and the node close.
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    loop {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => break,
-            _ = term.recv() => break,
-            _ = tick.tick() => {
-                let now = daemon.state();
-                for (a, s) in &now {
-                    if last.get(a) != Some(s) {
-                        status!("{a}: {s:?}");
-                    }
-                }
-                last = now;
-                let mesh_now = daemon.mesh_status();
-                if let Some(s) = &mesh_now {
-                    for line in link_failure_lines(&s.failures, &mut last_failure) {
-                        status!("{line}");
-                    }
-                }
-                let mesh = mesh_now.map(|s| mesh_line(&s));
-                if mesh != last_mesh {
-                    if let Some(line) = &mesh {
-                        status!("{line}");
-                    }
-                    last_mesh = mesh;
-                }
-            }
-        }
+}
+
+/// Returns when the control socket asks the node to stop; never without one.
+async fn stopped(served: &mut Option<Served>) {
+    match served {
+        Some(served) => served.stopped().await,
+        None => std::future::pending().await,
     }
-    daemon.shutdown().await;
-    Ok(())
+}
+
+/// `--control` and the flags that go with it (`docs/nfx/control.md` §1); none without it.
+fn control_options(f: &[(String, String)], allow_shutdown: bool) -> Result<Option<ControlOptions>> {
+    let uids = all(f, "control-allow-uid");
+    let group = one(f, "control-group")?;
+    let Some(path) = one(f, "control")? else {
+        if allow_shutdown || !uids.is_empty() || group.is_some() {
+            return Err(Error::Config("--control-… needs --control".into()));
+        }
+        return Ok(None);
+    };
+    let allow_uids = uids
+        .iter()
+        .map(|u| {
+            u.parse()
+                .map_err(|_| Error::Config(format!("--control-allow-uid {u}: not a uid")))
+        })
+        .collect::<Result<_>>()?;
+    Ok(Some(ControlOptions {
+        socket: SocketOptions {
+            path: PathBuf::from(path),
+            allow_uids,
+            group: group.as_deref().map(group_id).transpose()?,
+            allow_shutdown,
+        },
+        pinned: Pinned {
+            relays: !all(f, "relay").is_empty(),
+            iroh_relays: !all(f, "iroh-relay").is_empty(),
+        },
+    }))
 }
 
 /// `nutflixd stun`: a STUN server, announced over Nostr with `--announce`.

@@ -8,8 +8,9 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 /// The store a viewer's videos are in (`Config::store`).
 pub use nfx_node::store::FsStore;
@@ -172,7 +173,12 @@ pub struct KeptVideo {
     /// Paused by its user: neither fetched, announced nor seeded, and not started when the node
     /// starts. Its files stay (docs/nfx/control.md §4.7 says what a peer may still fetch). A
     /// pause is of this address only: while another video the node holds has the same `root`,
-    /// the node goes on serving that revision.
+    /// the node goes on serving that revision. A pause lets go of this revision (`root`), and
+    /// so of a watch of it. A watch already under way of another revision of the same address
+    /// (a player that resumed an older one) is a hold of its own: it plays on, and the node
+    /// goes on serving that revision to it, until it ends. So does a watch begun after the
+    /// pause. Paused means this revision is let go of, not that nothing of the address is
+    /// served.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub paused: bool,
 }
@@ -271,6 +277,49 @@ impl Kept {
     pub fn remove(&mut self, a: &str) -> Option<KeptVideo> {
         let i = self.videos.iter().position(|v| v.a == a)?;
         Some(self.videos.remove(i))
+    }
+
+    /// Undo a change of the entries `addresses`: each as it is in `before`, in its place there,
+    /// or gone when it is not in it. Every other entry stays as it is now.
+    pub fn restore(&mut self, before: &Self, addresses: &BTreeSet<String>) {
+        self.videos.retain(|v| !addresses.contains(&v.a));
+        for (i, v) in before.videos.iter().enumerate() {
+            if addresses.contains(&v.a) {
+                self.videos.insert(i.min(self.videos.len()), v.clone());
+            }
+        }
+    }
+
+    /// Undo `change`, made to the entry of `a` in the list `before`, in this list, which another
+    /// program may have written since: the address has the entry it had, or none. `change` is
+    /// made again to a copy of `before`, to know what it wrote. An entry that is no longer that
+    /// is another program's now, and stays as it is, whether or not there was one before:
+    /// removed, moved to another revision, given a reason, or published again. A pause alone is
+    /// no such change, nor a later watch: both go with the entry put back.
+    pub fn undo(&mut self, a: &str, before: &Self, change: impl FnOnce(&mut Self)) {
+        let mut wrote = before.clone();
+        change(&mut wrote);
+        let (Some(wrote), Some(now)) = (wrote.get(a), self.get(a)) else {
+            return;
+        };
+        let watched = (now.last_watched != wrote.last_watched).then_some(now.last_watched);
+        let but_for_these = KeptVideo {
+            paused: wrote.paused || now.paused,
+            last_watched: now.last_watched,
+            ..wrote.clone()
+        };
+        // Published again at this revision, an entry kept for that already shows it by its
+        // time alone.
+        let published = watched.is_some() && now.reasons.contains(&Reason::Published);
+        if *now != but_for_these || published {
+            return;
+        }
+        let paused = now.paused && !wrote.paused;
+        self.restore(before, &BTreeSet::from([a.to_owned()]));
+        if let Some(v) = self.get_mut(a) {
+            v.paused |= paused;
+            v.last_watched = watched.unwrap_or(v.last_watched);
+        }
     }
 
     /// `a` was watched again, so it is the last to make room. Whether it is kept.
@@ -648,6 +697,16 @@ pub struct Deleted {
     pub bytes: u64,
 }
 
+impl Deleted {
+    /// One more file: the bytes it took, or `None` when it was gone already.
+    fn went(&mut self, bytes: Option<u64>) {
+        if let Some(bytes) = bytes {
+            self.files += 1;
+            self.bytes = self.bytes.saturating_add(bytes);
+        }
+    }
+}
+
 /// [`delete_video`], sparing the files named in `spare` as well, whatever video they are
 /// of: what a node published (docs/nfx/control.md §4.8), whose hash list may be gone. What
 /// went: as many files and bytes as were deleted (an error when one could not be, after the
@@ -658,8 +717,22 @@ pub fn delete_video_sparing(
     keep: &[&str],
     spare: &BTreeSet<String>,
 ) -> io::Result<Deleted> {
+    delete_video_until(store, root, keep, spare, None).map(|(deleted, _)| deleted)
+}
+
+/// [`delete_video_sparing`], ended early once a file is gone and `until` has passed: what
+/// went, and whether nothing is left to do. While something is, its hash list is here, and
+/// calling again goes on from there, with whatever is to be spared by then. A file that cannot
+/// be deleted is an error of the call that tries every file left.
+pub fn delete_video_until(
+    store: &FsStore,
+    root: &str,
+    keep: &[&str],
+    spare: &BTreeSet<String>,
+    until: Option<Instant>,
+) -> io::Result<(Deleted, bool)> {
     let Some(files) = owned_files(store, root)? else {
-        return Ok(Deleted::default());
+        return Ok((Deleted::default(), true));
     };
     let mut kept = files_of(store, keep)?;
     kept.extend(spare.iter().cloned());
@@ -669,16 +742,13 @@ pub fn delete_video_sparing(
         .filter(|f| *f != root)
         .collect();
     let mut deleted = Deleted::default();
-    let mut went = |bytes: Option<u64>| {
-        if let Some(bytes) = bytes {
-            deleted.files += 1;
-            deleted.bytes = deleted.bytes.saturating_add(bytes);
-        }
-    };
     let mut failed = None;
     for f in members {
+        if deleted.files > 0 && until.is_some_and(|by| Instant::now() >= by) {
+            return Ok((deleted, false));
+        }
         match remove_file_of(store, f) {
-            Ok(bytes) => went(bytes),
+            Ok(bytes) => deleted.went(bytes),
             Err(e) => failed = failed.or(Some(e)),
         }
     }
@@ -689,9 +759,9 @@ pub fn delete_video_sparing(
         ));
     }
     if !kept.contains(root) {
-        went(remove_file_of(store, root)?);
+        deleted.went(remove_file_of(store, root)?);
     }
-    Ok(deleted)
+    Ok((deleted, true))
 }
 
 /// Delete the store's file `sha`: the bytes it took, or `None` when it was not there. One
@@ -728,6 +798,18 @@ pub fn sweep_sparing(
     keep: &[&str],
     spare: &BTreeSet<String>,
 ) -> io::Result<usize> {
+    sweep_until(store, keep, spare, None).map(|(deleted, _)| deleted)
+}
+
+/// [`sweep_sparing`], ended early once a file is gone and `until` has passed: how many went,
+/// and whether nothing is left to do. Calling again goes on with what is left, and with
+/// whatever is to be spared by then.
+pub fn sweep_until(
+    store: &FsStore,
+    keep: &[&str],
+    spare: &BTreeSet<String>,
+    until: Option<Instant>,
+) -> io::Result<(usize, bool)> {
     let mut kept = files_of(store, keep)?;
     kept.extend(spare.iter().cloned());
     let ours = format!("-{}-", std::process::id());
@@ -749,6 +831,9 @@ pub fn sweep_sparing(
             .is_some_and(|rest| !rest.get(64..).is_some_and(|t| t.starts_with(&ours)));
         let unused = is_sha256_name(name) && !kept.contains(name);
         if leftover || unused {
+            if deleted > 0 && until.is_some_and(|by| Instant::now() >= by) {
+                return Ok((deleted, false));
+            }
             match fs::remove_file(entry.path()) {
                 Ok(()) => deleted += 1,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -761,7 +846,7 @@ pub fn sweep_sparing(
     }
     match failed {
         Some(e) => Err(e),
-        None => Ok(deleted),
+        None => Ok((deleted, true)),
     }
 }
 
@@ -795,11 +880,23 @@ pub fn renamed(e: &io::Error) -> bool {
 
 /// Write `bytes` to `path` so that a reader finds the old file or the whole new one: a
 /// temporary file of this write's own beside it (created exclusively, never shared with
-/// another write), synced, then renamed over it, and the directory synced so that the rename
-/// lasts. An error before the rename leaves the old file. One after it, when the directory
-/// cannot be synced, says so ([`renamed`]): the new file is in place, but may not last (on
-/// Windows, where a directory cannot be opened, the rename is all there is).
+/// another write, mode 0600 on Unix), synced, then renamed over it, and the directory synced
+/// so that the rename lasts. An error before the rename leaves the old file. One after it,
+/// when the directory cannot be synced, says so ([`renamed`]): the new file is in place, but
+/// may not last (on Windows, where a directory cannot be opened, the rename is all there is).
+///
+/// The file is its owner's alone whatever the umask (its mode is set on the open file, which
+/// the umask does not filter): these files say what a user watches, keeps and publishes.
+/// [`stage`] and [`Staged::commit`] are the same write in two steps.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    stage(path, bytes)?.commit()
+}
+
+/// The first step of [`write_atomic`]: `bytes` written and synced to a temporary file of its
+/// own beside `path`, not yet in its place. [`Staged::commit`] puts it there; dropped
+/// uncommitted, it is removed, and `path` is as it was. A process that ends in between
+/// leaves `path` as it was too, and the temporary file (`.<name>.tmp-…`) beside it.
+pub fn stage(path: &Path, bytes: &[u8]) -> io::Result<Staged> {
     let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(io::Error::other(format!(
             "not a file path: {}",
@@ -812,19 +909,55 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         std::process::id(),
         WRITE_SEQ.fetch_add(1, Ordering::Relaxed)
     ));
-    let mut created = false;
-    let written = (|| {
-        let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-        created = true;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        fs::rename(&tmp, path)
-    })();
-    if written.is_err() && created {
-        let _ = fs::remove_file(&tmp);
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
     }
-    written?;
-    sync_dir(dir).map_err(|e| io::Error::other(NotDurable(e)))
+    let mut file = options.open(&tmp)?;
+    let staged = Staged {
+        tmp,
+        path: path.to_path_buf(),
+        done: false,
+    };
+    // The mode it was made with is filtered by the umask (0400 leaves 0200, which its owner
+    // cannot read): set on the open file, 0600 holds whatever the umask.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(staged)
+}
+
+/// A file [`stage`] wrote beside its place and synced, not yet renamed over it.
+#[derive(Debug)]
+pub struct Staged {
+    tmp: PathBuf,
+    path: PathBuf,
+    done: bool,
+}
+
+impl Staged {
+    /// Rename it over its place, then sync the directory: as [`write_atomic`] after its write.
+    pub fn commit(mut self) -> io::Result<()> {
+        fs::rename(&self.tmp, &self.path)?;
+        self.done = true;
+        let dir = self.path.parent().unwrap_or(Path::new("."));
+        sync_dir(dir).map_err(|e| io::Error::other(NotDurable(e)))
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if !self.done {
+            let _ = fs::remove_file(&self.tmp);
+        }
+    }
 }
 
 /// Make a rename in `dir` durable.
@@ -1442,6 +1575,163 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A deletion or a sweep ended early has taken one file at least, says that it is not done,
+    /// and goes on where it was: a video's hash list goes last, and what is to be spared by then
+    /// is spared.
+    #[test]
+    fn a_deletion_in_steps_goes_on_and_spares_what_it_is_told_meanwhile() {
+        let dir = tmp("steps");
+        let store = FsStore::open(dir.join("store")).unwrap();
+        let x = put_video(&store, "x", &[b"one", b"two", b"three"], true);
+        let (files, _) = video_files(&store, &x).unwrap();
+        let there = || files.iter().filter(|f| store.has(f)).count();
+        let (all, now) = (there(), Instant::now());
+        let none = BTreeSet::new();
+        let step = |spare: &BTreeSet<String>| {
+            delete_video_until(&store, &x, &[], spare, Some(now)).unwrap()
+        };
+        let (first, done) = step(&none);
+        assert!(first.files == 1 && !done && there() == all - 1);
+        assert!(store.has(&x), "its hash list goes last");
+        // One of those left is to be spared from now on.
+        let spare: BTreeSet<String> = files
+            .iter()
+            .find(|f| **f != x && store.has(f))
+            .cloned()
+            .into_iter()
+            .collect();
+        let mut steps = 1;
+        while !step(&spare).1 {
+            steps += 1;
+            assert!(steps <= all, "each step takes a file");
+        }
+        assert!(!store.has(&x));
+        assert_eq!(there(), 1, "the one spared");
+
+        let (first, done) = sweep_until(&store, &[], &none, Some(now)).unwrap();
+        assert_eq!((first, there()), (1, 0));
+        assert!(done || sweep_until(&store, &[], &none, Some(now)).unwrap() == (0, true));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A change undone in a list another program may have written since, over every case: the
+    /// entry before it (none, the same revision, an older one; published before or not) by what
+    /// happened since. What another program made of the entry stays, and else the list is as it
+    /// was, but for a pause and a later watch. Other entries are never touched.
+    #[test]
+    fn an_undo_keeps_what_another_program_did_since_in_every_case() {
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Since {
+            Nothing,
+            Paused,
+            Watched,
+            Asked,
+            Published,
+            Removed,
+            Moved,
+        }
+        use Since::{Asked, Moved, Nothing, Paused, Published, Removed, Watched};
+        let (this, older) = ("f".repeat(64), "d".repeat(64));
+        let both = || {
+            let mut reasons = Reasons::default();
+            reasons.insert(Reason::Published);
+            reasons
+        };
+        let there = |root: &str, reasons: Reasons| KeptVideo {
+            root: root.to_owned(),
+            partial: root == this,
+            reasons,
+            ..kept("a", 1, 4)
+        };
+        let befores = [
+            None,
+            Some(there(&this, Reasons::default())),
+            Some(there(&this, both())),
+            Some(there(&older, Reasons::default())),
+            Some(there(&older, both())),
+        ];
+        for (was, paused, since) in befores.iter().flat_map(|was| {
+            [false, true].into_iter().flat_map(move |paused| {
+                [Nothing, Paused, Watched, Asked, Published, Removed, Moved]
+                    .map(|since| (was, paused, since))
+            })
+        }) {
+            let case = format!("{since:?} since, written paused {paused}, before: {was:?}");
+            let before = list_of(was.iter().cloned().chain([kept("b", 1, 3)]).collect());
+            let same = was.as_ref().filter(|v| v.root == this);
+            let wrote = KeptVideo {
+                root: this.clone(),
+                kept_at: same.map_or(9, |v| v.kept_at),
+                paused,
+                ..kept("a", 2, 9)
+            };
+            let change = |k: &mut Kept| k.insert(wrote.clone());
+            let mut now = before.clone();
+            change(&mut now);
+            let v = now.get_mut("a").unwrap();
+            match since {
+                Nothing => {}
+                Paused => v.paused = true,
+                Watched => v.last_watched = 11,
+                Asked => drop(v.reasons.insert(Reason::Downloaded)),
+                // As a library keeps what it published: the reasons there stay.
+                Published => {
+                    v.reasons.insert(Reason::Published);
+                    (v.last_watched, v.paused) = (12, false);
+                }
+                Removed => drop(now.remove("a")),
+                Moved => v.root = "e".repeat(64),
+            }
+            let theirs = now.clone();
+            now.undo("a", &before, change);
+            let published = was
+                .as_ref()
+                .is_some_and(|v| v.reasons.contains(&Reason::Published));
+            let expected = match since {
+                Nothing => before.clone(),
+                Paused => {
+                    let mut k = before.clone();
+                    if let Some(v) = k.get_mut("a") {
+                        v.paused = !paused;
+                    }
+                    k
+                }
+                Watched if !published => {
+                    let mut k = before.clone();
+                    if let Some(v) = k.get_mut("a") {
+                        v.last_watched = 11;
+                    }
+                    k
+                }
+                Watched | Asked | Published | Removed | Moved => theirs,
+            };
+            assert_eq!(now, expected, "{case}");
+            assert_eq!(now.get("b"), before.get("b"), "{case}");
+        }
+    }
+
+    /// An undone change puts each entry it names back as it was, where it was, and leaves every
+    /// other as it is now.
+    #[test]
+    fn an_undone_change_touches_only_the_entries_it_names() {
+        let before = list_of(vec![kept("a", 1, 4), kept("b", 1, 3), kept("c", 1, 2)]);
+        let named = |a: &[&str]| a.iter().map(|a| (*a).to_owned()).collect::<BTreeSet<_>>();
+        let mut now = before.clone();
+        now.remove("b");
+        now.insert(kept("d", 1, 9));
+        now.insert(KeptVideo {
+            title: "another".into(),
+            ..kept("c", 1, 9)
+        });
+        let mut all = now.clone();
+        all.restore(&before, &named(&["b", "c", "d"]));
+        assert_eq!(all, before);
+        now.restore(&before, &named(&["b", "d"]));
+        assert_eq!(now.get("b"), before.get("b"));
+        assert!(!now.contains("d"));
+        assert_eq!(now.get("c").unwrap().title, "another");
+    }
+
     #[test]
     fn an_atomic_write_replaces_the_whole_file() {
         let dir = tmp("atomic");
@@ -1464,6 +1754,96 @@ mod tests {
         assert!(renamed(&io::Error::other(NotDurable(io::Error::other(
             "no sync"
         )))));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_written_is_its_owner_s_alone_and_a_staged_one_waits_for_its_commit() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tmp("atomic-mode");
+        let path = dir.join("f.json");
+        write_atomic(&path, b"one").unwrap();
+        // Whatever the umask, and over a file that was open to others.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        write_atomic(&path, b"two").unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&path), 0o600);
+        // Staged: the old file stays until the commit; dropped, nothing is left of it.
+        let staged = stage(&path, b"three").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"two");
+        drop(staged);
+        assert_eq!(fs::read(&path).unwrap(), b"two");
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            1,
+            "no temporary file left"
+        );
+        stage(&path, b"four").unwrap().commit().unwrap();
+        assert_eq!(
+            (fs::read(&path).unwrap(), mode(&path)),
+            (b"four".to_vec(), 0o600)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The umask is the whole process's, and the tests beside this one make files and check
+    /// their modes: it is changed only in a child that runs this test alone. Under a umask
+    /// that takes the owner's read, write or both, a file written, a staged one committed and
+    /// a key made are 0600 all the same, and read back.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_is_its_owner_s_alone_under_any_umask() {
+        use std::os::unix::fs::PermissionsExt as _;
+        const NAME: &str = "keep::tests::a_file_is_its_owner_s_alone_under_any_umask";
+        const ALONE: &str = "NUTFLIXD_TEST_ALONE";
+        if std::env::var_os(ALONE).is_none_or(|t| t != NAME) {
+            let run = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--test-threads=1"])
+                .env(ALONE, NAME)
+                .output()
+                .unwrap();
+            let (out, err) = (
+                String::from_utf8_lossy(&run.stdout),
+                String::from_utf8_lossy(&run.stderr),
+            );
+            // Passed, and ran: a name that matched no test would pass too.
+            assert!(
+                run.status.success() && out.contains(" 1 passed"),
+                "{out}\n{err}"
+            );
+            return;
+        }
+        let dir = tmp("umask");
+        let keys = crate::key::KeyDir::open(&dir.join("keys")).unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        for umask in [0o400, 0o200, 0o600, 0o777] {
+            rustix::process::umask(rustix::fs::Mode::from_raw_mode(umask));
+            let path = dir.join(format!("f-{umask:o}.json"));
+            write_atomic(&path, b"one").unwrap();
+            assert_eq!(
+                (fs::read(&path).unwrap(), mode(&path)),
+                (b"one".to_vec(), 0o600),
+                "{umask:o}"
+            );
+            stage(&path, b"two").unwrap().commit().unwrap();
+            assert_eq!(
+                (fs::read(&path).unwrap(), mode(&path)),
+                (b"two".to_vec(), 0o600),
+                "{umask:o}"
+            );
+            let key = dir.join(format!("k-{umask:o}.key"));
+            crate::key::create(&key).unwrap();
+            assert_eq!(mode(&key), 0o600, "{umask:o}");
+            crate::key::load(&key).unwrap();
+            let npub = keys.create().unwrap();
+            assert_eq!(
+                mode(&dir.join("keys").join(format!("{npub}.key"))),
+                0o600,
+                "{umask:o}"
+            );
+            keys.load(&npub).unwrap();
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

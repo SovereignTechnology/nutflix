@@ -466,7 +466,8 @@ enum Control {
 /// sends them first.
 pub struct Mesh {
     control: mpsc::Sender<Control>,
-    task: JoinHandle<()>,
+    /// The task that holds the socket; `None` once [`Mesh::shutdown`] has stopped it.
+    task: Mutex<Option<JoinHandle<()>>>,
     client: ns::Client,
     local: SocketAddr,
     public: Option<SocketAddr>,
@@ -476,7 +477,14 @@ pub struct Mesh {
 
 impl Drop for Mesh {
     fn drop(&mut self) {
-        self.task.abort();
+        if let Some(task) = self
+            .task
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            task.abort();
+        }
         let client = self.client.clone();
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             rt.spawn(async move { client.shutdown().await });
@@ -666,7 +674,7 @@ impl Mesh {
         let task = tokio::spawn(run(state, socket, commands, notifications, portmap));
         Ok(Self {
             control,
-            task,
+            task: Mutex::new(Some(task)),
             client,
             local,
             public: cfg.public,
@@ -706,7 +714,11 @@ impl Mesh {
     /// Whether the endpoint is still running (a panic in its task would end it).
     #[must_use]
     pub fn is_running(&self) -> bool {
-        !self.task.is_finished()
+        self.task
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
     }
 
     /// Join the rooms of a verified hash list, for its `manifest` (whose video it names): one
@@ -900,13 +912,25 @@ impl Mesh {
     }
 
     /// Leave every room (a `disconnect` to the relays, best effort, for at most 2 s), close
-    /// every connection and the relay connections.
+    /// every connection and the relay connections, and stop: the UDP socket is closed by the
+    /// time this returns, so its address can be bound again at once.
     pub async fn shutdown(&self) {
         let (tx, rx) = oneshot::channel();
         if self.control.send(Control::Shutdown(tx)).await.is_ok() {
             let _ = tokio::time::timeout(SHUTDOWN_WAIT * 2, rx).await;
         }
         self.client.shutdown().await;
+        let task = self
+            .task
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(task) = task {
+            // Done already, or past its 4 s: what it holds, its socket among it, is dropped
+            // once it is awaited.
+            task.abort();
+            let _ = task.await;
+        }
     }
 }
 

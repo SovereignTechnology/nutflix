@@ -31,9 +31,10 @@ use std::os::fd::{AsFd, AsRawFd as _};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use rustix::fs::{AtFlags, FileType, Gid, Mode, OFlags};
+use rustix::fs::{AtFlags, FileType, Gid, Mode};
 use serde::Serialize;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{UnixListener, UnixStream};
@@ -89,8 +90,10 @@ pub trait Handler: Send + Sync + 'static {
     /// capability.
     fn hello(&self) -> impl Future<Output = HelloOk> + Send;
 
-    /// Answer `call`, which is never `hello` or `shutdown`.
-    fn call(&self, call: Call) -> impl Future<Output = Answer> + Send;
+    /// Answer `call`, which is never `hello` or `shutdown`, made on the connection `conn`:
+    /// a number the server gives each connection it serves, never the same twice while it
+    /// runs. What holds on one connection only (a `list`'s revision, §4.3) is kept by it.
+    fn call(&self, conn: u64, call: Call) -> impl Future<Output = Answer> + Send;
 }
 
 /// Where to listen and whom to let in.
@@ -142,8 +145,9 @@ pub struct Listener {
     dir: crate::private::Private,
     /// The socket's name in `dir`.
     name: OsString,
-    /// Held for the listener's life: one node for a control directory.
-    _lock: File,
+    /// Held for the listener's life, and by any copy [`Listener::lock`] gave: one node for a
+    /// control directory.
+    lock: File,
     own_uid: u32,
     allow_uids: Vec<u32>,
     allow_shutdown: bool,
@@ -198,16 +202,16 @@ impl Listener {
         // leads to the directory held.
         let at = held_path(&dir, &name).map_err(|why| refuse(&why))?;
 
-        // NONBLOCK: a FIFO here fails to open instead of waiting for a reader. It has no
-        // effect on a regular file or its lock.
-        let lock = rustix::fs::openat(
-            &dir,
-            LOCK_NAME,
-            OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::RUSR | Mode::WUSR,
-        )
-        .map_err(io)?;
-        let lock = File::from(lock);
+        let lock = crate::private::open_lock(&dir, LOCK_NAME).map_err(|e| {
+            if e == rustix::io::Errno::ACCESS {
+                refuse("its control.lock cannot be opened; chmod 600 it")
+            } else {
+                io(e)
+            }
+        })?;
+        if !FileType::from_raw_mode(rustix::fs::fstat(&lock).map_err(io)?.st_mode).is_file() {
+            return Err(refuse("its control.lock is not a regular file"));
+        }
         match lock.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
@@ -215,13 +219,7 @@ impl Listener {
             }
             Err(TryLockError::Error(e)) => return Err(e.into()),
         }
-        // Made under a umask that takes the owner's write (0200), the lock is 0400: this
-        // start opened it as it made it, and the next could not open it at all. Set by the
-        // node that holds it, so a start refused above changes nothing.
-        let st = rustix::fs::fstat(&lock).map_err(io)?;
-        if st.st_mode & 0o7777 != 0o600 {
-            rustix::fs::fchmod(&lock, Mode::from_raw_mode(0o600)).map_err(io)?;
-        }
+        crate::private::own_alone(&lock).map_err(io)?;
         // The lock is ours, so no node is listening on a socket file left here. Something
         // that takes no lock still may: the file is removed only when it is this user's
         // and nothing is bound to it. Anything that is not a socket is not ours to remove.
@@ -253,7 +251,7 @@ impl Listener {
             path,
             dir,
             name,
-            _lock: lock,
+            lock,
             own_uid,
             allow_uids,
             allow_shutdown,
@@ -298,6 +296,14 @@ impl Listener {
         &self.path
     }
 
+    /// The lock on the control directory, as another descriptor: the lock is held until the
+    /// listener and every such copy are gone. A node that keeps one until its process exits
+    /// keeps a second node off the directory while it still writes, after it stopped
+    /// serving.
+    pub fn lock(&self) -> std::io::Result<File> {
+        self.lock.try_clone()
+    }
+
     /// Turns true once a client's `shutdown` has been answered. The node watches it and
     /// shuts down as it does on SIGTERM.
     pub fn quit(&self) -> watch::Receiver<bool> {
@@ -317,6 +323,7 @@ impl Listener {
             allow_shutdown: self.allow_shutdown,
             quit: self.quit.clone(),
             limits: self.limits,
+            next_conn: AtomicU64::new(1),
         });
         loop {
             tokio::select! {
@@ -442,6 +449,8 @@ struct Shared {
     allow_shutdown: bool,
     quit: watch::Sender<bool>,
     limits: Limits,
+    /// The number the next connection is given ([`Handler::call`]).
+    next_conn: AtomicU64,
 }
 
 /// The requests a connection made in the last second: more than `per_sec` in any one
@@ -495,6 +504,7 @@ async fn connection<H: Handler>(
     stop: &mut watch::Receiver<bool>,
 ) {
     let limits = shared.limits;
+    let conn = shared.next_conn.fetch_add(1, Ordering::Relaxed);
     let mut greeted = false;
     let mut rate = Rate::new(limits.per_sec);
     loop {
@@ -524,7 +534,7 @@ async fn connection<H: Handler>(
         }
         // Answering: no limit runs and nothing cuts in, so a request begun is finished.
         let (reply, quit) = if rate.admit(Instant::now()) {
-            respond(&body, &mut greeted, handler, shared).await
+            respond(conn, &body, &mut greeted, handler, shared).await
         } else {
             let id = proto::decode::<Request>(&body).map_or(0, |r| r.id);
             (Reply::err(id, ErrorCode::RateLimited), false)
@@ -576,6 +586,7 @@ async fn read_by(stream: &mut UnixStream, buf: &mut [u8], by: tokio::time::Insta
 
 /// The reply to one frame, and whether the node is to shut down once it is sent.
 async fn respond<H: Handler>(
+    conn: u64,
     body: &[u8],
     greeted: &mut bool,
     handler: &Arc<H>,
@@ -604,9 +615,12 @@ async fn respond<H: Handler>(
             // A task of its own, as a call is: a handler that panics here is answered
             // `internal`, and the connection is not greeted.
             let asked = Arc::clone(handler);
+            // A `hello` the node fails to answer greets nobody (§4.1), a connection greeted
+            // before among them: what follows is `bad_request` until one is answered.
             let Ok(mut ok) = tokio::spawn(async move { asked.hello().await }).await else {
                 // Its cause is on stderr already.
                 crate::status!("control: hello: {}", ErrorCode::Internal.text());
+                *greeted = false;
                 return (Reply::err(id, ErrorCode::Internal), false);
             };
             ok.proto = proto::PROTO;
@@ -619,6 +633,7 @@ async fn respond<H: Handler>(
             // Only a reply that goes out as it is greets: one too large for a frame would be
             // sent as `internal` (see `send`), and a client told that is not greeted.
             if reply.error.is_some() || proto::encode(&reply).is_err() {
+                *greeted = false;
                 return (Reply::err(id, ErrorCode::Internal), false);
             }
             if !*greeted {
@@ -647,7 +662,7 @@ async fn respond<H: Handler>(
             let handler = Arc::clone(handler);
             let task = tokio::spawn(async move {
                 let about = change.then(|| subject(&call));
-                let reply = reply_to(id, method, handler.call(call).await);
+                let reply = reply_to(id, method, handler.call(conn, call).await);
                 // Here, so it is written even when the client has gone.
                 if let Some(about) = about {
                     crate::status!("{}", change_line(method, about, &reply));
@@ -684,16 +699,22 @@ fn reply_to(id: u32, method: &str, answer: Answer) -> Reply {
 }
 
 /// A `publish.status` result as it is sent. Running, or the `publish`'s result: as the
-/// handler wrote it. The `publish`'s refusal: rebuilt as [`refusal`] rebuilds one sent
-/// directly, so it says no more than that refusal did: its code (`internal` for one only the
-/// server gives), its `field` only by a name of the protocol, and nothing else. A refusal in
-/// none of the three forms (§4.9) is `internal`.
+/// handler wrote it, once it reads as one of the three forms (§4.9), which a client checks
+/// too. The `publish`'s refusal: rebuilt as [`refusal`] rebuilds one sent directly, so it
+/// says no more than that refusal did: its code (`internal` for one only the server gives),
+/// its `field` only by a name of the protocol, and nothing else. Anything in none of the
+/// three forms is `internal`.
 fn replayed(id: u32, status: serde_json::Value) -> Reply {
     if status.get("error").is_none() {
-        return Reply {
-            id,
-            result: Some(status),
-            error: None,
+        // Read as a client reads it: running with a result, or neither running nor with a
+        // whole result, is none of the three.
+        return match serde_json::from_value::<PublishStatusOk>(status.clone()) {
+            Ok(_) => Reply {
+                id,
+                result: Some(status),
+                error: None,
+            },
+            Err(_) => Reply::err(id, ErrorCode::Internal),
         };
     }
     let Ok(PublishStatusOk {
@@ -789,7 +810,7 @@ fn made(reply: &Reply) -> String {
 /// is too, and a handler's address is no better known. Nor is an address that holds a key
 /// where the rest of it is: a video id may be a whole nsec, and a network may begin one.
 /// Both are checked as a `hello`'s client name is ([`proto::holds_key`]).
-fn address(a: &str) -> String {
+pub(super) fn address(a: &str) -> String {
     match nfx_proto::beacon::parse_a_tag(a) {
         Ok((_creator, video))
             if !proto::holds_key(video.namespace().network())
@@ -868,13 +889,31 @@ mod tests {
         huge_hello: bool,
         /// Whether its `hello` panics.
         failing_hello: bool,
+        /// Whether every `hello` after the first panics, or is too large for a frame.
+        failing_again: Option<Failing>,
+        /// How many `hello`s it answered.
+        hellos: std::sync::atomic::AtomicUsize,
+        /// The connection of each call.
+        conns: Mutex<Vec<u64>>,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum Failing {
+        Panics,
+        TooLarge,
     }
 
     impl Handler for Fake {
         async fn hello(&self) -> HelloOk {
             assert!(!self.failing_hello, "a hello that fails");
+            let again = self.hellos.fetch_add(1, Ordering::Relaxed) > 0;
+            let failing = if again { self.failing_again } else { None };
+            assert!(
+                !matches!(failing, Some(Failing::Panics)),
+                "a second hello that fails"
+            );
             let mut namespaces = vec!["nfx:testnet:1".to_owned()];
-            if self.huge_hello {
+            if self.huge_hello || matches!(failing, Some(Failing::TooLarge)) {
                 namespaces.resize(proto::MAX_FRAME / 8, "x".repeat(16));
             }
             HelloOk {
@@ -885,9 +924,10 @@ mod tests {
             }
         }
 
-        async fn call(&self, call: Call) -> Answer {
+        async fn call(&self, conn: u64, call: Call) -> Answer {
             let method = call.method();
             self.calls.lock().unwrap().push(method);
+            self.conns.lock().unwrap().push(conn);
             let result = match call {
                 Call::Status => answer(&StatusOk {
                     seeding: 12,
@@ -2106,11 +2146,19 @@ mod tests {
                 "{code}"
             );
         }
-        // A refusal in none of the three forms: the node failed.
+        // A refusal, or a status with no refusal, in none of the three forms: the node
+        // failed. Never sent as the handler wrote it, which a client would refuse.
         for bad in [
             json!({"running": false, "error": 5}),
             json!({"running": true, "error": "invalid"}),
             json!({"running": false, "a": A, "relays": 3, "error": "invalid"}),
+            json!({"running": false}),
+            json!({}),
+            json!({"running": true, "a": A}),
+            json!({"running": false, "a": A}),
+            json!({"running": false, "relays": 3}),
+            json!({"running": false, "a": A, "relays": 3, "field": "package"}),
+            json!({"running": "no"}),
         ] {
             assert_eq!(
                 status(bad.clone()).error,
@@ -2127,6 +2175,14 @@ mod tests {
         const NAME: &str = "control::server::tests::a_lock_made_under_umask_0200_opens_again";
         const ALONE: &str = "NUTFLIXD_TEST_ALONE";
         if std::env::var_os(ALONE).is_none_or(|t| t != NAME) {
+            // Root opens a lock whatever its mode: run as a user too, for the modes it
+            // does not open.
+            if rustix::process::geteuid().is_root() {
+                use crate::private::tests::{rerun_as_test_user, test_user_dir};
+                if let Some(tmp) = test_user_dir("lock-modes") {
+                    rerun_as_test_user(NAME, &tmp, &[(ALONE, std::ffi::OsStr::new(NAME))]);
+                }
+            }
             let run = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", NAME, "--test-threads=1"])
                 .env(ALONE, NAME)
@@ -2158,6 +2214,33 @@ mod tests {
         assert_eq!(mode(&dir.join(LOCK_NAME)), 0o600);
         // So the next start opens it again.
         drop(Listener::bind(options(&path)).unwrap());
+        // A start killed before it set the mode left the lock 0400 or 0200: the next start
+        // opens it all the same, and sets it right.
+        for left in [0o400, 0o200] {
+            std::fs::set_permissions(dir.join(LOCK_NAME), Permissions::from_mode(left)).unwrap();
+            drop(Listener::bind(options(&path)).unwrap());
+            assert_eq!(mode(&dir.join(LOCK_NAME)), 0o600, "{left:o}");
+        }
+        // One left with no access at all is refused, saying how to set it right; never
+        // as root, who opens it whatever its mode.
+        if !rustix::process::geteuid().is_root() {
+            std::fs::set_permissions(dir.join(LOCK_NAME), Permissions::from_mode(0o000)).unwrap();
+            let e = Listener::bind(options(&path)).unwrap_err().to_string();
+            assert!(e.contains("chmod 600"), "{e}");
+        }
+        // Anything that is not a regular file is no lock: a FIFO opens at once, and is
+        // refused.
+        std::fs::remove_file(dir.join(LOCK_NAME)).unwrap();
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            dir.join(LOCK_NAME),
+            FileType::Fifo,
+            Mode::from_raw_mode(0o600),
+            0,
+        )
+        .unwrap();
+        let e = Listener::bind(options(&path)).unwrap_err().to_string();
+        assert!(e.contains("not a regular file"), "{e}");
     }
 
     #[tokio::test]
@@ -2195,6 +2278,54 @@ mod tests {
         // before `hello`, and never reaches the node.
         assert_eq!(c.code(2, &Call::Status).await, ErrorCode::BadRequest);
         assert!(node.handler.calls.lock().unwrap().is_empty());
+        node.stop.send_replace(true);
+        node.task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_hello_again_that_fails_ungreets_the_connection() {
+        for failing in [Failing::Panics, Failing::TooLarge] {
+            let path = scratch("hello-again").join("ctl").join("control.sock");
+            let fake = Fake {
+                failing_again: Some(failing),
+                ..Fake::default()
+            };
+            let node = start_with(Listener::bind(options(&path)).unwrap(), fake);
+            let mut c = Client::greeted(&path).await;
+            assert!(c.call(2, &Call::Status).await.unwrap().error.is_none());
+            // Told the node failed, the connection is greeted no more: what follows is
+            // refused as before a `hello`, and never reaches the node.
+            assert_eq!(
+                c.code(3, &hello()).await,
+                ErrorCode::Internal,
+                "{failing:?}"
+            );
+            assert_eq!(c.code(4, &Call::Status).await, ErrorCode::BadRequest);
+            assert_eq!(node.handler.calls.lock().unwrap().len(), 1);
+            node.stop.send_replace(true);
+            node.task.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn each_connection_has_a_number_of_its_own() {
+        let path = scratch("conns").join("ctl").join("control.sock");
+        let node = start(Listener::bind(options(&path)).unwrap());
+        for _ in 0..3 {
+            let mut c = Client::greeted(&path).await;
+            for id in 2..4 {
+                assert!(c.call(id, &Call::Status).await.unwrap().error.is_none());
+            }
+        }
+        let conns = node.handler.conns.lock().unwrap().clone();
+        assert_eq!(conns.len(), 6);
+        // The same on one connection, and never the same on two.
+        for pair in conns.chunks(2) {
+            assert_eq!(pair[0], pair[1]);
+        }
+        let mut each: Vec<u64> = conns.iter().step_by(2).copied().collect();
+        each.dedup();
+        assert_eq!(each.len(), 3, "{conns:?}");
         node.stop.send_replace(true);
         node.task.await.unwrap();
     }

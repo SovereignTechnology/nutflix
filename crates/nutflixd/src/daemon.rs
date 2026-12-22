@@ -42,7 +42,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use iroh::RelayUrl;
 use nfx_node::bridge::{Bridge, BridgeConfig, MAX_PEERS_LIMIT, dialable};
@@ -288,6 +288,10 @@ pub struct Config {
     /// General Nostr relays to read follow lists, mute lists and ratings from (NFX-16 §2);
     /// scoped relays (NFX-04) carry neither kind. Needed with `rating_root`.
     pub general_relays: Vec<String>,
+    /// Those of `relays` reached at public addresses only
+    /// (`nfx_node::relay_class::RelayClasses::require_public`): the ones set over the control
+    /// socket (`docs/nfx/control.md` §4.5). The command line's are not checked.
+    pub public_relays: Vec<String>,
 }
 
 /// Where each video stands, by `a` tag.
@@ -343,6 +347,12 @@ pub enum StartError {
     /// A [`Daemon::release`] of the video ended the life this began meanwhile.
     #[error("released while it was being started")]
     Released,
+}
+
+/// The lock a release lets go under, held ([`Daemon::letting_go`]).
+pub struct LettingGo<'a> {
+    daemon: &'a Daemon,
+    _held: tokio::sync::MutexGuard<'a, ()>,
 }
 
 /// What [`Daemon::add`] started: the revision kept, and the bytes it takes once whole, in
@@ -2271,14 +2281,27 @@ impl Daemon {
             )));
         }
         let share = Arc::new(RelayShare::new(Duration::from_secs(BEACON_TTL / 2), []));
+        // A relay set over the control socket is reached at public addresses only, by every
+        // client of the node's own.
+        let public_only = || {
+            let classes = RelayClasses::new(cfg.relay_classifier.clone());
+            for url in &cfg.public_relays {
+                classes.require_public(url);
+            }
+            classes
+        };
         let lookup = match &cfg.keys {
-            Some(keys) if !cfg.no_lookup && !relays.is_empty() => Some(
-                Answerer::start(&relays, keys.secret_key().to_secret_bytes(), share.clone())
-                    .await?,
-            ),
+            Some(keys) if !cfg.no_lookup && !relays.is_empty() => {
+                let secret = keys.secret_key().to_secret_bytes();
+                Some(if cfg.public_relays.is_empty() {
+                    Answerer::start(&relays, secret, share.clone()).await?
+                } else {
+                    Answerer::start_with(&relays, secret, share.clone(), &public_only()).await?
+                })
+            }
             _ => None,
         };
-        let classes = RelayClasses::new(cfg.relay_classifier.clone());
+        let classes = public_only();
         // An embedded relay on every interface is reached here at loopback, but anyone who can
         // reach the host reads it: it hears what a public relay hears.
         if let (Some(url), Some(bind)) = (&relay_url, cfg.embed_relay)
@@ -3108,6 +3131,21 @@ impl Daemon {
         timeout: Duration,
         admit: impl FnOnce(&Verified<Manifest>, u64) -> bool,
     ) -> core::result::Result<Added, StartError> {
+        self.add_when(a, timeout, |manifest, size| {
+            std::future::ready(admit(&manifest, size))
+        })
+        .await
+    }
+
+    /// [`Daemon::add`], whose `admit` may wait before it answers: for a lock another program
+    /// holds, say. A release waits for it, and so does any other video's: it must end soon, by
+    /// the add's deadline at the latest.
+    pub async fn add_when<F: Future<Output = bool>>(
+        &self,
+        a: &str,
+        timeout: Duration,
+        admit: impl FnOnce(Verified<Manifest>, u64) -> F,
+    ) -> core::result::Result<Added, StartError> {
         let (_, video) = parse_a_tag(a).map_err(|_| StartError::Address)?;
         if self.shared.keys.is_none() {
             return Err(StartError::NoKey);
@@ -3122,14 +3160,14 @@ impl Daemon {
         added
     }
 
-    /// [`Daemon::add`], in `a`'s life `generation`.
-    async fn add_in(
+    /// [`Daemon::add_when`], in `a`'s life `generation`.
+    async fn add_in<F: Future<Output = bool>>(
         &self,
         a: &str,
         video: &VideoAddr,
         generation: u64,
         deadline: tokio::time::Instant,
-        admit: impl FnOnce(&Verified<Manifest>, u64) -> bool,
+        admit: impl FnOnce(Verified<Manifest>, u64) -> F,
     ) -> core::result::Result<Added, StartError> {
         let late = || StartError::Unavailable("the add's time ran out".into());
         let learning = tokio::time::timeout_at(deadline, self.learn_sources(a, video, generation))
@@ -3174,7 +3212,7 @@ impl Daemon {
         if self.keeps_in(a, generation)? {
             return Err(StartError::Kept);
         }
-        if !admit(&manifest, size) {
+        if !admit(manifest.clone(), size).await {
             return Err(StartError::Refused);
         }
         let mut lives = self.lives.lock().unwrap_or_else(PoisonError::into_inner);
@@ -3431,27 +3469,41 @@ impl Daemon {
         &self.shared.store
     }
 
+    /// The lock a release lets go under, for a caller that deletes files
+    /// ([`Daemon::delete_files`]): while it is held no keep starts and no watch commits. It may
+    /// wait for as long as a watch's admission does. The lock on the library's directory
+    /// ([`crate::shared::Held`]) is taken after it, never before, so that no other program
+    /// waits out that wait.
+    pub async fn letting_go(&self) -> LettingGo<'_> {
+        LettingGo {
+            daemon: self,
+            _held: self.letting_go.lock().await,
+        }
+    }
+
     /// Delete the files of the video `root` but those a video in `keep` (roots) uses, those
-    /// of every revision a life here holds ([`Daemon::held_roots`]), and those named in `spare`
-    /// ([`crate::keep::delete_video_sparing`]): what went. Under the lock a release lets go
-    /// under, so that no keep starts and no watch commits between the look at what is held and
-    /// the last file deleted. (A watch that resolves the video meanwhile finds its files gone
-    /// and fetches them again, as from a store that never had them.) An error as for
-    /// [`crate::keep::delete_video_sparing`]: calling again finishes it.
-    pub async fn delete_files(
-        &self,
+    /// of every revision a life here holds ([`Daemon::held_roots`]), and those named in `spare`,
+    /// ended early once `until` has passed ([`crate::keep::delete_video_until`]): what went,
+    /// and whether nothing is left to do. Under the lock a release lets go under
+    /// ([`Daemon::letting_go`]), so that no keep starts and no watch commits between the look
+    /// at what is held and the last file this call deletes. (A watch that resolves the video
+    /// meanwhile finds its files gone and fetches them again, as from a store that never had
+    /// them.) An error as for [`crate::keep::delete_video_sparing`]: calling again finishes it.
+    pub fn delete_files(
+        letting_go: &LettingGo<'_>,
         root: &str,
         keep: &[&str],
         spare: &BTreeSet<String>,
-    ) -> std::io::Result<crate::keep::Deleted> {
-        let _letting_go = self.letting_go.lock().await;
-        let held = self.held_roots();
+        until: Instant,
+    ) -> std::io::Result<(crate::keep::Deleted, bool)> {
+        let daemon = letting_go.daemon;
+        let held = daemon.held_roots();
         let keep: Vec<&str> = keep
             .iter()
             .copied()
             .chain(held.iter().map(String::as_str))
             .collect();
-        crate::keep::delete_video_sparing(&self.shared.store, root, &keep, spare)
+        crate::keep::delete_video_until(&daemon.shared.store, root, &keep, spare, Some(until))
     }
 
     /// Let go of the revision of the video `a` whose hash list is `root`. What of `a`'s life
@@ -3722,7 +3774,12 @@ impl Daemon {
 
     /// Stop everything: tasks, the embedded relay, the relay clients and the node, whose
     /// blobs store is released even while a pending call still holds this daemon, so a
-    /// new daemon can open the same store at once.
+    /// new daemon can open the same store at once. So are the sockets it listens on (the
+    /// STUN responder, the tracker, the embedded relay, the origin, the bridge and the mesh
+    /// endpoint): their addresses can be bound again once this returns. The iroh endpoint's
+    /// own sockets are closed only once nothing holds this daemon any more (iroh closes them
+    /// when its last handle is dropped): a node started again on a fixed `iroh_bind` waits
+    /// for that first.
     pub async fn shutdown(&self) {
         // Taken under the lock `spawn` holds: from here on, nothing more is spawned.
         let mut tasks = self
@@ -3752,6 +3809,10 @@ impl Daemon {
         // Leave the mesh's rooms first: a `disconnect` to its relays, best effort, 2 s at most.
         if let Some(mesh) = &self.shared.mesh {
             mesh.shutdown().await;
+        }
+        // Its socket is closed here, not when the last holder of this daemon lets go.
+        if let Some(bridge) = &self.shared.bridge {
+            bridge.shutdown().await;
         }
         if let Some(lookup) = &self.shared.lookup {
             lookup.shutdown().await;
@@ -4345,6 +4406,200 @@ mod tests {
         s.daemon.shutdown().await;
     }
 
+    /// A video paused whose release could not drop its tags, a watch of that revision since,
+    /// then this node publishes another revision of it ([`crate::library::Library::keep_published`]):
+    /// the keep finishes what the pause left and no more, as a pause tried again does. The
+    /// watch's life plays on, its revision served, and keeps the new revision beside it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_publish_over_a_paused_video_leaves_a_newer_watch_alive() {
+        use crate::keep::{Kept, KeptVideo, Reason, Reasons};
+        use crate::library::{Library, LibraryError};
+
+        let s =
+            Served::start_keyed("publish-paused", unix_now() - 40, Some(Keys::generate())).await;
+        let _dir = Scratch(s.dir.clone());
+        let (a, root) = (s.m.a_tag(), s.m.root_hex());
+        let origin = s.daemon.origin().unwrap();
+        let wait = Duration::from_secs(30);
+        let path = s.dir.join("kept.json");
+        let mut kept = Kept::default();
+        kept.insert(KeptVideo {
+            a: a.clone(),
+            root: root.clone(),
+            title: String::new(),
+            size: 1,
+            kept_at: 1,
+            last_watched: 1,
+            renditions: None,
+            partial: false,
+            reasons: Reasons::of(Reason::Downloaded),
+            paused: false,
+        });
+        kept.save(&path).unwrap();
+        let library = Library::open(&path, u64::MAX).unwrap();
+        let life = || {
+            let lives = s.daemon.lives.lock().unwrap();
+            lives.videos.get(&a).map(|l| l.generation)
+        };
+
+        // It plays; the pause ends that life, but its tags cannot be dropped. A watch of the
+        // same revision is admitted since.
+        assert_eq!(s.daemon.watch(&a, wait).await.unwrap().root_hex(), root);
+        let failing = &s.daemon.shared.fail_unseeds;
+        failing.store(1, std::sync::atomic::Ordering::SeqCst);
+        let cut = library.pause(&s.daemon, &a).await.unwrap_err();
+        assert!(matches!(cut, LibraryError::Node(_)), "{cut}");
+        assert_eq!(life(), None, "the paused life ended");
+        assert_eq!(s.daemon.watch(&a, wait).await.unwrap().root_hex(), root);
+        let watching = life().expect("a newer life");
+
+        // Another revision, whole here, published by this node and kept.
+        let (event, newer, _) = with_init(&s, unix_now() - 30, true).await;
+        s.relays.publish(&event).await.unwrap();
+        library.keep_published(&s.daemon, &newer).await.unwrap();
+        assert_eq!(life(), Some(watching), "the watch plays on");
+        assert!(origin.holds(&root), "its revision still served");
+        assert!(
+            s.daemon.lives.lock().unwrap().leaving.is_empty(),
+            "what the pause left is done"
+        );
+        assert!(s.daemon.held_roots().contains(&newer.root_hex()));
+        let v = Kept::load(&path).unwrap().get(&a).cloned().unwrap();
+        assert!(!v.paused && v.root == newer.root_hex(), "{v:?}");
+        assert!(
+            v.reasons.contains(&Reason::Published) && v.reasons.contains(&Reason::Downloaded),
+            "{v:?}"
+        );
+
+        s.relays.shutdown().await;
+        s.daemon.shutdown().await;
+    }
+
+    /// [`crate::library::Library::keep_published`] keeps a video for `published` only once its
+    /// hash list and every file that names are in the store, and changes nothing of a video the
+    /// command line names. A video kept for `published` that moves to another revision has the
+    /// one before recorded published first, its files marked unknown when its hash list is
+    /// gone; when that record cannot be written, nothing changes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_video_is_kept_published_only_whole_here_and_its_revision_before_recorded() {
+        use crate::keep::{Kept, Reason, video_files};
+        use crate::library::{Library, LibraryError, PUBLISHED_FILE, protected};
+        use crate::shared::Held;
+
+        let s =
+            Served::start_keyed("keep-published", unix_now() - 40, Some(Keys::generate())).await;
+        let _dir = Scratch(s.dir.clone());
+        let a = s.m.a_tag();
+        let path = s.dir.join("kept.json");
+        let record = s.dir.join(PUBLISHED_FILE);
+        let library = Library::open(&path, u64::MAX).unwrap();
+        let kept = || Kept::load(&path).unwrap().get(&a).cloned();
+        let published = || {
+            let held = Held::try_take(&s.dir).unwrap().expect("no one holds it");
+            protected(&held, &Kept::default(), &s.store)
+        };
+
+        // Named by the command line: refused, and nothing changes.
+        let (event, first, media) = with_init(&s, unix_now() - 35, false).await;
+        s.relays.publish(&event).await.unwrap();
+        library.configure(&mut Config {
+            seed: vec![a.clone()],
+            ..Config::default()
+        });
+        let e = library.keep_published(&s.daemon, &first).await.unwrap_err();
+        assert!(matches!(e, LibraryError::Pinned), "{e}");
+        library.configure(&mut Config::default());
+
+        // Its hash list here, not its media: refused, and nothing kept. Nor with no hash list.
+        let e = library.keep_published(&s.daemon, &first).await.unwrap_err();
+        assert!(matches!(e, LibraryError::Invalid("package")), "{e}");
+        let absent = Manifest {
+            root: [7; 32],
+            ..(*first).clone()
+        };
+        let (_, absent) = sign_manifest(&s.creator, &absent, unix_now() - 34)
+            .await
+            .unwrap();
+        let e = library
+            .keep_published(&s.daemon, &absent)
+            .await
+            .unwrap_err();
+        assert!(matches!(e, LibraryError::Invalid("package")), "{e}");
+        assert!(!path.exists(), "nothing kept");
+        assert!(!s.daemon.state().contains_key(&a), "nothing started");
+
+        // Whole here: kept for `published`, and seeded.
+        for b in &media {
+            s.store.put(b.as_bytes()).unwrap();
+        }
+        library.keep_published(&s.daemon, &first).await.unwrap();
+        let v = kept().unwrap();
+        assert!(
+            v.root == first.root_hex() && !v.paused && v.reasons.contains(&Reason::Published),
+            "{v:?}"
+        );
+        assert!(s.daemon.held_roots().contains(&first.root_hex()));
+        assert!(!record.exists(), "the publish code records its own package");
+
+        // Another revision: the one before is recorded first. When that cannot be written,
+        // nothing changes.
+        // Its 720p alone: another hash list, whole here.
+        let at = unix_now() - 30;
+        let mut list: HashList =
+            serde_json::from_slice(&s.store.get(&first.root_hex()).unwrap()).unwrap();
+        list.files.retain(|f| !f.name.contains("360p"));
+        list.renditions.retain(|r| r.id != "360p");
+        let bytes = list.render();
+        s.store.put(&bytes).unwrap();
+        let second = Manifest {
+            created_at: at,
+            published_at: at,
+            root: nfx_proto::sha256(&bytes),
+            segs: list.files.len() as u64,
+            ..(*first).clone()
+        };
+        let (event, second) = sign_manifest(&s.creator, &second, at).await.unwrap();
+        s.relays.publish(&event).await.unwrap();
+        std::fs::create_dir(&record).unwrap();
+        let e = library
+            .keep_published(&s.daemon, &second)
+            .await
+            .unwrap_err();
+        assert!(matches!(e, LibraryError::Io(_)), "{e}");
+        let v = kept().unwrap();
+        assert!(v.root == first.root_hex() && !v.paused, "unchanged: {v:?}");
+        assert!(
+            s.daemon.held_roots().contains(&first.root_hex()),
+            "still kept"
+        );
+        std::fs::remove_dir(&record).unwrap();
+        library.keep_published(&s.daemon, &second).await.unwrap();
+        let v = kept().unwrap();
+        assert!(v.root == second.root_hex() && !v.paused, "{v:?}");
+        let (first_files, _) = video_files(&s.store, &first.root_hex()).unwrap();
+        // The one before is recorded; the one kept now is `kept.json`'s.
+        let (second_files, _) = video_files(&s.store, &second.root_hex()).unwrap();
+        assert_eq!(published().unwrap().files, &first_files | &second_files);
+
+        // The hash list of the one it moves off is gone: that one is recorded by its root, its
+        // files unknown, and nothing may be deleted until the hash list is back.
+        let second_list = s.store.get(&second.root_hex()).unwrap();
+        std::fs::remove_file(s.store.dir().join(second.root_hex())).unwrap();
+        library.keep_published(&s.daemon, &first).await.unwrap();
+        assert_eq!(kept().unwrap().root, first.root_hex());
+        let e = published().unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidData, "{e}");
+        assert_eq!(s.store.put(&second_list).unwrap(), second.root_hex());
+        let all = published().unwrap().files;
+        assert!(
+            all.is_superset(&first_files) && all.is_superset(&second_files),
+            "{all:?}"
+        );
+
+        s.relays.shutdown().await;
+        s.daemon.shutdown().await;
+    }
+
     /// A watch waits for the lock a release lets go under no longer than its deadline. What it
     /// held stays its life's; for a life a release ended meanwhile, a task of its own lets go of
     /// it once the lock is free.
@@ -4930,7 +5185,7 @@ mod tests {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         let added = s
             .daemon
-            .add_in(&a, &video, old, deadline, |_, _| true)
+            .add_in(&a, &video, old, deadline, |_, _| std::future::ready(true))
             .await;
         assert!(matches!(added, Err(StartError::Released)), "{added:?}");
         assert!(

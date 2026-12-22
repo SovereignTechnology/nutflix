@@ -20,6 +20,14 @@
 //! then closes. So an event routed to a relay while it was reached privately cannot leave on a
 //! reconnection that reached a public address.
 //!
+//! A relay may be required to be public ([`RelayClasses::require_public`]: one a program set
+//! over the node's control socket). Its name is then resolved here for every connection,
+//! every address that is not public ([`crate::node::is_public`], an IPv4-mapped one judged as
+//! its IPv4 address) is dropped, and the connection is made only to one that is left, the name
+//! still used for TLS. The address the connection reached is checked again before anything is
+//! sent on it. No packet goes to a refused address, and a name that resolves to a private one
+//! later is caught then.
+//!
 //! The limit: a relay on loopback or a private address that is published to the internet (an
 //! embedded relay behind a TLS proxy or a DNAT, a `ws://127.0.0.1` port forwarded to a remote
 //! relay, a resolver that hands out private stand-in addresses for a VPN or a proxy) looks
@@ -130,6 +138,8 @@ struct Inner {
     live: Mutex<HashMap<String, Live>>,
     /// Relays public whatever address they are reached at ([`RelayClasses::pin_public`]).
     pinned: Mutex<HashSet<String>>,
+    /// Relays reached at public addresses only ([`RelayClasses::require_public`]).
+    public_only: Mutex<HashSet<String>>,
     private_only: Mutex<PrivateOnly>,
 }
 
@@ -161,6 +171,7 @@ impl RelayClasses {
             classify,
             live: Mutex::new(HashMap::new()),
             pinned: Mutex::new(HashSet::new()),
+            public_only: Mutex::new(HashSet::new()),
             private_only: Mutex::new(PrivateOnly::default()),
         }))
     }
@@ -183,6 +194,26 @@ impl RelayClasses {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(relay_key(url));
+    }
+
+    /// Reach the relay at `url` only at a public address: its name is resolved for each
+    /// connection, and the connection is made only to an address that is public and checked
+    /// again once made, before anything is sent. A relay whose name resolves to none is not
+    /// reached; nor is one through a proxy, which could lead anywhere.
+    pub fn require_public(&self, url: &str) {
+        self.0
+            .public_only
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(relay_key(url));
+    }
+
+    fn public_only(&self, key: &str) -> bool {
+        self.0
+            .public_only
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(key)
     }
 
     fn pinned(&self, key: &str) -> bool {
@@ -392,7 +423,13 @@ impl WebSocketTransport for ClassifyingTransport {
     ) -> Pin<Box<dyn Future<Output = Connected> + Send + 'a>> {
         Box::pin(async move {
             let key = relay_key(url.as_str());
+            let public_only = self.classes.public_only(&key);
             if proxy.is_some() {
+                if public_only {
+                    return Err(NostrError::transport(
+                        "a relay that must be public is not reached through a proxy",
+                    ));
+                }
                 // The socket reaches the proxy, not the relay.
                 let (sink, stream) = DefaultWebsocketTransport.connect(url, proxy).await?;
                 return Ok(self.classes.hold(key, RelayClass::Public, sink, stream));
@@ -403,9 +440,30 @@ impl WebSocketTransport for ClassifyingTransport {
             let port = url
                 .port_or_known_default()
                 .ok_or_else(|| NostrError::transport("relay URL without a port"))?;
-            let tcp: TcpStream = tokio_happy_eyeballs::connect(format!("{host}:{port}"))
-                .await
-                .map_err(NostrError::transport)?;
+            let tcp: TcpStream = if public_only {
+                let addrs: Vec<SocketAddr> = tokio::net::lookup_host(format!("{host}:{port}"))
+                    .await
+                    .map_err(NostrError::transport)?
+                    .filter(public)
+                    .collect();
+                if addrs.is_empty() {
+                    return Err(NostrError::transport("the relay has no public address"));
+                }
+                let tcp = tokio_happy_eyeballs::connect(&addrs[..])
+                    .await
+                    .map_err(NostrError::transport)?;
+                // Where it went, before anything is sent there.
+                if !tcp.peer_addr().is_ok_and(|peer| public(&peer)) {
+                    return Err(NostrError::transport(
+                        "the relay was reached at an address that is not public",
+                    ));
+                }
+                tcp
+            } else {
+                tokio_happy_eyeballs::connect(format!("{host}:{port}"))
+                    .await
+                    .map_err(NostrError::transport)?
+            };
             let class = match tcp.peer_addr() {
                 Ok(peer) if !self.classes.pinned(&key) => self.classes.0.classify.class(&peer),
                 _ => RelayClass::Public,
@@ -431,6 +489,11 @@ impl WebSocketTransport for ClassifyingTransport {
             Ok(self.classes.hold(key, class, sink, stream))
         })
     }
+}
+
+/// Whether `addr` is public, an IPv4-mapped IPv6 address judged as its IPv4 address.
+fn public(addr: &SocketAddr) -> bool {
+    crate::node::is_public(&SocketAddr::new(addr.ip().to_canonical(), addr.port()))
 }
 
 type NativeSplit = async_wsocket::futures_util::stream::SplitSink<
@@ -683,6 +746,45 @@ mod tests {
         assert!(!classes.carries_private_only(&event(1)), "the oldest went");
         assert!(classes.carries_private_only(&event(2)));
         assert!(classes.carries_private_only(&event(MAX_PRIVATE_ONLY + 1)));
+    }
+
+    /// A relay that must be public, on this host: never reached, by its address or by a name
+    /// that resolves here, and not a byte is sent to it. Another relay at the same place is
+    /// reached as before.
+    #[tokio::test]
+    async fn a_relay_that_must_be_public_is_never_reached_at_an_address_that_is_not() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let classes = RelayClasses::default();
+        let transport = classes.transport();
+        for url in [
+            format!("ws://127.0.0.1:{port}"),
+            format!("ws://localhost:{port}"),
+            format!("ws://[::ffff:127.0.0.1]:{port}"),
+        ] {
+            classes.require_public(&url);
+            let parsed = Url::parse(&url).unwrap();
+            assert!(transport.connect(&parsed, None).await.is_err(), "{url}");
+            // Not through a proxy either: it could lead anywhere.
+            let proxy = Some(sa("127.0.0.1:9"));
+            assert!(transport.connect(&parsed, proxy).await.is_err(), "{url}");
+        }
+        let reached = tokio::time::timeout(Duration::from_millis(300), listener.accept()).await;
+        assert!(reached.is_err(), "a connection reached the relay");
+        // The same place under a URL that is not required public: reached.
+        let other = Url::parse(&format!("ws://127.0.0.1:{port}/other")).unwrap();
+        let dialing = tokio::spawn(async move { transport.connect(&other, None).await.is_ok() });
+        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut first = [0u8; 3];
+        socket.read_exact(&mut first).await.unwrap();
+        assert_eq!(&first, b"GET");
+        drop(socket);
+        let _ = dialing.await;
+        assert!(public(&sa("8.8.8.8:443")) && public(&sa("[::ffff:8.8.8.8]:443")));
+        assert!(!public(&sa("[::ffff:10.0.0.1]:443")) && !public(&sa("[::1]:443")));
     }
 
     /// A kind-1 event signed with a key made at run time.
