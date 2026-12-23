@@ -33,7 +33,8 @@ pub const BEACON_TTL: u64 = 60;
 /// closest to expiry is evicted.
 pub const MAX_LIVE_BEACONS: usize = 4096;
 
-/// Least time between re-sending a beacon subscription a relay closed.
+/// How often a [`BeaconWatch`] sends its subscription to the relays that lack it or closed it,
+/// and how long one that closed a lookup's ([`crate::lookup`]) goes without.
 pub const RESUBSCRIBE_EVERY: Duration = Duration::from_secs(5);
 
 /// Most rating events [`Relays::rating_inputs`] keeps. A relay can answer with any number
@@ -570,8 +571,26 @@ impl Relays {
     }
 
     /// Subscribe to beacons for the manifests addressed by `manifest_a_tags` on `namespace`
-    /// (NFX-03 §5).
+    /// (NFX-03 §5). An error while no relay is connected.
     pub async fn watch_beacons(
+        &self,
+        namespace: &Namespace,
+        manifest_a_tags: &[String],
+    ) -> Result<BeaconWatch> {
+        let watch = self.follow_beacons(namespace, manifest_a_tags)?;
+        self.require_connected().await?;
+        self.client
+            .subscribe(watch.filter.clone())
+            .with_id(watch.sub.clone())
+            .await
+            .map_err(NodeError::relay)?;
+        Ok(watch)
+    }
+
+    /// [`Relays::watch_beacons`], also while no relay is connected: [`BeaconWatch::next`]
+    /// subscribes on each once it is. For a watch that lasts as long as its node, which may
+    /// start in the middle of an outage.
+    pub fn follow_beacons(
         &self,
         namespace: &Namespace,
         manifest_a_tags: &[String],
@@ -587,8 +606,6 @@ impl Relays {
                 return Err(NodeError::Relay(format!("{a} is not on {namespace}")));
             }
         }
-        self.require_connected().await?;
-        let notifications = self.client.notifications();
         let filter = ns::Filter::new()
             .kind(ns::Kind::from(KIND_BEACON))
             .custom_tag(n_tag(), namespace.to_string())
@@ -596,18 +613,15 @@ impl Relays {
                 ns::SingleLetterTag::LOWERCASE_A,
                 manifest_a_tags.iter().cloned(),
             );
-        let sub = self
-            .client
-            .subscribe(filter.clone())
-            .await
-            .map_err(NodeError::relay)?
-            .value;
+        let mut check = tokio::time::interval(RESUBSCRIBE_EVERY);
+        check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         Ok(BeaconWatch {
             client: self.client.clone(),
             filter,
-            resubscribed_at: None,
-            notifications,
-            sub,
+            check,
+            closed: BTreeSet::new(),
+            notifications: self.client.notifications(),
+            sub: ns::SubscriptionId::generate(),
             wanted: manifest_a_tags.iter().cloned().collect(),
             live: BTreeMap::new(),
             rejected: 0,
@@ -822,8 +836,10 @@ fn newest_admitted(
 pub struct BeaconWatch {
     client: ns::Client,
     filter: ns::Filter,
-    /// When the subscription was last re-sent after a relay closed it.
-    resubscribed_at: Option<tokio::time::Instant>,
+    /// When [`BeaconWatch::cover`] is due.
+    check: tokio::time::Interval,
+    /// The relays that closed the subscription since the last one.
+    closed: BTreeSet<ns::RelayUrl>,
     notifications: Pin<Box<dyn Stream<Item = ns::ClientNotification> + Send>>,
     sub: ns::SubscriptionId,
     wanted: BTreeSet<String>,
@@ -838,9 +854,9 @@ impl BeaconWatch {
     /// manifest. Older duplicates (NFX-03 §2) are skipped silently; invalid or unrequested
     /// events are counted in [`BeaconWatch::rejected`]. `None` when the client shuts down.
     ///
-    /// A relay that closes the subscription (a lagging reader, a restart) gets it again,
-    /// at most once per [`RESUBSCRIBE_EVERY`]: nostr-sdk drops a subscription on most
-    /// `CLOSED` reasons, and a silent watch would stop a fetcher from learning seeders.
+    /// A relay that closes the subscription (a lagging reader, a restart) gets it again, and
+    /// one that was not connected when the watch began gets it once it is, each at most once
+    /// per [`RESUBSCRIBE_EVERY`]: a silent watch would stop a fetcher from learning seeders.
     ///
     /// Every copy a relay sends this subscription is read, as a relay message: nostr-sdk
     /// sends its `Event` notification only for the first copy of an event its client saw,
@@ -848,7 +864,14 @@ impl BeaconWatch {
     /// beacons on one client would miss each beacon an earlier subscription got first.
     /// nostr-sdk has checked its signature and the subscription's filter either way.
     pub async fn next(&mut self) -> Option<Verified<Beacon>> {
-        while let Some(notification) = self.notifications.next().await {
+        loop {
+            let notification = tokio::select! {
+                notification = self.notifications.next() => notification?,
+                _ = self.check.tick() => {
+                    self.cover().await;
+                    continue;
+                }
+            };
             let event = match notification {
                 ns::ClientNotification::Message { relay_url, message } => match *message {
                     ns::RelayMessage::Event {
@@ -858,7 +881,7 @@ impl BeaconWatch {
                     ns::RelayMessage::Closed {
                         subscription_id, ..
                     } if subscription_id.as_ref() == &self.sub => {
-                        self.resubscribe(relay_url).await;
+                        self.closed.insert(relay_url);
                         continue;
                     }
                     _ => continue,
@@ -899,20 +922,29 @@ impl BeaconWatch {
             );
             return Some(beacon);
         }
-        None
     }
 
-    async fn resubscribe(&mut self, relay: ns::RelayUrl) {
-        if let Some(at) = self.resubscribed_at {
-            tokio::time::sleep_until(at + RESUBSCRIBE_EVERY).await;
+    /// Subscribe on each connected relay that has not got the subscription, or closed it.
+    /// nostr-sdk sends it again only to one that had it and comes back.
+    async fn cover(&mut self) {
+        for (url, relay) in self.client.relays().await {
+            if !relay.status().is_connected() {
+                continue;
+            }
+            if self.closed.contains(&url) {
+                // nostr-sdk still holds one closed with `rate-limited:`, and refuses a second
+                // under its id.
+                let _ = relay.unsubscribe(&self.sub).await;
+                self.closed.remove(&url);
+            }
+            if relay.subscription(&self.sub).await.is_none() {
+                // Best effort: a relay that did not take it gets it at the next check.
+                let _ = relay
+                    .subscribe(vec![self.filter.clone()])
+                    .with_id(self.sub.clone())
+                    .await;
+            }
         }
-        self.resubscribed_at = Some(tokio::time::Instant::now());
-        // Best effort: if it fails, the next CLOSED (or a reconnect) tries again.
-        let _ = self
-            .client
-            .subscribe(ns::ReqTarget::single(relay, [self.filter.clone()]))
-            .with_id(self.sub.clone())
-            .await;
     }
 
     /// Beacons not yet expired at `now`, newest per seeder and manifest. Expired ones are

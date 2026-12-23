@@ -1901,9 +1901,9 @@ mod tests {
         d
     }
 
-    /// The lock on `dir`, free now: another program's hold of it, for one statement or more.
+    /// The lock on `dir`: another program's hold of it, for one statement or more.
     fn locked(dir: &std::path::Path) -> Held {
-        Held::try_take(dir).unwrap().expect("no one holds it")
+        Held::take_blocking(dir)
     }
 
     fn address(creator: &str, id: &str) -> String {

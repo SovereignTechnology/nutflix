@@ -2235,6 +2235,14 @@ impl Daemon {
                 (Some(relay), Some(url))
             }
         };
+        // Refused before anything is opened: with no relay, no video would ever be found.
+        if relays.is_empty()
+            && by_namespace
+                .values()
+                .any(|(_, watched)| !watched.is_empty())
+        {
+            return Err(nfx_node::NodeError::Relay("no relay is given".into()).into());
+        }
 
         let state = cfg
             .state
@@ -2312,7 +2320,14 @@ impl Daemon {
         {
             classes.pin_public(url);
         }
+        let given = relays.len();
         let relays = Arc::new(Relays::connect_with(&relays, CONNECT_TIMEOUT, classes).await?);
+        if given > 0 && relays.connected().await == 0 {
+            crate::status!(
+                "nutflixd: warning: none of its {given} relays reached in {} s; it keeps trying",
+                CONNECT_TIMEOUT.as_secs()
+            );
+        }
         let mut store = FsStore::open(&cfg.store)?;
         if let Some(written) = &cfg.written {
             store = store.recording(written.clone());
@@ -2426,7 +2441,9 @@ impl Daemon {
             if watched.is_empty() {
                 continue;
             }
-            let mut watch = relays.watch_beacons(&namespace, &watched).await?;
+            // A relay that cannot be reached now is heard once it can be, as the jobs below find
+            // their videos there once they can ([`Shared::resolve`]).
+            let mut watch = relays.follow_beacons(&namespace, &watched)?;
             let (pull, own, watching) = (pull.clone(), own.clone(), watching.clone());
             tasks.push(tokio::spawn(async move {
                 while let Some(beacon) = watch.next().await {
@@ -4550,7 +4567,7 @@ mod tests {
         let library = Library::open(&path, u64::MAX).unwrap();
         // The viewer keeps it whole; then the node publishes it.
         let wrote = entry(false, unix_now() + 100);
-        let held = Held::try_take(&s.dir).unwrap().expect("no one holds it");
+        let held = Held::take_blocking(&s.dir);
         change_kept("viewer", &held, |k| k.insert(wrote.clone())).unwrap();
         drop(held);
         library.keep_published(&s.daemon, &m).await.unwrap();
@@ -4585,7 +4602,7 @@ mod tests {
         let library = Library::open(&path, u64::MAX).unwrap();
         let kept = || Kept::load(&path).unwrap().get(&a).cloned();
         let published = || {
-            let held = Held::try_take(&s.dir).unwrap().expect("no one holds it");
+            let held = Held::take_blocking(&s.dir);
             protected(&held, &Kept::default(), &s.store)
         };
 

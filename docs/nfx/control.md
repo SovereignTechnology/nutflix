@@ -338,6 +338,9 @@ stops, with an error. Until the restart is done other methods answer `unavailabl
   start runs on the old settings. A kill leaves at most a temporary file beside it
   (`.node-settings.json.tmp-…`) that no start reads. A node that started on the new settings but cannot put the file in place
   goes back to the old ones, as when they do not start.
+- A relay that cannot be reached is no failed start, here or when the program starts: the
+  node keeps trying it, and finds, fetches and announces its videos once it can. The reply is
+  `{"restarted": true}` all the same.
 - A stop is final (§4.10). From the moment the node stops, a restart under way starts no
   node and puts no file in place: it answers `unavailable` and removes its temporary file.
   One that is already putting its file in place finishes that first, and the node then
