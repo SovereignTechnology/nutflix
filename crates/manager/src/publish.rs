@@ -265,12 +265,16 @@ fn form(app: &mut App, ui: &mut egui::Ui) {
                 .labelled_by(l.id);
             ui.end_row();
             let l = ui.label("Description");
-            ui.add(
-                TextEdit::multiline(&mut app.publish.description)
-                    .desired_rows(3)
-                    .desired_width(WIDTH),
-            )
-            .labelled_by(l.id);
+            // A long one scrolls in its field, and what is below it stays in sight.
+            egui::ScrollArea::vertical()
+                .id_salt("description")
+                .max_height(160.0)
+                .show(ui, |ui| {
+                    let field = TextEdit::multiline(&mut app.publish.description)
+                        .desired_rows(3)
+                        .desired_width(WIDTH);
+                    ui.add(field).labelled_by(l.id);
+                });
             ui.end_row();
             let l = ui.label("Tags");
             ui.add(
