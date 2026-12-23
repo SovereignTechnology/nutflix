@@ -1,0 +1,395 @@
+//! The real `nutflix-tray` on a session bus of its own, with stand-ins for the desktop's tray and
+//! for the window, and a node in memory behind a real socket. It needs `dbus-daemon`, so it runs
+//! only when asked to; `check.sh` asks where there is one:
+//!
+//! ```text
+//! cargo test --locked --features tray --test tray -- --ignored
+//! ```
+
+use std::collections::HashMap;
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+use std::os::unix::net::UnixListener;
+use std::path::PathBuf;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
+use std::time::{Duration, Instant};
+
+use nutflix_manager::fake::Fake;
+use nutflix_manager::proto::{self, Call, Reply, Request, StatusOk};
+use nutflix_manager::{node, tray};
+use zbus::blocking::{Connection, Proxy, connection};
+use zbus::zvariant::{OwnedValue, Value};
+
+/// The stand-in for the window: it writes down how many arguments it was given and the leave to
+/// come to the front, and is open until it is told to close.
+const WINDOW: &str = r#"#!/bin/sh
+printf '%s %s\n' "$#" "$XDG_ACTIVATION_TOKEN" >> "$XDG_RUNTIME_DIR/opened"
+while [ ! -e "$XDG_RUNTIME_DIR/close" ]; do sleep 0.05; done
+"#;
+
+/// Each test starts programs, and a program being started has a copy of every open file: one at
+/// a time, or a file one test just wrote could not be run ("text file busy").
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+/// A program that ends with the test, whatever becomes of that.
+struct Running(Child);
+
+impl Running {
+    /// How it ended, if it did within `wait`.
+    fn ended_within(&mut self, wait: Duration) -> Option<ExitStatus> {
+        let mut how = None;
+        until(wait, || {
+            how = self.0.try_wait().unwrap();
+            how.is_some()
+        });
+        how
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Whether `done` came true within `wait`.
+fn until(wait: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let by = Instant::now() + wait;
+    while !done() {
+        if Instant::now() >= by {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    true
+}
+
+/// A user's session: its bus and directories, and the programs installed for it.
+struct Session {
+    dir: PathBuf,
+    bus: Running,
+    address: String,
+    _alone: MutexGuard<'static, ()>,
+}
+
+impl Session {
+    fn new(name: &str) -> Self {
+        let alone = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("nutflix-tray-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut private = std::fs::DirBuilder::new();
+        private.recursive(true).mode(0o700);
+        for sub in ["bin", "run", "state/nutflix-manager/run"] {
+            private.create(dir.join(sub)).unwrap();
+        }
+        std::fs::copy(
+            env!("CARGO_BIN_EXE_nutflix-tray"),
+            dir.join("bin/nutflix-tray"),
+        )
+        .unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .open(dir.join("bin/nutflix-manager"))
+            .unwrap()
+            .write_all(WINDOW.as_bytes())
+            .unwrap();
+        let mut bus = Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
+            .arg(format!("--address=unix:path={}", dir.join("bus").display()))
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("this test needs dbus-daemon");
+        let mut address = String::new();
+        BufReader::new(bus.stdout.take().unwrap())
+            .read_line(&mut address)
+            .unwrap();
+        Self {
+            dir,
+            bus: Running(bus),
+            address: address.trim().to_owned(),
+            _alone: alone,
+        }
+    }
+
+    fn run_dir(&self) -> PathBuf {
+        self.dir.join("run")
+    }
+
+    fn icon(&self) -> Running {
+        let mut icon = Command::new(self.dir.join("bin/nutflix-tray"));
+        icon.env("DBUS_SESSION_BUS_ADDRESS", &self.address)
+            .env("XDG_RUNTIME_DIR", self.run_dir())
+            .env("XDG_STATE_HOME", self.dir.join("state"));
+        Running(icon.spawn().unwrap())
+    }
+
+    /// The own node, answering as `fake` does. It ends when it is told to shut down, and leaves
+    /// its socket's file behind, as one that was killed does.
+    fn node(&self, fake: &Arc<Mutex<Fake>>) {
+        let listener =
+            UnixListener::bind(node::socket(&self.dir.join("state/nutflix-manager"))).unwrap();
+        let fake = fake.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                loop {
+                    let mut header = [0u8; 4];
+                    if stream.read_exact(&mut header).is_err() {
+                        break;
+                    }
+                    let mut body = vec![0u8; proto::frame_len(header).unwrap()];
+                    stream.read_exact(&mut body).unwrap();
+                    let request: Request = proto::decode(&body).unwrap();
+                    let id = request.id;
+                    let call = Call::parse(request).unwrap();
+                    let reply = match fake.lock().unwrap().answer(&call) {
+                        Ok(value) => Reply::ok(id, &value),
+                        Err(e) => Reply::err_with(id, e),
+                    };
+                    stream.write_all(&proto::encode(&reply).unwrap()).unwrap();
+                    if matches!(call, Call::Shutdown) {
+                        return;
+                    }
+                }
+            }
+        });
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// The stand-in for the desktop's tray: it hands on the name of each icon that comes.
+struct Watcher(mpsc::Sender<String>);
+
+#[zbus::interface(name = "org.kde.StatusNotifierWatcher")]
+impl Watcher {
+    fn register_status_notifier_item(&self, service: String) {
+        let _ = self.0.send(service);
+    }
+
+    #[zbus(property)]
+    fn is_status_notifier_host_registered(&self) -> bool {
+        true
+    }
+}
+
+struct Desktop {
+    bus: Connection,
+    icons: mpsc::Receiver<String>,
+}
+
+impl Desktop {
+    fn on(session: &Session) -> Self {
+        let (tx, icons) = mpsc::channel();
+        let bus = connection::Builder::address(session.address.as_str())
+            .unwrap()
+            .method_timeout(Duration::from_secs(10))
+            .serve_at("/StatusNotifierWatcher", Watcher(tx))
+            .unwrap()
+            .name("org.kde.StatusNotifierWatcher")
+            .unwrap()
+            .build()
+            .unwrap();
+        Self { bus, icons }
+    }
+
+    /// The icon that came, or `None` when none did in time.
+    fn icon(&self, wait: Duration) -> Option<Shown> {
+        let name = self.icons.recv_timeout(wait).ok()?;
+        Some(Shown {
+            item: self.proxy(&name, "/StatusNotifierItem", "org.kde.StatusNotifierItem"),
+            menu: self.proxy(&name, "/MenuBar", "com.canonical.dbusmenu"),
+        })
+    }
+
+    fn proxy(&self, name: &str, path: &'static str, interface: &'static str) -> Proxy<'static> {
+        Proxy::new(&self.bus, name.to_owned(), path, interface).unwrap()
+    }
+}
+
+/// An icon on the desktop.
+struct Shown {
+    item: Proxy<'static>,
+    menu: Proxy<'static>,
+}
+
+impl Shown {
+    /// Its menu, opened: each entry's number, words, whether it can be clicked and whether it
+    /// is there. A property that is not sent has the value the protocol gives it.
+    fn entries(&self) -> Vec<(i32, String, bool, bool)> {
+        let _: bool = self.menu.call("AboutToShow", &0i32).unwrap();
+        let all: Vec<(i32, HashMap<String, OwnedValue>)> = self
+            .menu
+            .call(
+                "GetGroupProperties",
+                &(Vec::<i32>::new(), Vec::<String>::new()),
+            )
+            .unwrap();
+        all.into_iter()
+            .filter(|(id, _)| *id != 0)
+            .map(|(id, p)| {
+                let is = |name: &str| p.get(name).is_none_or(|v| v.downcast_ref().unwrap());
+                let label = p
+                    .get("label")
+                    .map_or_else(String::new, |v| v.downcast_ref().unwrap());
+                (id, label, is("enabled"), is("visible"))
+            })
+            .collect()
+    }
+
+    /// The menu's words, but for its separator.
+    fn words(&self) -> Vec<String> {
+        let entries = self.entries().into_iter().map(|(_, label, ..)| label);
+        entries.filter(|label| !label.is_empty()).collect()
+    }
+
+    /// Click the entry of the menu as it is now that says `label`.
+    fn click(&self, label: &str) {
+        let (id, ..) = self
+            .entries()
+            .into_iter()
+            .find(|(_, l, ..)| l == label)
+            .unwrap_or_else(|| panic!("no entry says {label:?}"));
+        self.menu
+            .call::<_, _, ()>("Event", &(id, "clicked", Value::from(0i32), 0u32))
+            .unwrap();
+    }
+}
+
+const SOON: Duration = Duration::from_secs(10);
+
+#[test]
+#[ignore = "needs dbus-daemon"]
+fn the_icon_opens_the_window_shows_numbers_and_stops_the_node() {
+    let session = Session::new("icon");
+    let desktop = Desktop::on(&session);
+    let fake = Arc::new(Mutex::new(Fake::new()));
+    session.node(&fake);
+    let heard = || fake.lock().unwrap().methods().to_vec();
+    let mut program = session.icon();
+    let icon = desktop.icon(SOON).expect("the icon is shown");
+
+    // Its menu: the node's numbers, and nothing that a stranger wrote.
+    let status = fake.lock().unwrap().answer(&Call::Status).unwrap();
+    let status: StatusOk = serde_json::from_value(status).unwrap();
+    assert!(status.seeding > 0 && status.downloading > 0 && status.failed > 0);
+    let numbers = format!(
+        "Seeding {} · Downloading {} · Failed {}",
+        status.seeding, status.downloading, status.failed
+    );
+    let (open, stop, now) = ("Open", "Stop node", "Stop seeding and downloading now");
+    assert_eq!(icon.words(), [open, &numbers, stop, now]);
+    let shown: Vec<_> = icon.entries().into_iter().map(|e| (e.2, e.3)).collect();
+    let (on, off) = ((true, true), (false, true));
+    assert_eq!(shown, [on, off, on, on, on]);
+
+    // With its menu closed it asks the node nothing, though it looks whether that is there.
+    let before = heard();
+    std::thread::sleep(Duration::from_secs(6));
+    assert_eq!(heard(), before);
+
+    // A click opens the window, with no option, and hands it the desktop's leave to come to
+    // the front. While that window is open there is no second one.
+    let token = |token: &str| {
+        icon.item
+            .call::<_, _, ()>("ProvideXdgActivationToken", &token)
+            .unwrap();
+    };
+    let activate = || {
+        icon.item
+            .call::<_, _, ()>("Activate", &(0i32, 0i32))
+            .unwrap();
+    };
+    let run = session.run_dir();
+    let opened = || std::fs::read_to_string(run.join("opened")).unwrap_or_default();
+    token("leave-1");
+    activate();
+    assert!(until(SOON, || opened() == "0 leave-1\n"), "{:?}", opened());
+    let is_open = "The window is open";
+    assert_eq!(icon.words(), [is_open, &numbers, stop, now]);
+    assert!(!icon.entries()[0].2, "not to be clicked");
+    activate();
+    icon.click(is_open);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(opened(), "0 leave-1\n");
+
+    // Closed, it can be opened again, from the menu too, and with no leave to hand over.
+    std::fs::write(run.join("close"), "").unwrap();
+    assert!(until(SOON, || icon.words()[0] == open));
+    icon.click(open);
+    assert!(
+        until(SOON, || opened() == "0 leave-1\n0 \n"),
+        "{:?}",
+        opened()
+    );
+    assert!(until(SOON, || icon.words()[0] == open));
+
+    // A window opened without the icon counts as well.
+    let window = tray::window_opens(&run).unwrap();
+    assert_eq!(icon.words()[0], is_open);
+    drop(window);
+    assert_eq!(icon.words()[0], open);
+
+    // One icon at a time: another program ends at once, and this one stays.
+    let mut second = session.icon();
+    assert!(second.ended_within(SOON).unwrap().success());
+    assert!(desktop.icon(Duration::ZERO).is_none());
+    assert_eq!(icon.words()[0], open);
+
+    // The node stopped from the menu: it says so, offers it no more, and ends once the node
+    // has been gone for half a minute.
+    icon.click(now);
+    assert_eq!(heard().last(), Some(&"shutdown"));
+    assert_eq!(icon.words()[1], "The node is not running");
+    assert!(!icon.entries()[3].3, "nothing to stop");
+    assert!(program.ended_within(Duration::from_secs(20)).is_none());
+    let ended = program.ended_within(Duration::from_secs(30));
+    assert!(ended.unwrap().success());
+}
+
+/// Nothing keeps it running once the session's bus, or the desktop's tray, is gone for good.
+#[test]
+#[ignore = "needs dbus-daemon"]
+fn it_ends_with_the_session_and_where_no_icon_can_be_shown() {
+    let mut session = Session::new("ends");
+    let fake = Arc::new(Mutex::new(Fake::new()));
+    session.node(&fake);
+
+    // No tray on this desktop.
+    let mut program = session.icon();
+    let ended = program.ended_within(SOON);
+    assert_eq!(ended.unwrap().code(), Some(1));
+
+    // The desktop's tray goes, and is back before long: so is the icon.
+    let desktop = Desktop::on(&session);
+    let mut program = session.icon();
+    assert!(desktop.icon(SOON).is_some());
+    let Desktop { bus, .. } = desktop;
+    bus.close().unwrap();
+    std::thread::sleep(Duration::from_secs(7));
+    let desktop = Desktop::on(&session);
+    let icon = desktop.icon(SOON).expect("the icon is shown again");
+    assert_eq!(icon.words()[0], "Open");
+
+    // The desktop's tray goes for good, as when the session ends while the bus stays.
+    let Desktop { bus, .. } = desktop;
+    bus.close().unwrap();
+    assert!(program.ended_within(Duration::from_secs(20)).is_none());
+    let ended = program.ended_within(Duration::from_secs(30));
+    assert!(ended.unwrap().success());
+
+    // The bus goes.
+    let desktop = Desktop::on(&session);
+    let mut program = session.icon();
+    assert!(desktop.icon(SOON).is_some());
+    session.bus.0.kill().unwrap();
+    assert!(program.ended_within(SOON).unwrap().success());
+}

@@ -321,15 +321,15 @@ pub fn refused_env() -> Option<&'static str> {
         .find(|v| std::env::var_os(v).is_some())
 }
 
-/// The `nutflixd` in this program's own directory. Refused unless it is a regular file (not a
-/// symlink) owned by root or this user that neither group nor others can write, in a
+/// The program `name` in this program's own directory. Refused unless it is a regular file
+/// (not a symlink) owned by root or this user that neither group nor others can write, in a
 /// directory that neither group nor others can write either.
-pub fn sibling() -> Result<PathBuf, String> {
+pub fn sibling(name: &str) -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| format!("this program's path: {e}"))?;
     let dir = exe
         .parent()
         .ok_or_else(|| "this program's directory is unknown".to_owned())?;
-    let nutflixd = dir.join("nutflixd");
+    let program = dir.join(name);
     let me = rustix::process::geteuid().as_raw();
     let trusted = |m: &std::fs::Metadata| (m.uid() == 0 || m.uid() == me) && m.mode() & 0o022 == 0;
     let d = std::fs::symlink_metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -339,19 +339,19 @@ pub fn sibling() -> Result<PathBuf, String> {
             dir.display()
         ));
     }
-    let f = std::fs::symlink_metadata(&nutflixd).map_err(|_| {
+    let f = std::fs::symlink_metadata(&program).map_err(|_| {
         format!(
-            "there is no nutflixd beside this program in {}",
+            "there is no {name} beside this program in {}",
             dir.display()
         )
     })?;
     if !f.is_file() || !trusted(&f) || f.mode() & 0o100 == 0 {
         return Err(format!(
             "{}: must be an executable file (not a symlink), root's or yours, that others cannot write",
-            nutflixd.display()
+            program.display()
         ));
     }
-    Ok(nutflixd)
+    Ok(program)
 }
 
 /// A node this window started, and how it ended, once it has. Dropping it leaves the node
@@ -380,7 +380,7 @@ pub fn start(
         ));
     }
     check_setup(setup)?;
-    let nutflixd = sibling()?;
+    let nutflixd = sibling("nutflixd")?;
     private_dir(&app.join("run"))?;
     private_dir(&app.join("node"))?;
     make_store(&setup.store)?;

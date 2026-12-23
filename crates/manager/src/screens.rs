@@ -11,7 +11,7 @@ use crate::proto::{
     self, Call, Remove, Settings, SettingsPatch, SettingsSet, VideoRef, cap, setting,
 };
 use crate::state::{Conn, Row};
-use crate::text;
+use crate::{text, tray};
 
 const GIB: f64 = (1u64 << 30) as f64;
 
@@ -161,7 +161,10 @@ fn start_form(app: &mut App, ui: &mut egui::Ui, dir: &std::path::Path) {
             .and_then(|()| node::save(dir, &setup))
             .and_then(|()| node::start(dir, &setup, move || ctx.request_repaint()));
         match started {
-            Ok(launched) => app.start.launched = Some(launched),
+            Ok(launched) => {
+                app.start.launched = Some(launched);
+                tray::start_icon();
+            }
             Err(e) => app.start.error = Some(text::line(&e, 300)),
         }
     }

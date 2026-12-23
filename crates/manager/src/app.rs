@@ -51,21 +51,32 @@ impl Target {
     /// checked only once the own node is the one picked, so a state directory that cannot be
     /// made never hides the service node.
     pub fn pick(app: Result<PathBuf, String>, runtime: Option<&Path>) -> Result<Self, String> {
-        if let Ok(app) = &app
-            && node::socket(app).exists()
-        {
-            node::prepare(app)?;
-            return Ok(Self::Own(app.clone()));
-        }
-        if let Some(run) = runtime.filter(|p| p.is_absolute()) {
-            let service = run.join("nutflixd").join("control.sock");
-            if service.exists() {
-                return Ok(Self::Service(service));
-            }
+        if let Some(service @ Self::Service(_)) = Self::up(app.as_deref().ok(), runtime) {
+            return Ok(service);
         }
         let app = app?;
         node::prepare(&app)?;
         Ok(Self::Own(app))
+    }
+
+    /// The node to show when none is named, if its socket is there: the own node (`app` is its
+    /// directory), else the service node.
+    pub fn up(app: Option<&Path>, runtime: Option<&Path>) -> Option<Self> {
+        if let Some(app) = app.filter(|app| node::socket(app).exists()) {
+            return Some(Self::Own(app.to_owned()));
+        }
+        let run = runtime.filter(|p| p.is_absolute())?;
+        let service = run.join("nutflixd").join("control.sock");
+        service.exists().then_some(Self::Service(service))
+    }
+
+    /// Its control socket; the node in memory has none.
+    pub fn socket(&self) -> Option<PathBuf> {
+        match self {
+            Self::Socket(p) | Self::Service(p) => Some(p.clone()),
+            Self::Own(app) => Some(node::socket(app)),
+            Self::Demo => None,
+        }
     }
 
     /// How the worker connects to it.

@@ -47,20 +47,39 @@ nutflix-manager --demo         a node in memory, to look at the window
   ```
   The window refuses a socket whose directory is open to group or others, or not yours.
 
+## The tray icon
+
+`nutflix-tray` is a program of its own, and the only one here that speaks D-Bus. Put it in the
+same directory as `nutflix-manager` and the window starts it, for the own node and for the
+service node. Closing the window ends the window; the icon stays:
+
+- a click, or **Open** in its menu, opens the window again;
+- its menu says how many videos are downloading and seeding, never which;
+- **Stop node** takes a second click, and is there only for a node that allows it (your own
+  does).
+
+It asks the node when it appears and when its menu is opened, and not in between. It ends when the node has been gone
+for 30 s, and at once on a desktop that shows no tray icons: GNOME does not without its
+AppIndicator extension. The node goes on either way.
+
 ## Build and check
 
 Its own Cargo workspace and lock, apart from `crates/`:
 
 ```
-cargo build --release --manifest-path crates/manager/Cargo.toml
-crates/manager/check.sh          # fmt, clippy (also with a11y), tests, cargo-deny; in Kata
+cargo build --release --manifest-path crates/manager/Cargo.toml                  # the window
+cargo build --release --manifest-path crates/manager/Cargo.toml --features tray  # and the icon
+crates/manager/check.sh          # fmt, clippy, tests, cargo-deny, with each feature; in Kata
 ```
 
 `--features a11y` builds in screen-reader support (AccessKit). It is off by default: it
 adds about 60 crates and a D-Bus connection (zbus), whose split-off crates carry
 "unmaintained" notices (`deny.toml`).
 
+`--features tray` builds `nutflix-tray` as well, with zbus and the same notices. The window
+itself is the same with it.
+
 ## Not yet
 
-Looking up a creator and publishing (the next change), the tray icon (`nutflix-tray`), the
-Landlock sandbox, bytes sent per video, and the wallet (after M2.1).
+Looking up a creator and publishing (the next change), the Landlock sandbox, bytes sent per
+video, and the wallet (after M2.1).

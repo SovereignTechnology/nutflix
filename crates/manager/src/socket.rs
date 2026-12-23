@@ -97,22 +97,31 @@ pub struct Client {
 impl Client {
     /// Connect to the socket at `path` and say `hello`.
     pub fn connect(path: &Path) -> Result<Self, Error> {
+        Self::connect_as(path, &client_name(), REPLY)
+    }
+
+    /// [`Client::connect`] by the name `client`, no reply taking longer than `reply` to start.
+    pub fn connect_as(path: &Path, client: &str, reply: Duration) -> Result<Self, Error> {
         check_place(path)?;
         let stream = UnixStream::connect(path)?;
         let peer = rustix::net::sockopt::socket_peercred(&stream).map_err(std::io::Error::from)?;
         if peer.uid != rustix::process::geteuid() {
             return Err(Error::Peer);
         }
-        stream.set_write_timeout(Some(REPLY))?;
-        Self::over(stream)
+        stream.set_write_timeout(Some(reply))?;
+        Self::greet(stream, client, reply)
     }
 
     /// Say `hello` over a stream that is already connected (the checks are the caller's).
     pub fn over(stream: UnixStream) -> Result<Self, Error> {
+        Self::greet(stream, &client_name(), REPLY)
+    }
+
+    fn greet(stream: UnixStream, client: &str, reply: Duration) -> Result<Self, Error> {
         let mut c = Self {
             stream,
             next: 1,
-            reply: REPLY,
+            reply,
             publish: PUBLISH_REPLY,
             frame: FRAME,
             hello: HelloOk {
@@ -126,7 +135,7 @@ impl Client {
         };
         let hello = Call::Hello(Hello {
             proto: proto::PROTO,
-            client: client_name(),
+            client: client.to_owned(),
         });
         let hello: HelloOk = c.call_as(&hello)?;
         if hello.proto != proto::PROTO {

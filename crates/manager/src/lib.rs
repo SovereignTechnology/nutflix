@@ -14,4 +14,5 @@ pub mod socket;
 pub mod state;
 pub mod text;
 pub mod theme;
+pub mod tray;
 pub mod worker;

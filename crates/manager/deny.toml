@@ -1,6 +1,6 @@
 # The manager's policy: its own tree (egui/eframe, winit, glow), checked on its own.
 # Run: cargo deny --manifest-path manager/Cargo.toml --config manager/deny.toml check
-# (crates/manager/check.sh runs it for the default build and for the `a11y` feature).
+# (crates/manager/check.sh runs it for the default build and for the `a11y` and `tray` features).
 
 [graph]
 # Linux only: the window uses Linux's prctl and peer credentials.
@@ -17,14 +17,14 @@ yanked = "deny"
 unmaintained = "all"
 unsound = "all"
 ignore = [
-    # The `a11y` feature only (off by default): accesskit_unix > accesskit_atspi_common > zbus 5
-    # brings zvariant, zvariant_derive and zbus_names, each marked "no longer maintained as a
-    # standalone crate" (folded into zbus), not vulnerable. check.sh checks the a11y build's
-    # advisories, licenses and sources; its bans are checked on the default build, where zbus is
-    # banned. Remove when accesskit moves to the folded zbus; revisit by 2027-01-31.
-    { id = "RUSTSEC-2026-0370", reason = "zvariant via accesskit_unix > zbus, a11y feature only; unmaintained notice; revisit by 2027-01-31" },
-    { id = "RUSTSEC-2026-0371", reason = "zbus_names via accesskit_unix > zbus, a11y feature only; unmaintained notice; revisit by 2027-01-31" },
-    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive via accesskit_unix > zbus, a11y feature only; unmaintained notice; revisit by 2027-01-31" },
+    # The `a11y` and `tray` features only (both off by default): zbus 5, which accesskit_unix and
+    # ksni bring, needs zvariant, zvariant_derive and zbus_names, each marked "no longer
+    # maintained as a standalone crate" (folded into zbus), not vulnerable. check.sh checks the
+    # advisories, licenses and sources of both builds; the bans are checked on the default build,
+    # where zbus is banned. Remove when both move to the folded zbus; revisit by 2027-01-31.
+    { id = "RUSTSEC-2026-0370", reason = "zvariant via zbus, a11y and tray features only; unmaintained notice; revisit by 2027-01-31" },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names via zbus, a11y and tray features only; unmaintained notice; revisit by 2027-01-31" },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive via zbus, a11y and tray features only; unmaintained notice; revisit by 2027-01-31" },
 ]
 
 [licenses]
@@ -42,6 +42,8 @@ allow = [
     "Unicode-3.0",
     "Zlib",
 ]
+# The tray icon's crate is in the public domain (`tray` feature only).
+exceptions = [{ crate = "ksni", allow = ["Unlicense"] }]
 confidence-threshold = 0.9
 unused-allowed-license = "allow"
 
@@ -61,7 +63,7 @@ deny = [
     { crate = "openssl" },
     { crate = "wgpu" },
     { crate = "webkit2gtk" },
-    { crate = "zbus", reason = "D-Bus belongs to the tray helper only; it comes in only with the a11y feature" },
+    { crate = "zbus", reason = "D-Bus belongs to the tray helper; it comes in only with the tray and a11y features" },
 ]
 
 [sources]
