@@ -57,7 +57,10 @@ fn inside(display: &Display, socket: &Path, tries: impl FnOnce(u8) + Send) {
     std::thread::scope(|s| {
         s.spawn(|| {
             let sandbox = confine(display, Some(socket));
-            let Sandbox::On { landlock, calls } = sandbox else {
+            let Sandbox::On {
+                landlock, calls, ..
+            } = sandbox
+            else {
                 panic!("{sandbox:?}");
             };
             assert!(calls, "the filter on calls is refused");
@@ -179,16 +182,15 @@ fn it_reads_the_system_s_files_and_none_of_the_user_s_and_changes_nothing() {
 fn it_reaches_the_node_and_the_display_and_no_one_else() {
     let home = Home::new("reach");
     let (socket, _node) = home.socket("control.sock");
-    let (wayland, _compositor) = home.socket("wayland-0");
+    let (screen, _display) = home.socket("display");
     let (bus, _bus) = home.socket("bus");
-    let display = Display::Wayland(Some(wayland.clone()));
     let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
     let there = tcp.local_addr().unwrap();
     let name = format!("nutflix-sandbox-{}", std::process::id());
     let name = SocketAddr::from_abstract_name(name).unwrap();
     let _hidden = UnixListener::bind_addr(&name).unwrap();
     // All of it can be reached from outside.
-    for path in [&socket, &wayland, &bus] {
+    for path in [&socket, &screen, &bus] {
         UnixStream::connect(path).unwrap();
     }
     TcpStream::connect(there).unwrap();
@@ -201,33 +203,43 @@ fn it_reaches_the_node_and_the_display_and_no_one_else() {
         }
     }
 
-    inside(&display, &socket, |abi| {
-        UnixStream::connect(&socket).unwrap();
-        UnixStream::connect(&wayland).unwrap();
-        refused("connect over TCP", TcpStream::connect(there));
-        refused("listen on TCP", TcpListener::bind("127.0.0.1:0"));
-        refused("send over UDP", UdpSocket::bind("127.0.0.1:0"));
-        for (what, family, kind, protocol) in OTHER_WAYS {
-            refused(what, socket_of(family, kind, protocol));
-        }
-        if abi >= 6 {
-            refused_by_default(
-                "reach a socket by an abstract name",
-                UnixStream::connect_addr(&name),
-            );
-            let parent = rustix::process::getppid().unwrap();
-            refused(
-                "signal another program",
-                rustix::process::test_kill_process(parent).map_err(Into::into),
-            );
-        }
-        if abi >= 9 {
-            refused_by_default("reach the session bus", UnixStream::connect(&bus));
-            if !cfg!(feature = "a11y") {
-                // As it is with the node's, once that has started again and made it anew.
-                let said = Client::connect(&bus).err().unwrap().to_string();
-                assert!(said.contains("open it again"), "{said}");
+    let on_x11 = Display::X11 {
+        socket: screen.clone(),
+        authority: None,
+    };
+    for display in [Display::Wayland(Some(screen.clone())), on_x11] {
+        let x11 = matches!(display, Display::X11 { .. });
+        inside(&display, &socket, |abi| {
+            UnixStream::connect(&socket).unwrap();
+            UnixStream::connect(&screen).unwrap();
+            refused("connect over TCP", TcpStream::connect(there));
+            refused("listen on TCP", TcpListener::bind("127.0.0.1:0"));
+            refused("send over UDP", UdpSocket::bind("127.0.0.1:0"));
+            for (what, family, kind, protocol) in OTHER_WAYS {
+                refused(what, socket_of(family, kind, protocol));
             }
-        }
-    });
+            if abi >= 6 {
+                let by_name = UnixStream::connect_addr(&name);
+                if x11 {
+                    // The library that connects to the display tries one first, and needs to.
+                    by_name.unwrap();
+                } else {
+                    refused_by_default("reach a socket by an abstract name", by_name);
+                }
+                let parent = rustix::process::getppid().unwrap();
+                refused(
+                    "signal another program",
+                    rustix::process::test_kill_process(parent).map_err(Into::into),
+                );
+            }
+            if abi >= 9 {
+                refused_by_default("reach the session bus", UnixStream::connect(&bus));
+                if !cfg!(feature = "a11y") {
+                    // As it is with the node's, once that has started again and made it anew.
+                    let said = Client::connect(&bus).err().unwrap().to_string();
+                    assert!(said.contains("open it again"), "{said}");
+                }
+            }
+        });
+    }
 }

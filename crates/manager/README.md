@@ -117,8 +117,8 @@ Landlock and by a filter on its system calls (`src/sandbox.rs`). It cannot get i
 | write, make, move or delete a file | 5.13 |
 | start a program, or make a network socket of any kind | any |
 | empty a file | 6.2 |
-| reach a socket by an abstract name, or signal another program | 6.12 |
-| reach any other socket but the node's and the display's | 7.1 |
+| signal another program or, on Wayland, reach a socket by an abstract name | 6.12 |
+| reach a socket by its file, but for the node's and the display's | 7.1 |
 
 The Overview says what the kernel here leaves open. What follows from it:
 
@@ -128,6 +128,10 @@ The Overview says what the kernel here leaves open. What follows from it:
 - **A window that shows a node starts none.** If yours stops, close the window and open it again.
   From kernel 7.1 that is also so when the node, or `ssh -L`, has made its socket anew: the
   window may reach only the one there was when it opened.
+- **It holds less on X11.** Every program on an X11 display can type into the others' windows, a
+  terminal's too, and no sandbox changes that. Sockets with an abstract name stay open there as
+  well: the library that connects to the display gives up when it is refused one. The Overview
+  says so.
 - **It opens no display over the network**, such as `ssh -X` gives. Run the window where the
   display is, and forward the node's socket.
 - Your own mouse pointers, key compositions (`~/.XCompose`) and drawing settings (`~/.drirc`)

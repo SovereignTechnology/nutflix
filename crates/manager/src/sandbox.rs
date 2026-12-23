@@ -23,8 +23,9 @@ use seccompiler::{
 /// The newest version of Landlock whose rights are asked for. An older kernel gives what it has.
 const NEWEST: ABI = ABI::V10;
 
-/// Whether other programs' sockets are closed to it. Not with a screen reader's support built
-/// in: that needs the session bus, over which every program of the user's can be reached.
+/// Whether other programs' sockets are closed to it, on Wayland. Not with a screen reader's
+/// support built in: that needs the session bus, over which every program of the user's can be
+/// reached. For X11 see [`scopes`].
 const NO_OTHER_SOCKETS: bool = !cfg!(feature = "a11y");
 
 /// What the libraries that draw the window read: themselves and their data (`/usr`; the others
@@ -67,13 +68,20 @@ pub enum Sandbox {
         landlock: u8,
         /// Whether the calls it has no use for are refused: network sockets and new programs.
         calls: bool,
+        /// Whether it is on an X11 display, where each program can type into the others' windows.
+        x11: bool,
     },
 }
 
 impl Sandbox {
     /// One line for the Overview: what this window cannot do, and what it still could.
     pub fn describe(self) -> String {
-        let Self::On { landlock, calls } = self else {
+        let Self::On {
+            landlock,
+            calls,
+            x11,
+        } = self
+        else {
             return "no sandbox, since it starts programs; it shows no node".into();
         };
         let (mut held, mut open) = (Vec::new(), Vec::new());
@@ -83,7 +91,7 @@ impl Sandbox {
             // Landlock's rules are for TCP, and from version 10 for UDP: not all there is.
             (calls, "use the network"),
             (
-                landlock >= 9 && NO_OTHER_SOCKETS,
+                landlock >= 9 && NO_OTHER_SOCKETS && !x11,
                 "reach other programs' sockets",
             ),
         ] {
@@ -91,6 +99,9 @@ impl Sandbox {
         }
         if (1..3).contains(&landlock) {
             open.insert(0, "empty a file of yours");
+        }
+        if x11 {
+            open.push("type into your other windows");
         }
         if held.is_empty() {
             return format!("NO sandbox: it could {}", listed(&open));
@@ -101,7 +112,8 @@ impl Sandbox {
                 0 => "no Landlock".into(),
                 n => format!("Landlock {n}"),
             };
-            line += &format!("; it still could {} ({version})", listed(&open));
+            let display = if x11 { "X11, " } else { "" };
+            line += &format!("; it still could {} ({display}{version})", listed(&open));
         }
         line
     }
@@ -187,6 +199,7 @@ pub fn confine(display: &Display, socket: Option<&Path>) -> Sandbox {
     Sandbox::On {
         landlock: paths(display, socket).unwrap_or(0),
         calls: calls().is_ok(),
+        x11: matches!(display, Display::X11 { .. }),
     }
 }
 
@@ -195,7 +208,7 @@ fn paths(display: &Display, socket: Option<&Path>) -> Result<u8, RulesetError> {
     let mut rules = Ruleset::default()
         .handle_access(handled())?
         .handle_access(AccessNet::from_all(NEWEST))?
-        .scope(scopes())?
+        .scope(scopes(display))?
         .create()?;
     for (paths, access) in grants(display, socket) {
         // A right that is not given up needs no leave.
@@ -264,9 +277,14 @@ fn handled() -> BitFlags<AccessFs> {
 }
 
 /// What it cannot reach outside: a program by a signal, a socket by an abstract name.
-fn scopes() -> BitFlags<Scope> {
+///
+/// On X11 the names stay open. The library that connects to the display tries one before it
+/// tries the display's file, and it goes on to the file only when nothing listens by that name:
+/// refused, it gives up, and no window opens. Little is lost with them where a window can type
+/// into a terminal's.
+fn scopes(display: &Display) -> BitFlags<Scope> {
     let all = Scope::from_all(NEWEST);
-    if NO_OTHER_SOCKETS {
+    if NO_OTHER_SOCKETS && !matches!(display, Display::X11 { .. }) {
         all
     } else {
         all & !Scope::AbstractUnixSocket
@@ -383,7 +401,12 @@ mod tests {
     #[test]
     #[cfg(not(feature = "a11y"))]
     fn it_says_what_the_kernel_leaves_open() {
-        let says = |landlock, calls| Sandbox::On { landlock, calls }.describe();
+        let on = |landlock, calls, x11| Sandbox::On {
+            landlock,
+            calls,
+            x11,
+        };
+        let says = |landlock, calls| on(landlock, calls, false).describe();
         assert_eq!(
             says(10, true),
             "sandboxed: it cannot read or change your files, start programs, use the network or \
@@ -404,27 +427,49 @@ mod tests {
             "sandboxed: it cannot start programs or use the network; it still could read or \
              change your files or reach other programs' sockets (no Landlock)"
         );
+        assert_eq!(
+            on(10, true, true).describe(),
+            "sandboxed: it cannot read or change your files, start programs or use the network; \
+             it still could reach other programs' sockets or type into your other windows (X11, \
+             Landlock 10)"
+        );
+    }
+
+    /// The X library gives up when it is refused the display by its abstract name.
+    #[test]
+    fn only_on_x11_can_it_try_an_abstract_name() {
+        let x11 = display(&[("DISPLAY", ":0")]).unwrap();
+        assert_eq!(scopes(&x11), Scope::Signal);
+        let names = scopes(&Display::Wayland(None)).contains(Scope::AbstractUnixSocket);
+        assert_eq!(names, NO_OTHER_SOCKETS);
     }
 
     /// The session bus is every program's, and a screen reader's support needs it.
     #[test]
     #[cfg(feature = "a11y")]
     fn with_a_screen_reader_s_support_other_programs_can_be_reached() {
-        let (landlock, calls) = (10, true);
+        let on = Sandbox::On {
+            landlock: 10,
+            calls: true,
+            x11: false,
+        };
         assert_eq!(
-            Sandbox::On { landlock, calls }.describe(),
+            on.describe(),
             "sandboxed: it cannot read or change your files, start programs or use the network; \
              it still could reach other programs' sockets (Landlock 10)"
         );
         assert!(!handled().contains(AccessFs::ResolveUnix));
-        assert_eq!(scopes(), Scope::Signal);
     }
 
     #[test]
     fn it_says_when_there_is_none() {
-        let (landlock, calls) = (0, false);
+        let none = Sandbox::On {
+            landlock: 0,
+            calls: false,
+            x11: false,
+        };
         assert_eq!(
-            Sandbox::On { landlock, calls }.describe(),
+            none.describe(),
             "NO sandbox: it could read or change your files, start programs, use the network or \
              reach other programs' sockets"
         );

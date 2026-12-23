@@ -96,9 +96,12 @@ local to one machine and is not an NFX protocol document. Tracking issue: #135.
     `execve`, every `socket` but a Unix one, and `io_uring`, which makes sockets
     without that call. Landlock's rules for TCP (ABI 4) and UDP (ABI 10) are set as
     well and grant nothing; alone they would leave out multipath TCP, and UDP before
-    kernel 7.2. It reaches no abstract Unix socket made outside its sandbox
-    (`LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET`, ABI 6) and, from kernel 7.1 (ABI 9), only
-    two pathname Unix sockets, each granted `LANDLOCK_ACCESS_FS_RESOLVE_UNIX` on the
+    kernel 7.2. Under Wayland it reaches no abstract Unix socket made outside its
+    sandbox (`LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET`, ABI 6). On X11 that scope is left off:
+    libxcb tries the display's abstract name before its file and goes on to the file only
+    when nothing listens there, so with the scope no window opens. From kernel 7.1 (ABI 9)
+    it reaches only two pathname Unix sockets, each granted
+    `LANDLOCK_ACCESS_FS_RESOLVE_UNIX` on the
     socket file itself: the control socket it attaches to and the display's socket
     (`$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY`, or `/tmp/.X11-unix/X<n>` on X11). The session
     bus is not among the sockets. The `a11y` build needs it, and the accessibility bus,
@@ -106,10 +109,10 @@ local to one machine and is not an NFX protocol document. Tracking issue: #135.
     session bus every program of the user can be reached or started, so closing the
     others would stop no one there: that build handles neither
     `LANDLOCK_ACCESS_FS_RESOLVE_UNIX` nor the abstract-socket scope, and its window
-    says that it can reach other programs' sockets. A node whose socket is made again
-    is reached by opening the window again. The window shows which of these the kernel
-    gave it. Wherever the kernel has Landlock, a compromised window can neither read
-    nor write a key or the seed itself, wherever `--key` points, short of naming the X
+    says that it can reach other programs' sockets, as one on X11 does. A node whose socket
+    is made again is reached by opening the window again. The window shows which of these
+    the kernel gave it. Wherever the kernel has Landlock, a compromised window can neither
+    read nor write a key or the seed itself, wherever `--key` points, short of naming the X
     authority file or the window's settings file, or a hard link to one of them, as the
     key. Before Landlock ABI 3 (kernel 6.2) it can still empty a key its user may
     write, with `truncate(2)`, which Landlock there does not control. Having another
@@ -163,8 +166,9 @@ local to one machine and is not an NFX protocol document. Tracking issue: #135.
   rest; today the key file is plaintext with mode 0600.
 - **Linux first.** The socket, the uid check, Landlock and seccomp are Linux. On a kernel
   before 7.1 Landlock cannot stop a connection to a pathname Unix socket, so the window's
-  sandbox there covers files, the network and abstract sockets, and a compromised window
-  can still reach the session bus (decision 10). The window names the level it has.
+  sandbox there covers files, the network and, under Wayland, abstract sockets, and a
+  compromised window can still reach the session bus (decision 10). The window names the
+  level it has.
 - **Screen readers are off by default.** AccessKit's Linux adapter brings a D-Bus
   connection and about sixty crates, three of them unmaintained. A cargo feature turns it
   on, and that build gives the window the session bus and the accessibility bus, so it

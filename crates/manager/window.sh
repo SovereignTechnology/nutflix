@@ -7,6 +7,8 @@
 #
 # It needs xvfb, weston, strace, imagemagick and Mesa's software drivers, and it runs in a Kata
 # VM (kata-run), not on a laptop. With WINDOW_SHOTS set to a directory, pictures are left there.
+#
+# window.sh [x11|offer|wayland]...: these alone; all three without one.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/nutflix-window-XXXXXX")
@@ -22,6 +24,8 @@ install -d -m 0700 "$HOME" "$XDG_RUNTIME_DIR"
 fail() {
     echo "window: FAIL: $*" >&2
     tail -n 30 "$work"/*.said >&2 || true
+    echo "refused by the kernel, if anything:" >&2
+    grep -hE ' = -1 E(ACCES|PERM) ' "$work"/*.calls | sed 's/^[0-9]* *//' | sort | uniq -c | tail -n 40 >&2 || true
     exit 1
 }
 
@@ -54,7 +58,7 @@ window() {
     started+=("$window")
 }
 
-confined() { grep -q 'landlock_restrict_self(.*= 0$' "$work/$1.calls" && grep -q 'seccomp(.*= 0$' "$work/$1.calls"; }
+confined() { grep -qs 'landlock_restrict_self(.*= 0$' "$work/$1.calls" && grep -q 'seccomp(.*= 0$' "$work/$1.calls"; }
 # The program strace started has started one in its own place.
 again() { awk 'NR == 1 { me = $1 } $1 == me && /execve(\(| resumed>).*= 0$/ { n++ } END { exit !(n > 1) }' "$work/$1.calls"; }
 # More than the few colours of an empty screen.
@@ -90,55 +94,81 @@ right_order() { # NAME DISPLAY'S-SOCKET
         -e "s/.*\(socket(.*)\) .* EACCES .*/\1/p" "$work/$1.calls" | sort | uniq -c | sed "s/^/window: $1: refused/"
 }
 
-Xvfb :77 -screen 0 1280x800x24 >"$work/xvfb.said" 2>&1 &
-started+=($!)
-until_true 20 "no X11 display" test -S /tmp/.X11-unix/X77
-export DISPLAY=:77
+x11_display() {
+    [ -z "${DISPLAY:-}" ] || return 0
+    Xvfb :77 -screen 0 1280x800x24 >"$work/xvfb.said" 2>&1 &
+    started+=($!)
+    until_true 20 "no X11 display" test -S /tmp/.X11-unix/X77
+    export DISPLAY=:77
+}
 
-window x11 --demo
-until_true 60 "x11: never confined" confined x11
-until_true 60 "x11: nothing drawn" drawn
-sleep 2
-kill -0 "$window" 2>/dev/null || fail "x11: it ended by itself"
-shot x11
-right_order x11 /tmp/.X11-unix/X77
-kill "$window"
-wait "$window" || true
+try_x11() {
+    x11_display
+    window x11 --demo
+    until_true 60 "x11: never confined" confined x11
+    until_true 60 "x11: nothing drawn" drawn
+    sleep 2
+    kill -0 "$window" 2>/dev/null || fail "x11: it ended by itself"
+    shot x11
+    right_order x11 /tmp/.X11-unix/X77
+    kill "$window"
+    wait "$window" || true
+}
 
 # With no node there: the offer alone, outside a sandbox.
-window offer
-until_true 60 "offer: nothing drawn" drawn
-sleep 2
-kill -0 "$window" 2>/dev/null || fail "offer: it ended by itself"
-if confined offer; then fail "offer: a window that starts programs is in a sandbox"; fi
-shot offer
-# A stand-in that listens where the own node does, and answers nothing.
-own=$HOME/.local/state/nutflix-manager/run
-install -d -m 0700 "$own"
-perl -MIO::Socket::UNIX -e '$s = IO::Socket::UNIX->new(Local => $ARGV[0], Listen => 4) or die $!; sleep 600' "$own/control.sock" &
-started+=($!)
-until_true 20 "offer: it did not open again" again offer
-until_true 60 "offer: opened again outside a sandbox" confined offer
-until_true 60 "offer: nothing drawn once opened again" drawn
-sleep 2
-kill -0 "$window" 2>/dev/null || fail "offer: it ended by itself once opened again"
-shot again
-right_order offer /tmp/.X11-unix/X77
-kill "$window"
-wait "$window" || true
-unset DISPLAY
+try_offer() {
+    x11_display
+    window offer
+    until_true 60 "offer: nothing drawn" drawn
+    sleep 2
+    kill -0 "$window" 2>/dev/null || fail "offer: it ended by itself"
+    if confined offer; then fail "offer: a window that starts programs is in a sandbox"; fi
+    shot offer
+    # A stand-in that listens where the own node does, and answers nothing.
+    own=$HOME/.local/state/nutflix-manager/run
+    install -d -m 0700 "$own"
+    perl -MIO::Socket::UNIX -e '$s = IO::Socket::UNIX->new(Local => $ARGV[0], Listen => 4) or die $!; sleep 600' "$own/control.sock" &
+    started+=($!)
+    until_true 20 "offer: it did not open again" again offer
+    until_true 60 "offer: opened again outside a sandbox" confined offer
+    until_true 60 "offer: nothing drawn once opened again" drawn
+    sleep 2
+    kill -0 "$window" 2>/dev/null || fail "offer: it ended by itself once opened again"
+    shot again
+    right_order offer /tmp/.X11-unix/X77
+    kill "$window"
+    wait "$window" || true
+}
 
-weston --backend=headless --socket=wayland-77 --idle-time=0 >"$work/weston.said" 2>&1 ||
-    weston --backend=headless-backend.so --socket=wayland-77 --idle-time=0 >>"$work/weston.said" 2>&1 &
-started+=($!)
-until_true 20 "no Wayland display" test -S "$XDG_RUNTIME_DIR/wayland-77"
-export WAYLAND_DISPLAY=wayland-77 WAYLAND_DEBUG=client
-window wayland --demo
-until_true 60 "wayland: never confined" confined wayland
-until_true 60 "wayland: nothing drawn" committed wayland
-sleep 2
-kill -0 "$window" 2>/dev/null || fail "wayland: it ended by itself"
-right_order wayland "$XDG_RUNTIME_DIR/wayland-77"
-kill "$window"
-wait "$window" || true
-echo "manager window: PASS"
+try_wayland() {
+    unset DISPLAY
+    local socket=$XDG_RUNTIME_DIR/wayland-77 backend weston end=$((SECONDS + 40))
+    # Its newer versions know what draws nothing by the first name, the older by the second.
+    for backend in headless headless-backend.so; do
+        weston "--backend=$backend" --socket=wayland-77 --idle-time=0 >>"$work/weston.said" 2>&1 &
+        weston=$!
+        started+=("$weston")
+        until [ -S "$socket" ] || ! kill -0 "$weston" 2>/dev/null || [ "$SECONDS" -ge "$end" ]; do sleep 0.2; done
+        [ ! -S "$socket" ] || break
+    done
+    [ -S "$socket" ] || fail "no Wayland display"
+    export WAYLAND_DISPLAY=wayland-77 WAYLAND_DEBUG=client
+    window wayland --demo
+    until_true 60 "wayland: never confined" confined wayland
+    until_true 60 "wayland: nothing drawn" committed wayland
+    sleep 2
+    kill -0 "$window" 2>/dev/null || fail "wayland: it ended by itself"
+    right_order wayland "$socket"
+    kill "$window"
+    wait "$window" || true
+    unset WAYLAND_DISPLAY WAYLAND_DEBUG
+}
+
+[ "$#" -gt 0 ] || set -- x11 offer wayland
+for part; do
+    case $part in
+    x11 | offer | wayland) "try_$part" ;;
+    *) fail "no such part: $part" ;;
+    esac
+done
+echo "manager window: PASS ($*)"

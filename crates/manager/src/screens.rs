@@ -110,8 +110,10 @@ pub fn overview(app: &mut App, ui: &mut egui::Ui) {
 /// Once that node is up, whoever started it, the program starts itself again to show it.
 pub fn offer(app: &mut App, ui: &mut egui::Ui, dir: &Path) {
     if node::listens(&node::socket(dir)) {
-        app.again.store(true, Ordering::Relaxed);
-        ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+        // Once: the window is drawn again each time it is asked.
+        if !app.again.swap(true, Ordering::Relaxed) {
+            ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+        }
         ui.label("Your node is up: the window opens again to show it.");
         return;
     }

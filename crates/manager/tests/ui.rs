@@ -671,6 +671,7 @@ fn a_window_starts_a_node_or_shows_one_and_never_both() {
         sandbox: nutflix_manager::sandbox::Sandbox::On {
             landlock: 6,
             calls: true,
+            x11: false,
         },
         ..Hardened::default()
     };
