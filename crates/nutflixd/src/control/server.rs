@@ -2367,9 +2367,19 @@ mod tests {
         let e = Listener::bind(options(&path)).unwrap_err().to_string();
         assert!(e.contains("may still be in use"), "{e}");
         assert!(path.exists());
-        // Once nothing is bound to it, it is a dead node's, and replaced.
+        // Once nothing is bound to it, it is a dead node's, and replaced. A process that another
+        // test starts just now has a copy of the socket until its program runs.
         drop(live);
-        let node = start(Listener::bind(options(&path)).unwrap());
+        let until = Instant::now() + Duration::from_secs(10);
+        let bound = loop {
+            match Listener::bind(options(&path)) {
+                Err(e) if e.to_string().contains("still be in use") && Instant::now() < until => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                bound => break bound.unwrap(),
+            }
+        };
+        let node = start(bound);
         Client::greeted(&path).await;
         node.stop.send_replace(true);
         node.task.await.unwrap();
