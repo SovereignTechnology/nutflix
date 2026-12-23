@@ -387,7 +387,7 @@ stops, with an error. Until the restart is done other methods answer `unavailabl
 - A pinned field: `pinned`. Any refused value: `invalid`. Both name the setting in `field`.
 - `settings.get` reports a pinned field's relays as the command line gave them, but
   without user info, query or fragment, any of which may carry a token:
-  `wss://user:pw@relay.example.org/nfx?auth=x` is reported as
+  `wss://<user>:<password>@relay.example.org/nfx?auth=<token>` is reported as
   `wss://relay.example.org/nfx`. One that is not a URL is left out. A relay that has none
   of them is reported exactly as given.
 - One `settings.set` per 10 s: `rate_limited`. Only one that changed the settings, or
