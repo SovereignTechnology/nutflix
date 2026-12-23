@@ -14,6 +14,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::unix::fs::{
     DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
 };
+use std::os::unix::net::UnixDatagram;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -338,6 +339,14 @@ fn host_name(host: &str) -> bool {
             && l.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     })
+}
+
+/// Whether a node listens on `socket`, and did not leave the file behind as it died. A datagram
+/// socket cannot be connected to it, so the kernel answers this and the node notices nothing.
+pub fn listens(socket: &Path) -> bool {
+    UnixDatagram::unbound()
+        .and_then(|probe| probe.connect(socket))
+        .is_err_and(|e| e.raw_os_error() == Some(rustix::io::Errno::PROTOTYPE.raw_os_error()))
 }
 
 /// A variable from [`REFUSED_ENV`] that is set, if one is.
@@ -1019,5 +1028,24 @@ mod tests {
         let missing = scratch("launch").join("no-such-nutflixd");
         let e = launch(Command::new(&missing), || {}).unwrap_err();
         assert!(e.starts_with(&missing.display().to_string()), "{e}");
+    }
+
+    /// It tells a node that listens from the socket file of one that died, and the node hears
+    /// nothing of it.
+    #[test]
+    fn a_node_is_there_while_it_listens_and_is_not_told() {
+        let dir = std::env::temp_dir().join(format!("nutflix-node-there-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("control.sock");
+        assert!(!listens(&path), "no file");
+        let node = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        node.set_nonblocking(true).unwrap();
+        assert!(listens(&path));
+        let heard = node.accept().unwrap_err().kind();
+        assert_eq!(heard, std::io::ErrorKind::WouldBlock);
+        drop(node);
+        assert!(path.exists() && !listens(&path), "left behind");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

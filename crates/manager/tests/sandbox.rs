@@ -1,0 +1,196 @@
+//! The window's sandbox, tried from inside: a thread gives up what the window does, then tries
+//! what a window that was taken over would. It holds for that thread alone, so the test beside
+//! it still can.
+//!
+//! What is refused depends on the kernel. Where it has no Landlock nothing can be tried, and the
+//! test says so; with `NUTFLIX_NEEDS_LANDLOCK` set, it fails there.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::ErrorKind;
+use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::os::linux::net::SocketAddrExt as _;
+use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use nutflix_manager::sandbox::{Display, Sandbox, confine};
+use nutflix_manager::socket::Client;
+
+/// A user's directory, gone with the test.
+struct Home(PathBuf);
+
+impl Home {
+    fn new(name: &str) -> Self {
+        let dir =
+            std::env::temp_dir().join(format!("nutflix-sandbox-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        nutflix_manager::node::private_dir(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        let path = self.0.join(name);
+        fs::write(&path, "a secret").unwrap();
+        path
+    }
+
+    fn socket(&self, name: &str) -> (PathBuf, UnixListener) {
+        let path = self.0.join(name);
+        let listener = UnixListener::bind(&path).unwrap();
+        (path, listener)
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Run `tries` in a thread of its own, confined as a window on `display` over `socket` is. It
+/// is given the version of Landlock that holds it.
+fn inside(display: &Display, socket: &Path, tries: impl FnOnce(u8) + Send) {
+    std::thread::scope(|s| {
+        s.spawn(|| match confine(display, Some(socket)) {
+            Sandbox::On(abi) => tries(abi),
+            Sandbox::Missing => {
+                assert!(
+                    std::env::var_os("NUTFLIX_NEEDS_LANDLOCK").is_none(),
+                    "this kernel has no Landlock"
+                );
+                eprintln!("NOT TRIED: this kernel has no Landlock");
+            }
+            other => panic!("{other:?}"),
+        });
+    });
+}
+
+/// That the kernel refused it, and not for another reason.
+#[track_caller]
+fn refused<T: std::fmt::Debug>(what: &str, r: std::io::Result<T>) {
+    let e = r.expect_err(what);
+    assert_eq!(e.kind(), ErrorKind::PermissionDenied, "{what}: {e}");
+}
+
+/// [`refused`], but for the build with a screen reader's support, which needs such a socket.
+#[track_caller]
+fn refused_by_default<T: std::fmt::Debug>(what: &str, r: std::io::Result<T>) {
+    if cfg!(feature = "a11y") {
+        r.expect(what);
+    } else {
+        refused(what, r);
+    }
+}
+
+#[test]
+fn it_reads_the_system_s_files_and_none_of_the_user_s_and_changes_nothing() {
+    let home = Home::new("files");
+    let key = home.file("node.key");
+    let authority = home.file(".Xauthority");
+    let (socket, _node) = home.socket("control.sock");
+    let display = Display::X11 {
+        socket: home.0.join("X0"),
+        authority: Some(authority.clone()),
+    };
+    // Open before, as the lock is that says a window is open: that stays so.
+    let lock = File::open(&key).unwrap();
+    inside(&display, &socket, |abi| {
+        refused("read a key", fs::read(&key));
+        refused("list a home", fs::read_dir(&home.0));
+        refused("read /etc/passwd", fs::read("/etc/passwd"));
+        refused(
+            "read by way of /proc",
+            fs::read(format!("/proc/self/root{}", key.display())),
+        );
+        refused("write a file", OpenOptions::new().write(true).open(&key));
+        refused("make a file", File::create(home.0.join("new")));
+        refused("make a directory", fs::create_dir(home.0.join("dir")));
+        refused("delete a file", fs::remove_file(&key));
+        refused("move a file", fs::rename(&key, home.0.join("moved")));
+        refused("link a file", fs::hard_link(&key, home.0.join("link")));
+        if abi >= 3 {
+            let path = std::ffi::CString::new(key.to_str().unwrap()).unwrap();
+            let r = rustix::fs::open(
+                &*path,
+                rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::TRUNC,
+                rustix::fs::Mode::empty(),
+            );
+            refused("empty a file", r.map_err(Into::into));
+        }
+        refused("start a program", Command::new("/bin/true").status());
+
+        assert!(fs::read_dir("/usr").unwrap().next().is_some());
+        assert!(!fs::read("/proc/self/maps").unwrap().is_empty());
+        assert_eq!(fs::read(&authority).unwrap(), b"a secret", "for X11 alone");
+        refused(
+            "change it",
+            OpenOptions::new().append(true).open(&authority),
+        );
+        assert_eq!(lock.metadata().unwrap().len(), 8);
+        // To look whether a file is there is no read: the window checks its socket's directory.
+        assert!(key.exists() && fs::symlink_metadata(&home.0).unwrap().is_dir());
+    });
+    assert_eq!(fs::read(&key).unwrap(), b"a secret");
+    assert!(Command::new("/bin/true").status().unwrap().success());
+}
+
+#[test]
+fn it_reaches_the_node_and_the_display_and_no_one_else() {
+    let home = Home::new("reach");
+    let (socket, _node) = home.socket("control.sock");
+    let (wayland, _compositor) = home.socket("wayland-0");
+    let (bus, _bus) = home.socket("bus");
+    let display = Display::Wayland(Some(wayland.clone()));
+    let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let there = tcp.local_addr().unwrap();
+    let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let hears = udp.local_addr().unwrap();
+    let name = format!("nutflix-sandbox-{}", std::process::id());
+    let name = SocketAddr::from_abstract_name(name).unwrap();
+    let _hidden = UnixListener::bind_addr(&name).unwrap();
+    // All of it can be reached from outside.
+    for path in [&socket, &wayland, &bus] {
+        UnixStream::connect(path).unwrap();
+    }
+    TcpStream::connect(there).unwrap();
+    UnixStream::connect_addr(&name).unwrap();
+
+    inside(&display, &socket, |abi| {
+        UnixStream::connect(&socket).unwrap();
+        UnixStream::connect(&wayland).unwrap();
+        if abi >= 4 {
+            refused("connect over TCP", TcpStream::connect(there));
+            refused("listen on TCP", TcpListener::bind("127.0.0.1:0"));
+        }
+        if abi >= 6 {
+            refused_by_default(
+                "reach a socket by an abstract name",
+                UnixStream::connect_addr(&name),
+            );
+            let parent = rustix::process::getppid().unwrap();
+            refused(
+                "signal another program",
+                rustix::process::test_kill_process(parent).map_err(Into::into),
+            );
+        }
+        if abi >= 9 {
+            refused_by_default("reach the session bus", UnixStream::connect(&bus));
+            if !cfg!(feature = "a11y") {
+                // As it is with the node's, once that has started again and made it anew.
+                let said = Client::connect(&bus).err().unwrap().to_string();
+                assert!(said.contains("open it again"), "{said}");
+            }
+        }
+        if abi >= 10 {
+            let send = || {
+                let from = UdpSocket::bind("127.0.0.1:0")?;
+                from.send_to(b"x", hears)
+            };
+            refused("send over UDP", send());
+        }
+        eprintln!(
+            "tried under Landlock {abi}: {}",
+            Sandbox::On(abi).describe()
+        );
+    });
+}

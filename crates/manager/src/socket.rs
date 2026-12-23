@@ -43,6 +43,10 @@ pub const PUBLISH_REPLY: Duration = Duration::from_secs(3);
 /// (`docs/nfx/control.md` §2).
 pub const FRAME: Duration = Duration::from_secs(proto::FRAME_SECS);
 
+/// What to do about a socket this program may not reach.
+const ANEW: &str = "this window may not reach the socket there is now: the node has started again \
+since. Close the window and open it again";
+
 /// Why a request got no answer.
 #[derive(Debug)]
 pub enum Error {
@@ -77,6 +81,16 @@ impl fmt::Display for Error {
 impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Self {
         Self::Io(e)
+    }
+}
+
+/// Why a socket in its right place was not reached. It is this user's own, so what forbids it is
+/// this program's sandbox: that lets it reach the socket there was when the window opened, and
+/// no later one.
+fn not_reached(e: std::io::Error) -> Error {
+    match e.kind() {
+        std::io::ErrorKind::PermissionDenied => Error::Place(ANEW.into()),
+        _ => Error::Io(e),
     }
 }
 
@@ -124,7 +138,7 @@ impl Client {
 
     fn reach(path: &Path, client: &str, reply: Duration, change: Duration) -> Result<Self, Error> {
         check_place(path)?;
-        let stream = UnixStream::connect(path)?;
+        let stream = UnixStream::connect(path).map_err(not_reached)?;
         let peer = rustix::net::sockopt::socket_peercred(&stream).map_err(std::io::Error::from)?;
         if peer.uid != rustix::process::geteuid() {
             return Err(Error::Peer);
@@ -441,6 +455,13 @@ mod tests {
                 Ok(_) => panic!("{name}: connected"),
             }
         }
+    }
+
+    #[test]
+    fn a_socket_its_sandbox_does_not_reach_is_not_a_node_that_is_gone() {
+        let said = |e: rustix::io::Errno| not_reached(e.into()).to_string();
+        assert!(said(rustix::io::Errno::ACCESS).ends_with("Close the window and open it again"));
+        assert!(said(rustix::io::Errno::CONNREFUSED).contains("refused"));
     }
 
     #[test]

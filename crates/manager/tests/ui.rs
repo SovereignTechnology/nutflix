@@ -454,6 +454,11 @@ fn the_own_node_form_checks_relays_and_refuses_a_secret_key() {
     let mut h = harness(app);
     h.get_by_label("Start your own node");
     h.get_by_label_contains("its IP address and the list of videos it seeds are public");
+    // It shows no node, and nothing that would need one.
+    for name in ["Overview", "Library", "Publish", "Options", "connecting"] {
+        assert!(h.query_by_label(name).is_none(), "{name}");
+    }
+    h.get_by_label_contains("no sandbox, since it starts programs; it shows no node");
 
     h.get_by_label("Start my node").click();
     h.run();
@@ -612,6 +617,44 @@ fn a_node_starting_shows_its_log_and_not_the_form() {
     let h = harness(app);
     h.get_by_label_contains("Starting your node");
     assert!(h.query_by_label("Start my node").is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A window outside its sandbox starts the node and shows none: once one is up, it makes room
+/// for a window that is inside. One inside starts nothing, and says how to.
+#[test]
+fn a_window_starts_a_node_or_shows_one_and_never_both() {
+    let dir = std::env::temp_dir().join(format!("nutflix-manager-ui-again-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    nutflix_manager::node::private_dir(&dir).unwrap();
+    nutflix_manager::node::private_dir(&dir.join("run")).unwrap();
+    let app = App::detached(Target::Own(dir.clone()), Hardened::default());
+    let again = app.again.clone();
+    let up = || again.load(std::sync::atomic::Ordering::Relaxed);
+    let mut h = harness(app);
+    h.run();
+    assert!(!up());
+    let socket = nutflix_manager::node::socket(&dir);
+    let node = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    h.run();
+    assert!(up());
+    h.get_by_label_contains("Your node is up");
+    assert!(h.query_by_label("Start my node").is_none());
+    drop(node);
+
+    let inside = Hardened {
+        sandbox: nutflix_manager::sandbox::Sandbox::On(6),
+        ..Hardened::default()
+    };
+    let mut h = harness(App::detached(Target::Own(dir.clone()), inside));
+    h.get_by_label("connecting");
+    let how = "Close this window and open it again to start your node, or to reach it if it has started since.";
+    assert!(h.query_by_label(how).is_none(), "nothing is known yet");
+    h.state_mut().state.reduce(Msg::Down("gone".into()));
+    h.run();
+    h.get_by_label(how);
+    assert!(h.query_by_label("Start my node").is_none());
+    h.get_by_label_contains("sandboxed: it cannot read or change your files");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

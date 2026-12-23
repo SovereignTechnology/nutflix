@@ -83,10 +83,13 @@ local to one machine and is not an NFX protocol document. Tracking issue: #135.
 10. **The window sandboxes itself; the tray helper does not.** Before it connects to the
     display, while it is the only thread, the window makes itself not dumpable, sets
     `no_new_privs`, and applies a Landlock ruleset. It reads only places the user cannot
-    write (libraries and data under `/usr`, named files under `/etc`, `/dev/dri`, the
-    window's own `/proc` entry) and, on X11 only, the one X authority file. It reads its
-    settings file before that, making it first if it is missing, and may then only write
-    that one file in place: the ruleset grants writing and truncating on the file itself
+    write (libraries and data under `/usr`, named files and directories under `/etc`, the
+    graphics card's devices and what `/sys` says of devices, by which the drivers find
+    the card, and the window's own `/proc` entry) and, on X11 only, the one X authority
+    file. It has no settings file yet, so it writes to no file but those devices. Once
+    it has one, it reads that before the ruleset, making it first if it is missing, and
+    may then only write that one file in place: the ruleset grants writing and
+    truncating on the file itself
     and no right on its directory, so the window can neither open nor remove any other
     file there. A write cut short leaves settings the next window reads as the defaults.
     It executes nothing and opens no TCP connection (Landlock ABI 4). It reaches no
@@ -96,11 +99,14 @@ local to one machine and is not an NFX protocol document. Tracking issue: #135.
     attaches to and the display's socket (`$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY`, or
     `/tmp/.X11-unix/X<n>` on X11). From kernel 7.2 (ABI 10) it sends no UDP: the ruleset
     handles `LANDLOCK_ACCESS_NET_BIND_UDP` and `LANDLOCK_ACCESS_NET_CONNECT_SEND_UDP` and
-    grants neither. The session bus is not among the sockets. The `a11y` build must add it
-    and the accessibility bus, whose address it asks the session bus for before it
-    sandboxes; where that bus listens on an abstract socket, that build leaves out the
-    abstract-socket scope as well. A node whose socket is made again is reached by opening
-    the window again. The window shows which of these the kernel gave it. Wherever the
+    grants neither. The session bus is not among the sockets. The `a11y` build needs it, and
+    the accessibility bus, which may be started only later and may listen on an abstract
+    socket. Over the session bus every program of the user can be reached or started, so
+    closing the others would stop no one there: that build handles neither
+    `LANDLOCK_ACCESS_FS_RESOLVE_UNIX` nor the abstract-socket scope, and its window says
+    that it can reach other programs' sockets. A node whose socket is made again is
+    reached by opening the window again. The window shows which of these the kernel
+    gave it. Wherever the
     kernel has Landlock, a compromised window can neither read nor write a key or the seed
     itself, wherever `--key` points, short of naming the X authority file or the window's
     settings file, or a hard link to one of them, as the key. Before Landlock ABI 3
@@ -113,9 +119,10 @@ local to one machine and is not an NFX protocol document. Tracking issue: #135.
     service manager start an unsandboxed program. A sandboxed window cannot start a
     program, so when no node is running the window comes up unsandboxed with nothing but
     the offer to start one: it attaches to no node and reads nothing from any network.
-    Once the user starts a node, the window starts itself again, and the new window finds
-    that node and sandboxes itself before it connects to the display. A node that stops
-    while the window is open is started by opening the window again. Landlock carries over
+    Once a node listens there, the window starts itself again in the same process, and the
+    new window finds that node and sandboxes itself before it connects to the display. A
+    display over TCP (`ssh -X`) is refused with a message. A node that stops while the
+    window is open is started by opening the window again. Landlock carries over
     to every process a sandboxed one starts, and a node or window started under it would
     be crippled, so the tray helper, which starts the window, takes only not-dumpable and
     `no_new_privs`. A ruleset would buy it little: it holds a D-Bus session, through which

@@ -7,8 +7,7 @@
 
 mod icon;
 
-use std::os::unix::net::UnixDatagram;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -84,7 +83,7 @@ fn run() -> Result<(), String> {
     let mut icon: Option<Handle<Icon>> = None;
     let mut last = Instant::now();
     loop {
-        if tray_there.load(Ordering::Relaxed) && socket().is_some_and(|s| node_there(&s)) {
+        if tray_there.load(Ordering::Relaxed) && socket().is_some_and(|s| node::listens(&s)) {
             if icon.is_none() {
                 let new = Icon::new(Arc::clone(&tray_there)).assume_sni_available(tray_seen);
                 match new.spawn() {
@@ -114,14 +113,6 @@ fn socket() -> Option<PathBuf> {
     Target::up(node::app_path().ok().as_deref(), runtime().as_deref())?.socket()
 }
 
-/// Whether a node listens on `socket`, and did not leave the file behind as it died. A datagram
-/// socket cannot be connected to it, so the kernel answers this and the node notices nothing.
-fn node_there(socket: &Path) -> bool {
-    UnixDatagram::unbound()
-        .and_then(|probe| probe.connect(socket))
-        .is_err_and(|e| e.raw_os_error() == Some(rustix::io::Errno::PROTOTYPE.raw_os_error()))
-}
-
 /// What the node said when the menu was last opened or clicked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Node {
@@ -137,7 +128,7 @@ enum Node {
 
 impl Node {
     fn ask() -> Self {
-        let Some(socket) = socket().filter(|s| node_there(s)) else {
+        let Some(socket) = socket().filter(|s| node::listens(s)) else {
             return Self::Gone;
         };
         let asked = Client::connect_as(&socket, &client(), ANSWER).and_then(|mut c| {
@@ -322,8 +313,6 @@ impl ksni::Tray for Icon {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::net::UnixListener;
-
     use super::*;
 
     fn up(status: StatusOk, may_stop: bool) -> Node {
@@ -405,24 +394,5 @@ mod tests {
                 ]
             );
         }
-    }
-
-    /// It tells a node that listens from the socket file of one that died, and the node hears
-    /// nothing of it.
-    #[test]
-    fn a_node_is_there_while_it_listens_and_is_not_told() {
-        let dir = std::env::temp_dir().join(format!("nutflix-tray-there-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir(&dir).unwrap();
-        let path = dir.join("control.sock");
-        assert!(!node_there(&path), "no file");
-        let node = UnixListener::bind(&path).unwrap();
-        node.set_nonblocking(true).unwrap();
-        assert!(node_there(&path));
-        let heard = node.accept().unwrap_err().kind();
-        assert_eq!(heard, std::io::ErrorKind::WouldBlock);
-        drop(node);
-        assert!(path.exists() && !node_there(&path), "left behind");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
