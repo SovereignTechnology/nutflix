@@ -4,8 +4,11 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "common/ports.rs"]
+mod ports;
+
 use std::fs::File;
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -28,14 +31,6 @@ fn tmp(name: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 fn video() -> Manifest {
@@ -114,7 +109,7 @@ async fn read_back(url: &str, author: &str) -> Vec<String> {
 async fn a_manifest_outlives_a_killed_nutflixd_on_the_same_state() {
     let root = tmp("state");
     let state = root.join("state");
-    let port = free_port();
+    let port = ports::free_port();
     let url = format!("ws://127.0.0.1:{port}");
     let keys = Keys::generate();
     let author = keys.public_key().to_hex();
@@ -170,7 +165,7 @@ async fn a_manifest_outlives_a_killed_nutflixd_on_the_same_state() {
 #[tokio::test(flavor = "multi_thread")]
 async fn without_state_a_restart_forgets_and_nothing_is_written() {
     let root = tmp("no-state");
-    let port = free_port();
+    let port = ports::free_port();
     let url = format!("ws://127.0.0.1:{port}");
     let keys = Keys::generate();
     let author = keys.public_key().to_hex();
