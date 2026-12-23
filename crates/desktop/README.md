@@ -97,7 +97,8 @@ it goes. Everything else stays, and takes space, until you clear the store yours
   video ever played in it is still there);
 - a video a `nutflixd` fetched, also after you remove it from the History;
 - what the app fetched of a video whose hash list was found damaged, for as long as no good one
-  can be fetched: without it the app cannot tell which video a file is of;
+  can be fetched: without it the app cannot tell which video a file is of (one that another
+  video's list names too can still go with that video);
 - what the app fetched while it could not write `fetched.txt`, or before that file was lost, or
   before the store was copied with a tool that does not keep modification times exactly;
 - `.tmp-…` files that a program left when it was stopped in the middle of a write.
