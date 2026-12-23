@@ -539,19 +539,17 @@ store before the viewer started, when the list is missing or cannot be read then
 README says how to clear the store by hand. A removal of a video in the shared library that
 `nutflixd` fetched takes it off the list, its files stay, and the viewer says so.
 **Known limits:** the viewer cannot know that a node came to count on a file after the viewer
-fetched it. A video the viewer put in the store first, and that a command line names later
-(or one that shares files with it), is still the viewer's to delete. The node may lose a file in
+fetched it. A video the viewer put in the store first, and that a command line names later (or
+one that shares files with it), is still the viewer's to delete. The node may lose a file in
 three rare cases as well, since no lock covers what the two write to the store. The node puts a
 file there just as the viewer deletes its own of the same name. Or the viewer drops a damaged
 hash list of the node's and ends before it has a good one: the one that its next start fetches
 counts as the viewer's. Or, on a filesystem without hard links, both put the same file there at
-the same moment, and it counts as the viewer's. What is lost is fetched again when the node next
-starts, if the library keeps the whole video, it is not paused, and the node has a key and
-`seeding` on; or if the video is named with `--fetch`. A node that names it with `--seed` never
-fetches: the video fails there until the files are back and the node is started again, or until
-it is started with `--fetch`. Give a node
-that seeds from its command line a store of its own. And a viewer built before this deletes, at
-its start, every file its two lists do not name.
+the same moment, and it counts as the viewer's. What is lost comes back only if the node fetches
+the video again. At its start it tries that for a video named with `--fetch` and for those its
+library starts then (§4.5), never for one named with `--seed`. Give a node that seeds from its
+command line a store of its own. And a viewer built before this deletes, at its start, every
+file its two lists do not name.
 
 ### 4.8 `remove` (destructive)
 

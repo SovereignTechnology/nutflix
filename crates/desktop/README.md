@@ -106,10 +106,9 @@ it goes. Everything else stays, and takes space, until you clear the store yours
 **Known limit:** the app cannot know that a `nutflixd` came to use a file after the app fetched
 it. When a video you name on a `nutflixd` command line is one that this app put in the store, or
 shares files with one, the app still deletes the files it fetched when its own play of that video
-ends, when it makes room or when you remove it. A node that names the video with `--fetch` fetches
-them again when it next starts. One that names it with `--seed` never fetches: the video fails
-there until the files are back and the node is started again, or until it is started with
-`--fetch`. Give such a node a store of its own.
+ends, when it makes room or when you remove it. At its next start a node tries to fetch them
+again if it names the video with `--fetch`, never if it names it with `--seed`. Give such a node
+a store of its own.
 
 To clear the store by hand, close the app and delete the whole `store/` directory. Kept videos
 are fetched again at the next start, from whoever seeds them then; one kept in part, when you
