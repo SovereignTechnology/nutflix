@@ -13,7 +13,7 @@
 //! - **Who.** The peer's uid, read from the kernel on each connection, must be the node's
 //!   own or one the operator allowed. Anyone else, a member of the group among them, is
 //!   closed without a reply.
-//! - **How much.** Two connections; a frame of 1 byte to 256 KiB, whole within 10 s of its
+//! - **How much.** Four connections; a frame of 1 byte to 256 KiB, whole within 10 s of its
 //!   first byte; a connection that sends nothing for 30 s is closed, but the 30 s do not
 //!   run while the node answers it; 20 requests in any one second.
 //! - **In what order.** `hello` first, with the version this node speaks; then one request
@@ -78,7 +78,7 @@ pub fn answer<T: Serialize>(result: &T) -> Answer {
 /// Each call runs as a task of its own, to its end, even when the client that asked has
 /// gone: a call is never cut off part way. So does `hello`. A call or a `hello` that panics
 /// is answered `internal`. The server sets it no deadline, so a call that
-/// never ends holds one of the two connections for good and [`Listener::serve`] never
+/// never ends holds one of the four connections for good and [`Listener::serve`] never
 /// returns: every wait on the network is the handler's to bound.
 ///
 /// A refusal goes out as its code and that code's fixed text, never the handler's
@@ -1754,24 +1754,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_third_connection_is_closed_and_a_freed_slot_is_reused() {
+    async fn a_connection_past_the_limit_is_closed_and_a_freed_slot_is_reused() {
         let path = scratch("slots").join("ctl").join("control.sock");
         let node = start(Listener::bind(options(&path)).unwrap());
-        let first = Client::greeted(&path).await;
-        let mut second = Client::greeted(&path).await;
+        let mut let_in = Vec::new();
+        for _ in 0..proto::MAX_CONNECTIONS {
+            let_in.push(Client::greeted(&path).await);
+        }
 
-        let mut third = Client::connect(&path).await;
+        let mut over = Client::connect(&path).await;
         // It may be closed before or after the write; either way no reply comes.
-        let _ = third
+        let _ = over
             .0
             .write_all(&proto::encode(&Request::new(1, &hello())).unwrap())
             .await;
-        assert!(third.reply().await.is_none());
+        assert!(over.reply().await.is_none());
 
-        // The two that were let in are still served.
-        assert!(second.call(2, &Call::Status).await.unwrap().error.is_none());
-        drop(first);
-        // The slot comes back once the node has seen the first one close.
+        // Those that were let in are still served.
+        for c in &mut let_in {
+            assert!(c.call(2, &Call::Status).await.unwrap().error.is_none());
+        }
+        let_in.pop();
+        // The slot comes back once the node has seen that one close.
         let mut freed = None;
         for _ in 0..50 {
             let mut c = Client::connect(&path).await;

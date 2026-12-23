@@ -1,5 +1,7 @@
-//! The four tabs and the two confirmations. Every string drawn here was cleaned when it
-//! arrived ([`crate::state`]); nothing typed into a field is ever echoed back in a notice.
+//! The Overview, Library, Options and Wallet tabs, and the confirmations of removing a video
+//! and stopping the node ([`crate::publish`] has its own). Every string drawn here was cleaned
+//! when it arrived ([`crate::state`]); nothing typed into a field is ever echoed back in a
+//! notice.
 
 use std::path::PathBuf;
 
@@ -8,22 +10,17 @@ use eframe::egui::{self, Grid, Id, Modal, ProgressBar, RichText, TextEdit};
 use crate::app::{App, Confirm, Filter, Form, Target};
 use crate::node::{self, Setup};
 use crate::proto::{
-    self, Call, Remove, Settings, SettingsPatch, SettingsSet, VideoRef, cap, setting,
+    self, Call, Remove, Settings, SettingsPatch, SettingsSet, VideoRef, cap, holds_nsec_text,
+    setting,
 };
-use crate::state::{Conn, Row};
-use crate::text;
+use crate::state::{Conn, Row, plain};
+use crate::{lookup, text};
 
 const GIB: f64 = (1u64 << 30) as f64;
 
 /// What NFX-18 §6 has a client say before it first announces, and beside its switch.
 pub const SEEDING_NOTICE: &str = "This node seeds what you watch and download. While it does, its IP \
 address and the list of videos it seeds are public. Turn seeding off in Options.";
-
-/// A secret key pasted where an address or a relay belongs. It is never sent and never shown.
-fn is_secret(s: &str) -> bool {
-    s.split_whitespace()
-        .any(|w| w.to_ascii_lowercase().starts_with("nsec1"))
-}
 
 pub fn overview(app: &mut App, ui: &mut egui::Ui) {
     ui.heading("Node");
@@ -56,7 +53,13 @@ pub fn overview(app: &mut App, ui: &mut egui::Ui) {
                 ui.label(format!("{} of {} connected", s.relays_connected, s.relays));
                 ui.end_row();
                 ui.label("Seeding");
-                ui.label(if s.seeding_on { "on" } else { "off" });
+                ui.label(if s.seeding_on {
+                    "on"
+                } else if app.target.may_name_videos() {
+                    "off, but for videos named with --seed or --fetch"
+                } else {
+                    "off"
+                });
                 ui.end_row();
                 ui.label("Storage");
                 ui.label(format!(
@@ -86,7 +89,10 @@ pub fn overview(app: &mut App, ui: &mut egui::Ui) {
             start_form(app, ui, &dir);
         }
     }
-    if app.state.offers(cap::SHUTDOWN) && !app.state.stopped {
+    if app.state.waiting("shutdown", "") {
+        ui.add_space(8.0);
+        ui.label("Stopping the node. Keep this window open until it has: what was asked for before that, such as a video being added, comes first.");
+    } else if app.state.offers(cap::SHUTDOWN) && !app.state.stopped {
         ui.add_space(8.0);
         if ui.button("Stop node…").clicked() {
             app.confirm_stop = true;
@@ -135,7 +141,10 @@ fn start_form(app: &mut App, ui: &mut egui::Ui, dir: &std::path::Path) {
             .filter(|l| !l.is_empty())
             .map(str::to_owned)
             .collect();
-        let (in_relays, in_store) = (is_secret(&app.start.relays), is_secret(&app.start.store));
+        let (in_relays, in_store) = (
+            holds_nsec_text(&app.start.relays),
+            holds_nsec_text(&app.start.store),
+        );
         if in_relays || in_store {
             // Out of every field it was typed into, so it is never drawn again.
             if in_relays {
@@ -170,42 +179,29 @@ fn start_form(app: &mut App, ui: &mut egui::Ui, dir: &std::path::Path) {
     }
 }
 
+/// What a node that is up is said to lack: `without` when it was started without a key, which
+/// is all such a node says of it, else `other`.
+pub fn lacks(app: &App, without: &str, other: &str) -> RichText {
+    let keyless = app.state.hello.as_ref().is_some_and(|h| h.node.is_none());
+    RichText::new(if keyless {
+        format!("This node was started without a key (--key), so it {without}.")
+    } else {
+        other.to_owned()
+    })
+    .weak()
+}
+
 pub fn library(app: &mut App, ui: &mut egui::Ui) {
     let can = app.state.offers(cap::LIBRARY);
-    ui.horizontal(|ui| {
-        for (f, name) in [
-            (Filter::All, "All"),
-            (Filter::Downloading, "Downloading"),
-            (Filter::Seeding, "Seeding"),
-            (Filter::Paused, "Paused"),
-        ] {
-            ui.selectable_value(&mut app.filter, f, name);
-        }
-    });
-    ui.horizontal(|ui| {
-        let l = ui.label("Add");
-        ui.add(
-            TextEdit::singleline(&mut app.add)
-                .hint_text("a video's address, 38504:…")
-                .desired_width(440.0),
-        )
-        .labelled_by(l.id);
-        let a = app.add.trim().to_owned();
-        if ui
-            .add_enabled(can && !a.is_empty(), egui::Button::new("Download and seed"))
-            .clicked()
-        {
-            app.add.clear();
-            if is_secret(&a) {
-                app.state.notice(
-                    "That was a secret key (nsec): it was not sent. Paste a video's address.",
-                    true,
-                );
-            } else {
-                app.send(Call::Add(VideoRef { a }));
-            }
-        }
-    });
+    if app.state.up() && !can {
+        ui.label(lacks(
+            app,
+            "keeps no library",
+            "This node shows no library here.",
+        ));
+        return;
+    }
+    lookup::add_row(app, ui);
     if let (Some(held), Some(cap_bytes)) = (app.state.held_bytes, app.state.cap_bytes) {
         ui.label(
             RichText::new(format!(
@@ -217,6 +213,23 @@ pub fn library(app: &mut App, ui: &mut egui::Ui) {
         );
     }
     ui.separator();
+    // What a lookup found is shown in place of the library until it is closed.
+    if let Some(found) = app.state.creator.take() {
+        if lookup::results(app, ui, &found) {
+            app.state.creator = Some(found);
+        }
+        return;
+    }
+    ui.horizontal(|ui| {
+        for (f, name) in [
+            (Filter::All, "All"),
+            (Filter::Downloading, "Downloading"),
+            (Filter::Seeding, "Seeding"),
+            (Filter::Paused, "Paused"),
+        ] {
+            ui.selectable_value(&mut app.filter, f, name);
+        }
+    });
 
     let rows: Vec<Row> = app
         .state
@@ -241,6 +254,7 @@ pub fn library(app: &mut App, ui: &mut egui::Ui) {
         );
         return;
     }
+    let seeding_off = app.state.seeding_off();
     Grid::new("library")
         .num_columns(7)
         .striped(true)
@@ -280,7 +294,14 @@ pub fn library(app: &mut App, ui: &mut egui::Ui) {
                     let busy = app.state.busy(&r.a);
                     let ok = can && !busy;
                     if r.paused {
-                        if ui.add_enabled(ok, egui::Button::new("Resume")).clicked() {
+                        let resume = ui
+                            .add_enabled(ok && !seeding_off, egui::Button::new("Resume"))
+                            .on_disabled_hover_text(if seeding_off {
+                                "Seeding is off: turn it on in Options first."
+                            } else {
+                                "Not now: the node is at this video."
+                            });
+                        if resume.clicked() {
                             app.send(Call::Resume(VideoRef { a: r.a.clone() }));
                         }
                     } else if ui.add_enabled(ok, egui::Button::new("Pause")).clicked() {
@@ -426,6 +447,10 @@ pub fn options(app: &mut App, ui: &mut egui::Ui) {
             ui.end_row();
         });
     ui.label(RichText::new(SEEDING_NOTICE).weak());
+    if app.target.may_name_videos() {
+        let said = "Videos named on the node's command line are seeded (--seed, --fetch) or served (--pull) either way.";
+        ui.label(RichText::new(said).weak());
+    }
     ui.add_space(8.0);
     if saving {
         ui.label(refused.unwrap_or_else(|| {
@@ -442,7 +467,10 @@ pub fn options(app: &mut App, ui: &mut egui::Ui) {
             match patch(&app.form) {
                 Ok(p) if p.is_empty() => app.state.notice("Nothing changed", false),
                 Ok(p) => app.send(Call::SettingsSet(SettingsSet { settings: p })),
-                Err(why) => app.state.notice(format!("Not saved: {why}"), true),
+                Err(why) => {
+                    drop_secrets(&mut app.form, &now);
+                    app.state.notice(format!("Not saved: {why}"), true);
+                }
             }
         }
         if ui
@@ -498,6 +526,20 @@ fn fill(s: &Settings) -> Form {
     }
 }
 
+/// Put each field a secret key was typed into back to what the node has.
+fn drop_secrets(f: &mut Form, now: &Settings) {
+    let has = fill(now);
+    for (field, has) in [
+        (&mut f.relays, has.relays),
+        (&mut f.iroh_relays, has.iroh_relays),
+        (&mut f.cap_gib, has.cap_gib),
+    ] {
+        if holds_nsec_text(field) {
+            *field = has;
+        }
+    }
+}
+
 fn lines(s: &str) -> Vec<String> {
     s.lines()
         .map(str::trim)
@@ -519,13 +561,9 @@ fn differs(f: &Form, s: &Settings) -> bool {
         || f.seeding != s.seeding
 }
 
-/// An address whole, as the node sent it, if it is one plain line: never a cut or cleaned
-/// copy, which would name another video or none.
+/// An address whole, as the node sent it, if it is one plain line ([`plain`]).
 pub fn copyable(a: &str) -> Option<String> {
-    // Cleaning keeps single spaces; an address has none.
-    let clean = text::line(a, proto::limit::ADDRESS);
-    (clean == a && a.starts_with("38504:") && !a.contains(char::is_whitespace))
-        .then(|| a.to_owned())
+    plain(a).then(|| a.to_owned())
 }
 
 /// Only what changed, checked as the node will check it. A secret key typed into a field
@@ -534,8 +572,11 @@ pub fn patch(f: &Form) -> Result<SettingsPatch, String> {
     let Some(from) = &f.from else {
         return Ok(SettingsPatch::default());
     };
-    if is_secret(&f.relays) || is_secret(&f.iroh_relays) || is_secret(&f.cap_gib) {
-        return Err("a secret key (nsec) was typed into a field; nothing was sent".into());
+    if [&f.relays, &f.iroh_relays, &f.cap_gib]
+        .into_iter()
+        .any(|field| holds_nsec_text(field))
+    {
+        return Err("that was a secret key (nsec): it was neither sent nor kept".into());
     }
     let mut p = SettingsPatch::default();
     let relays = lines(&f.relays);
@@ -626,6 +667,12 @@ pub fn dialogs(app: &mut App, ctx: &egui::Context) {
         let shown = Modal::new(Id::unique("stop")).show(ctx, |ui| {
             ui.heading("Stop the node?");
             ui.label("It stops seeding and downloading until it is started again.");
+            if let Some(p) = &app.state.publishing {
+                ui.label(format!(
+                    "It is publishing “{}”. Stopping the node cuts that off, but if it is nearly done the video may still go out.",
+                    text::title(&p.title)
+                ));
+            }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 if ui.button("Stop node").clicked() {

@@ -18,8 +18,10 @@ use serde_json::Value;
 pub const PROTO: u32 = 1;
 /// The largest frame body, in bytes. Both ends refuse a longer one before reading it.
 pub const MAX_FRAME: usize = 256 * 1024;
-/// Connections a node takes at once.
-pub const MAX_CONNECTIONS: usize = 2;
+/// Connections a node takes at once. One a client left while the node was at its request
+/// counts until that is done: a window that leaves a `publish` to the node has two, and there
+/// is room for another client beside it.
+pub const MAX_CONNECTIONS: usize = 4;
 /// A connection with no request for this long is closed.
 pub const IDLE_SECS: u64 = 30;
 /// A frame must arrive whole within this long.
@@ -28,6 +30,10 @@ pub const FRAME_SECS: u64 = 10;
 pub const MAX_PER_SEC: u32 = 20;
 /// The least time between two `settings.set`.
 pub const SETTINGS_EVERY_SECS: u64 = 10;
+/// How long a node looks for an added video's manifest and hash list before it answers
+/// `unavailable` (§4.7). A client waits longer than this for the reply to an `add`: one that
+/// did not would take a video nobody seeds for a lost connection.
+pub const ADD_SECS: u64 = 60;
 /// Videos `list` reports in all, over its pages.
 pub const MAX_LISTED: usize = 1000;
 /// Videos one `list` page reports at most. A node sends fewer when one more would take the
@@ -822,8 +828,9 @@ fn holds_nsec(value: &Value) -> bool {
 }
 
 /// Whether `s` holds the text `nsec1`, in any case: how a secret key in bech32 begins. An
-/// npub never does: past its own `npub1`, the bech32 alphabet has no `1`.
-fn holds_nsec_text(s: &str) -> bool {
+/// npub never does: past its own `npub1`, the bech32 alphabet has no `1`. A node refuses a
+/// value that does, and a client never sends one.
+pub fn holds_nsec_text(s: &str) -> bool {
     s.as_bytes()
         .windows(5)
         .any(|w| w.eq_ignore_ascii_case(b"nsec1"))

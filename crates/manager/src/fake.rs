@@ -9,21 +9,37 @@ use std::sync::{Arc, Mutex};
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::npub::{self, hex};
 use crate::proto::{
-    self, AddOk, Call, Done, ErrorBody, ErrorCode, HelloOk, KEPT_ATTEMPTS, KeyCreateOk, KeysOk,
-    LIST_PAGE, ListOk, LookupOk, MAX_KEYS, PublishOk, PublishStatusOk, Reason, RemoveOk, RoutesOk,
-    Settings, SettingsGetOk, SettingsSetOk, SourcesOk, State, StatusOk, Video, cap, setting,
+    self, AddOk, Call, Done, ErrorBody, ErrorCode, Found, HelloOk, KEPT_ATTEMPTS, KeyCreateOk,
+    KeysOk, LIST_PAGE, LOOKUP_PAGE, ListOk, LookupOk, MAX_KEYS, PublishOk, PublishStatusOk, Reason,
+    RemoveOk, RoutesOk, Settings, SettingsGetOk, SettingsSetOk, SourcesOk, State, StatusOk, Video,
+    cap, setting,
 };
 use crate::socket::Error;
 use crate::worker::Link;
 
 const GIB: u64 = 1 << 30;
 
+/// The network its videos are on.
+const NETWORK: &str = "nfx:testnet:1";
+
+/// What a `lookup` finds, newest first, whichever creator is asked about: each video's id,
+/// its title and when it was published.
+const PUBLISHED: [(&str, &str, u64); 4] = [
+    ("harbour-cranes", "Harbour Cranes", 1_797_800_000),
+    ("night-market", "Night Market, One Take", 1_796_900_000),
+    ("salt-flats", "Salt Flats at Dusk", 1_795_600_000),
+    ("first-snow", "First Snow", 1_768_000_000),
+];
+
 pub struct Fake {
     hello: HelloOk,
+    /// The creator of the videos it starts with, as an npub.
+    creator: String,
     videos: Vec<Video>,
     rev: u64,
-    /// Videos a `list` page holds.
+    /// Videos a `list` or `lookup` page holds.
     page: usize,
     settings: Settings,
     /// Creator keys by npub, each with the public key in hex that the npub encodes: what a
@@ -49,8 +65,9 @@ impl Fake {
     /// something else, offering everything but the wallet. Its node key and its videos'
     /// creator are drawn afresh for each fake: no key is written into this program.
     pub fn new() -> Self {
-        let creator = random_hex();
-        let a = |id: &str| format!("38504:{creator}:nfx:testnet:1:{id}");
+        let public = random_bytes();
+        let creator = hex(&public);
+        let a = |id: &str| format!("38504:{creator}:{NETWORK}:{id}");
         let video = |id: &str, title: &str, state: State, size: u64, held: u64| Video {
             a: a(id),
             title: title.into(),
@@ -106,8 +123,9 @@ impl Fake {
                 .map(String::from)
                 .to_vec(),
                 pinned: Vec::new(),
-                namespaces: vec!["nfx:testnet:1".into()],
+                namespaces: vec![NETWORK.into()],
             },
+            creator: npub::encode(&public),
             videos,
             rev: 1,
             page: LIST_PAGE,
@@ -132,7 +150,7 @@ impl Fake {
         self
     }
 
-    /// The same node answering `list` in pages of `page` videos.
+    /// The same node answering `list` and `lookup` in pages of `page` videos.
     pub fn paging(mut self, page: usize) -> Self {
         self.page = page.max(1);
         self
@@ -143,9 +161,21 @@ impl Fake {
         &self.videos
     }
 
+    /// The creator of the videos it started with, by npub.
+    pub fn creator(&self) -> &str {
+        &self.creator
+    }
+
     /// The same node without capability `cap`.
     pub fn without(mut self, cap: &str) -> Self {
         self.hello.caps.retain(|c| c != cap);
+        self
+    }
+
+    /// The same node started without a key: it says so, and offers its settings alone.
+    pub fn keyless(mut self) -> Self {
+        self.hello.node = None;
+        self.hello.caps.retain(|c| c == cap::SETTINGS);
         self
     }
 
@@ -221,16 +251,7 @@ impl Fake {
                 ..ListOk::default()
             }),
             Call::List(l) => {
-                // This fake's cursor is the index of the page's first video.
-                let start = match &l.cursor {
-                    None => 0,
-                    Some(c) => c
-                        .parse::<usize>()
-                        .ok()
-                        .filter(|&i| i <= self.videos.len())
-                        .ok_or_else(|| ErrorBody::about(ErrorCode::Invalid, "cursor"))?,
-                };
-                let end = start.saturating_add(self.page).min(self.videos.len());
+                let (start, end) = page_of(l.cursor.as_deref(), self.videos.len(), self.page)?;
                 json(&ListOk {
                     rev: self.rev,
                     unchanged: false,
@@ -280,7 +301,36 @@ impl Fake {
                 }
                 json(&SettingsSetOk { restarted: true })
             }
-            Call::Lookup(_) => json(&LookupOk::default()),
+            Call::Lookup(l) => {
+                let creator = npub::key(&l.npub)
+                    .ok_or_else(|| ErrorBody::about(ErrorCode::Invalid, "npub"))?;
+                if l.namespace.split(':').count() != 3 || !l.namespace.starts_with("nfx:") {
+                    return Err(ErrorBody::about(ErrorCode::Invalid, "namespace"));
+                }
+                let found: &[_] = if l.namespace == NETWORK {
+                    &PUBLISHED
+                } else {
+                    &[]
+                };
+                let size = self.page.min(LOOKUP_PAGE);
+                let (start, end) = page_of(l.cursor.as_deref(), found.len(), size)?;
+                json(&LookupOk {
+                    videos: found[start..end]
+                        .iter()
+                        .map(|(id, title, published_at)| {
+                            let a = format!("38504:{creator}:{NETWORK}:{id}");
+                            Found {
+                                held: self.video(&a).is_some(),
+                                a,
+                                title: (*title).to_owned(),
+                                published_at: *published_at,
+                            }
+                        })
+                        .collect(),
+                    next: (end < found.len()).then(|| end.to_string()),
+                    incomplete: false,
+                })
+            }
             Call::Add(v) => {
                 if !v.a.starts_with("38504:") || v.a.split(':').count() < 4 {
                     return Err(ErrorBody::about(ErrorCode::Invalid, "a"));
@@ -288,9 +338,12 @@ impl Fake {
                 if self.video(&v.a).is_some() {
                     return Err(ErrorBody::new(ErrorCode::Conflict));
                 }
+                let known = PUBLISHED
+                    .iter()
+                    .find(|(id, ..)| v.a.ends_with(&format!(":{NETWORK}:{id}")));
                 self.videos.push(Video {
                     a: v.a.clone(),
-                    title: String::new(),
+                    title: known.map_or_else(String::new, |(_, title, _)| (*title).to_owned()),
                     state: State::Resolving,
                     detail: None,
                     paused: false,
@@ -328,14 +381,12 @@ impl Fake {
                 keys: self.keys.iter().map(|(npub, _)| npub.clone()).collect(),
             }),
             Call::KeyCreate => {
-                // The protocol names no code for a key past the limit: the node will not
-                // make one, and keeps those it has.
                 if self.keys.len() >= MAX_KEYS {
-                    return Err(ErrorBody::new(ErrorCode::Denied));
+                    return Err(ErrorBody::new(ErrorCode::OverCap));
                 }
                 // A public key drawn afresh, and the npub that encodes it (NIP-19).
                 let public = random_bytes();
-                let npub = bech32("npub", &public);
+                let npub = npub::encode(&public);
                 self.keys.push((npub.clone(), hex(&public)));
                 json(&KeyCreateOk { npub })
             }
@@ -348,12 +399,33 @@ impl Fake {
                     return Err(ErrorBody::new(ErrorCode::Conflict));
                 }
                 let made = match self.keys.iter().find(|(npub, _)| *npub == p.key) {
+                    None => Err(ErrorBody::about(ErrorCode::NotFound, "key")),
+                    Some(_) if !p.package.starts_with('/') => {
+                        Err(ErrorBody::about(ErrorCode::Invalid, "package"))
+                    }
                     Some((_, creator)) => Ok(PublishOk {
-                        a: format!("38504:{creator}:nfx:testnet:1:published"),
+                        a: format!("38504:{creator}:{NETWORK}:published"),
                         relays: 1,
                     }),
-                    None => Err(ErrorBody::about(ErrorCode::NotFound, "key")),
                 };
+                if let Ok(ok) = &made {
+                    // Published again, it is kept at its new revision.
+                    self.videos.retain(|v| v.a != ok.a);
+                    self.videos.push(Video {
+                        a: ok.a.clone(),
+                        title: p.title.clone(),
+                        state: State::Seeding,
+                        detail: None,
+                        paused: false,
+                        reasons: vec![Reason::Published],
+                        size: 42 << 20,
+                        held: 42 << 20,
+                        received: 0,
+                        seeders: 0,
+                        added_at: 1_797_900_000,
+                    });
+                    self.rev += 1;
+                }
                 let outcome = match &made {
                     Ok(ok) => PublishStatusOk {
                         running: false,
@@ -411,6 +483,20 @@ impl Fake {
     }
 }
 
+/// The page `cursor` names of `all` items in pages of `size`: where it starts and ends. This
+/// fake's cursor is the index of the page's first item.
+fn page_of(cursor: Option<&str>, all: usize, size: usize) -> Result<(usize, usize), ErrorBody> {
+    let start = match cursor {
+        None => 0,
+        Some(c) => c
+            .parse::<usize>()
+            .ok()
+            .filter(|&i| i <= all)
+            .ok_or_else(|| ErrorBody::about(ErrorCode::Invalid, "cursor"))?,
+    };
+    Ok((start, start.saturating_add(size).min(all)))
+}
+
 /// 32 bytes drawn from the standard library's per-process random hash keys: enough for a
 /// demonstration key that is never used to sign, and a different one each time.
 fn random_bytes() -> [u8; 32] {
@@ -425,75 +511,6 @@ fn random_bytes() -> [u8; 32] {
 
 fn random_hex() -> String {
     hex(&random_bytes())
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// The bech32 alphabet (BIP-173).
-const BECH32: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
-
-/// `data` in bech32 under the prefix `hrp`, as NIP-19 writes a key: `npub1…`. The bytes
-/// are regrouped into 5-bit values, the last padded with zero bits, and six checksum
-/// values follow (BIP-173).
-fn bech32(hrp: &str, data: &[u8]) -> String {
-    let mut values = Vec::with_capacity(data.len() * 8 / 5 + 1);
-    let (mut acc, mut bits) = (0u32, 0u32);
-    for &b in data {
-        acc = ((acc << 8) | u32::from(b)) & 0xfff;
-        bits += 8;
-        while bits >= 5 {
-            bits -= 5;
-            values.push(((acc >> bits) & 31) as u8);
-        }
-    }
-    if bits > 0 {
-        values.push(((acc << (5 - bits)) & 31) as u8);
-    }
-    let mut summed = hrp_values(hrp);
-    summed.extend(&values);
-    summed.extend([0; 6]);
-    let sum = polymod(&summed) ^ 1;
-    let check = (0..6).map(|i| ((sum >> (5 * (5 - i))) & 31) as u8);
-    let mut out = format!("{hrp}1");
-    out.extend(
-        values
-            .into_iter()
-            .chain(check)
-            .map(|v| BECH32[usize::from(v)] as char),
-    );
-    out
-}
-
-/// The prefix as the checksum covers it: each byte's high bits, a zero, then its low bits.
-fn hrp_values(hrp: &str) -> Vec<u8> {
-    let mut v: Vec<u8> = hrp.bytes().map(|b| b >> 5).collect();
-    v.push(0);
-    v.extend(hrp.bytes().map(|b| b & 31));
-    v
-}
-
-/// The bech32 checksum function over 5-bit values (BIP-173).
-fn polymod(values: &[u8]) -> u32 {
-    const GEN: [u32; 5] = [
-        0x3b6a_57b2,
-        0x2650_8e6d,
-        0x1ea1_19fa,
-        0x3d42_33dd,
-        0x2a14_62b3,
-    ];
-    let mut chk = 1u32;
-    for &v in values {
-        let top = chk >> 25;
-        chk = ((chk & 0x01ff_ffff) << 5) ^ u32::from(v);
-        for (i, g) in GEN.iter().enumerate() {
-            if (top >> i) & 1 == 1 {
-                chk ^= g;
-            }
-        }
-    }
-    chk
 }
 
 fn json<T: Serialize>(v: &T) -> Result<Value, ErrorBody> {
@@ -593,34 +610,6 @@ mod tests {
         assert_ne!(creator(&a1), creator(&f.videos()[0].a));
     }
 
-    /// The 32 bytes an npub encodes, once its prefix and checksum are checked.
-    fn npub_bytes(npub: &str) -> Vec<u8> {
-        let (hrp, data) = npub.rsplit_once('1').unwrap();
-        assert_eq!(hrp, "npub");
-        let values: Vec<u8> = data
-            .bytes()
-            .map(|c| BECH32.iter().position(|&x| x == c).unwrap() as u8)
-            .collect();
-        let mut summed = hrp_values(hrp);
-        summed.extend(&values);
-        assert_eq!(polymod(&summed), 1, "{npub}: bad checksum");
-        let (mut out, mut acc, mut bits) = (Vec::new(), 0u32, 0u32);
-        for &v in &values[..values.len() - 6] {
-            acc = ((acc << 5) | u32::from(v)) & 0xfff;
-            bits += 5;
-            if bits >= 8 {
-                bits -= 8;
-                out.push((acc >> bits) as u8);
-            }
-        }
-        // What is left over is padding, all zero.
-        assert!(
-            bits < 5 && (acc & ((1 << bits) - 1)) == 0,
-            "{npub}: bad padding"
-        );
-        out
-    }
-
     fn create(f: &mut Fake) -> Result<String, ErrorBody> {
         let made: KeyCreateOk = serde_json::from_value(f.answer(&Call::KeyCreate)?).unwrap();
         Ok(made.npub)
@@ -640,28 +629,18 @@ mod tests {
 
     #[test]
     fn a_demo_key_is_an_npub_of_the_creator_its_publishes_are_signed_as() {
-        // The encoder against known keys: NIP-19's example, and 32 bytes of 0xab.
-        let known = "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d";
-        let bytes: Vec<u8> = (0..32)
-            .map(|i| u8::from_str_radix(&known[2 * i..2 * i + 2], 16).unwrap())
-            .collect();
-        assert_eq!(
-            bech32("npub", &bytes),
-            "npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6"
-        );
-        assert_eq!(
-            bech32("npub", &[0xab; 32]),
-            "npub14w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w46h2at4w4scf6zts"
-        );
-        assert_eq!(npub_bytes(&bech32("npub", &bytes)), bytes);
-
         let mut f = Fake::new();
         let npub = create(&mut f).unwrap();
         assert_eq!(npub.len(), proto::limit::NPUB);
         let made: PublishOk =
             serde_json::from_value(f.answer(&publish(&npub, '0')).unwrap()).unwrap();
         // The npub decodes to the very key the address names as its creator.
-        assert_eq!(hex(&npub_bytes(&npub)), creator(&made.a));
+        assert_eq!(npub::key(&npub).as_deref(), Some(creator(&made.a)));
+        // And the one it says its first videos are by, to theirs.
+        assert_eq!(
+            npub::key(f.creator()).as_deref(),
+            Some(creator(&f.videos()[0].a))
+        );
     }
 
     #[test]
@@ -669,7 +648,7 @@ mod tests {
         let mut f = Fake::new();
         let made: Vec<String> = (0..MAX_KEYS).map(|_| create(&mut f).unwrap()).collect();
         let e = create(&mut f).unwrap_err();
-        assert_eq!(e.code, ErrorCode::Denied);
+        assert_eq!(e.code, ErrorCode::OverCap);
         let held: KeysOk = serde_json::from_value(f.answer(&Call::Keys).unwrap()).unwrap();
         assert_eq!(held.keys, made);
         // Each its own: a publish under the last is signed by the last.
@@ -679,7 +658,81 @@ mod tests {
         assert_eq!(unique.len(), MAX_KEYS);
         let last = made.last().unwrap();
         let a: PublishOk = serde_json::from_value(f.answer(&publish(last, '0')).unwrap()).unwrap();
-        assert_eq!(hex(&npub_bytes(last)), creator(&a.a));
+        assert_eq!(npub::key(last).as_deref(), Some(creator(&a.a)));
+    }
+
+    #[test]
+    fn a_lookup_finds_the_creator_s_videos_a_page_at_a_time() {
+        let mut f = Fake::new().paging(3);
+        let ask = |f: &mut Fake, npub: &str, namespace: &str, cursor: Option<&str>| {
+            f.answer(&Call::Lookup(proto::Lookup {
+                npub: npub.into(),
+                namespace: namespace.into(),
+                cursor: cursor.map(Into::into),
+            }))
+            .map(|v| serde_json::from_value::<LookupOk>(v).unwrap())
+        };
+        let npub = f.creator().to_owned();
+        let first = ask(&mut f, &npub, NETWORK, None).unwrap();
+        assert_eq!((first.videos.len(), first.next.as_deref()), (3, Some("3")));
+        let last = ask(&mut f, &npub, NETWORK, first.next.as_deref()).unwrap();
+        assert_eq!((last.videos.len(), last.next), (1, None));
+        // Newest first, and the one of them it holds says so.
+        let all: Vec<&Found> = first.videos.iter().chain(&last.videos).collect();
+        assert!(
+            all.windows(2)
+                .all(|p| p[0].published_at > p[1].published_at)
+        );
+        let held: Vec<&str> = all
+            .iter()
+            .filter(|v| v.held)
+            .map(|v| v.title.as_str())
+            .collect();
+        assert_eq!(held, ["Salt Flats at Dusk"]);
+        // Another creator's are that creator's, and none of them held.
+        let other = npub::encode(&[0xab; 32]);
+        let theirs = ask(&mut f, &other, NETWORK, None).unwrap();
+        assert!(
+            theirs
+                .videos
+                .iter()
+                .all(|v| !v.held && creator(&v.a) == "ab".repeat(32))
+        );
+        assert!(
+            ask(&mut f, &npub, "nfx:mainnet:1", None)
+                .unwrap()
+                .videos
+                .is_empty()
+        );
+        for (npub, namespace, field) in [
+            // Its form is an npub's, its checksum is not.
+            (
+                npub.replace("npub1", "npub1q")[..63].to_owned(),
+                NETWORK,
+                "npub",
+            ),
+            (npub.clone(), "testnet", "namespace"),
+        ] {
+            let e = ask(&mut f, &npub, namespace, None).unwrap_err();
+            assert_eq!(
+                (e.code, e.field.as_deref()),
+                (ErrorCode::Invalid, Some(field))
+            );
+        }
+    }
+
+    #[test]
+    fn a_published_video_is_in_the_library_once_however_often_it_is_published() {
+        let mut f = Fake::new();
+        let npub = create(&mut f).unwrap();
+        let before = f.videos().len();
+        for attempt in ['0', '1'] {
+            let made: PublishOk =
+                serde_json::from_value(f.answer(&publish(&npub, attempt)).unwrap()).unwrap();
+            let v = f.video(&made.a).unwrap();
+            assert_eq!(v.reasons, [Reason::Published]);
+            assert_eq!(f.videos().len(), before + 1);
+        }
     }
 
     #[test]
@@ -723,7 +776,7 @@ mod tests {
         assert!(!done.running);
         assert_eq!((done.a, done.relays), (Some(made.a), Some(1)));
         // A refused publish is kept as its error; one never made is not found.
-        let stranger = bech32("npub", &[0xab; 32]);
+        let stranger = npub::encode(&[0xab; 32]);
         f.answer(&publish(&stranger, '1')).unwrap_err();
         let refused = status(&mut f, '1').unwrap();
         assert_eq!(

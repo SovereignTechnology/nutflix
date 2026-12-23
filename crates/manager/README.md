@@ -1,6 +1,7 @@
 # nutflix-manager
 
-A small window onto a `nutflixd`: what it holds, what it downloads and seeds, and its options.
+A small window onto a `nutflixd`: what it holds, what it downloads and seeds, what a creator
+has published, publishing a package of your own, and the node's options.
 It talks to the node over the node's private control socket (`docs/nfx/control.md`,
 ADR 0113) and nothing else.
 
@@ -47,6 +48,49 @@ nutflix-manager --demo         a node in memory, to look at the window
   ```
   The window refuses a socket whose directory is open to group or others, or not yours.
 
+A node started elsewhere has what its command line gave it, which the window cannot change:
+
+- **Seeding off** stops the node's library, and until it is on again the node adds, resumes
+  and publishes nothing. Videos named on its command line are seeded (`--seed`, `--fetch`) or
+  served (`--pull`) either way. The node does not tell the window whether there are any, so
+  the window says it of every node it did not start.
+- A node started **without `--key`** offers its options alone: no library, no publishing.
+
+## Finding a creator's videos
+
+The Library's **Add** field takes a video's address or a creator's npub. An npub is looked up
+on one network (the one most of the node's videos were on when the window connected, unless
+you type another): tick the videos you want, and the node is asked for them one at a time,
+since it looks for a seeder of each for up to a minute. The node's relays see which creator
+you ask about.
+
+The rest wait in the window and are asked for only while it is open. They wait longer while
+the node is not connected, is stopping, has seeding off or can reach none of its relays. When
+another node answers at the socket, they are dropped.
+
+A key in hex is not taken, because a secret key looks the same. Nothing that holds an `nsec`
+is sent, from any field of the window. Once the button beside it is pressed, the field with
+the key is emptied (in Options it shows what the node has again), and undo does not bring the
+key back.
+
+## Publishing
+
+**Publish** puts a package on the node's relays under one of the node's creator keys:
+
+- The package is a folder `nutflix-package` made, **on the node's machine**, that belongs to
+  the node's user and that nobody else can write to. The window sends its path, never a file.
+- The keys are the node's: files in `creator-keys` in its state directory. The window can ask
+  it to make one, and never sees, exports or deletes one. Back that folder up.
+- What goes out is public for good, so the window shows it once more and asks. It points out
+  64 hex digits in the title, description or tags: they may be a file's hash, or a secret key.
+- The node copies and checks the whole package before it publishes, which can take minutes.
+  The window goes on meanwhile, over a second connection, and asks the node how it went.
+- **Close the window only once it says that you can.** Until then the request may still wait
+  in it, behind a video being added. After that the node goes on without the window.
+- A node takes 4 connections at once, and a publish the window left to it holds one until it
+  is done.
+- Withdrawing a video is not in the window: `nutflixd delete` on a terminal.
+
 ## Build and check
 
 Its own Cargo workspace and lock, apart from `crates/`:
@@ -54,6 +98,8 @@ Its own Cargo workspace and lock, apart from `crates/`:
 ```
 cargo build --release --manifest-path crates/manager/Cargo.toml
 crates/manager/check.sh          # fmt, clippy (also with a11y), tests, cargo-deny; in Kata
+crates/manager/e2e.sh            # the window over real nodes, headless: publish, look up,
+                                 # download, remove; needs ffmpeg, in Kata too
 ```
 
 `--features a11y` builds in screen-reader support (AccessKit). It is off by default: it
@@ -62,5 +108,5 @@ adds about 60 crates and a D-Bus connection (zbus), whose split-off crates carry
 
 ## Not yet
 
-Looking up a creator and publishing (the next change), the tray icon (`nutflix-tray`), the
-Landlock sandbox, bytes sent per video, and the wallet (after M2.1).
+The tray icon (`nutflix-tray`), the Landlock sandbox, bytes sent per video, and the wallet
+(after M2.1).

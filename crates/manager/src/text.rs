@@ -62,6 +62,48 @@ pub fn short(id: &str, n: usize) -> String {
     id.chars().take(n).collect()
 }
 
+/// `s`, clean already, short enough for a line: its first `head` characters, `…`, and its last
+/// `tail`. A key or an address is told apart by its two ends.
+pub fn ends(s: &str, head: usize, tail: usize) -> String {
+    let n = s.chars().count();
+    if n <= head + tail + 1 {
+        return s.to_owned();
+    }
+    let first: String = s.chars().take(head).collect();
+    let last: String = s.chars().skip(n - tail).collect();
+    format!("{first}…{last}")
+}
+
+/// `n` of something, for people: `1 relay`, `3 relays`.
+pub fn count(n: usize, one: &str) -> String {
+    format!("{n} {one}{}", if n == 1 { "" } else { "s" })
+}
+
+/// The day (UTC) a Unix time falls on, as `2026-12-23`. `None` for 0, which is what a node
+/// sends when it does not know, and for a time past the year 9999.
+pub fn day(unix: u64) -> Option<String> {
+    /// The first second of the year 10000.
+    const END: u64 = 253_402_300_800;
+    if unix == 0 || unix >= END {
+        return None;
+    }
+    // Counted in years that begin on 1 March, so a leap day is the last day of one: days
+    // since 0000-03-01, then the 400-year era, the year of it, and the day of that year.
+    let days = unix / 86_400 + 719_468;
+    let (era, of_era) = (days / 146_097, days % 146_097);
+    let year = (of_era - of_era / 1_460 + of_era / 36_524 - of_era / 146_096) / 365;
+    let of_year = of_era - (365 * year + year / 4 - year / 100);
+    let from_march = (5 * of_year + 2) / 153;
+    let day = of_year - (153 * from_march + 2) / 5 + 1;
+    let month = if from_march < 10 {
+        from_march + 3
+    } else {
+        from_march - 9
+    };
+    let year = year + era * 400 + u64::from(month <= 2);
+    Some(format!("{year:04}-{month:02}-{day:02}"))
+}
+
 /// A byte count for people: `0 B`, `512 B`, `1.5 KiB`, `12.0 GiB`.
 pub fn bytes(n: u64) -> String {
     const UNITS: [&str; 6] = ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
@@ -151,5 +193,40 @@ mod tests {
         assert_eq!(bytes(1536), "1.5 KiB");
         assert_eq!(bytes(12 << 30), "12.0 GiB");
         assert_eq!(bytes(u64::MAX), "16.0 EiB");
+    }
+
+    #[test]
+    fn a_long_key_shows_its_two_ends() {
+        assert_eq!(ends("npub1abcdefghij", 6, 3), "npub1a…hij");
+        assert_eq!(ends("short", 3, 2), "short");
+        assert_eq!(ends("", 3, 2), "");
+        assert_eq!(
+            (count(1, "relay"), count(3, "relay"), count(0, "relay")),
+            ("1 relay".into(), "3 relays".into(), "0 relays".into())
+        );
+    }
+
+    #[test]
+    fn a_time_is_shown_as_its_day_and_an_absurd_one_not_at_all() {
+        for (unix, shown) in [
+            (1, "1970-01-01"),
+            (86_399, "1970-01-01"),
+            (86_400, "1970-01-02"),
+            // Around a leap day, in a year divisible by 400 and in one divisible by 4.
+            (951_782_400, "2000-02-29"),
+            (951_868_800, "2000-03-01"),
+            (1_709_164_800, "2024-02-29"),
+            (1_735_603_200, "2024-12-31"),
+            (1_795_700_000, "2026-11-26"),
+            // 2100 is no leap year.
+            (4_107_456_000, "2100-02-28"),
+            (4_107_542_400, "2100-03-01"),
+            (253_402_300_799, "9999-12-31"),
+        ] {
+            assert_eq!(day(unix).as_deref(), Some(shown), "{unix}");
+        }
+        assert_eq!(day(0), None);
+        assert_eq!(day(253_402_300_800), None);
+        assert_eq!(day(u64::MAX), None);
     }
 }

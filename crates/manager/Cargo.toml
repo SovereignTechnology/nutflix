@@ -15,7 +15,7 @@ license = "AGPL-3.0-or-later"
 [dependencies]
 # No wgpu, links, persistence, system or default fonts, and no accesskit unless `a11y`.
 eframe = { version = "=0.37.0", default-features = false, features = ["glow", "wayland", "x11", "clipboard"] }
-rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "net", "process", "thread"] }
+rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "net", "process", "rand", "thread"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0.151"
 
