@@ -21,6 +21,7 @@ pub use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::{PemObject, SectionKind};
 
 use crate::relay_class::RelayClass;
+use crate::sent::SentLog;
 use crate::transfers::TransferLog;
 use crate::{GOSSIP_ALPN, NodeError, Result};
 
@@ -282,6 +283,8 @@ pub struct Node {
     public_only: bool,
     /// Where fetched bytes came from, per video and seeder (nfx #99).
     transfers: Arc<TransferLog>,
+    /// What went out over iroh, per video seeded.
+    sent: Arc<SentLog>,
 }
 
 impl Node {
@@ -354,8 +357,9 @@ impl Node {
             }
         };
         let gossip = Gossip::builder().alpn(GOSSIP_ALPN).spawn(endpoint.clone());
-        let mut router =
-            Router::builder(endpoint).accept(iroh_blobs::ALPN, BlobsProtocol::new(&blobs, None));
+        let sent = Arc::<SentLog>::default();
+        let serving = BlobsProtocol::new(&blobs, Some(sent.events()));
+        let mut router = Router::builder(endpoint).accept(iroh_blobs::ALPN, serving);
         // A relay-only node never gossips (see `join_swarm`), so it does not accept it either.
         if !cfg.relay_only {
             router = router.accept(GOSSIP_ALPN, gossip.clone());
@@ -371,6 +375,7 @@ impl Node {
             external: cfg.external_addrs,
             public_only: cfg.public_addrs_only,
             transfers: Arc::default(),
+            sent,
         })
     }
 
@@ -378,6 +383,11 @@ impl Node {
     /// "stats for nerds" shows (nfx #99). Read on request only.
     pub fn transfers(&self) -> &TransferLog {
         &self.transfers
+    }
+
+    /// How many bytes this node sent of each video it seeds, over iroh.
+    pub fn sent(&self) -> &SentLog {
+        &self.sent
     }
 
     /// Dial `addr` for `alpn`, within [`CONNECT_TIMEOUT`], from the endpoint fetches dial

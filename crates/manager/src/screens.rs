@@ -191,6 +191,25 @@ pub fn lacks(app: &App, without: &str, other: &str) -> RichText {
     .weak()
 }
 
+/// The library's columns, and what is said of the ones that need it.
+const COLUMNS: [(&str, &str); 8] = [
+    ("Title", ""),
+    ("Size", ""),
+    ("Held", ""),
+    ("State", ""),
+    (
+        "Received",
+        "What the node fetched from others since it started.",
+    ),
+    (
+        "Sent",
+        "What the node sent to other nodes since it started. What browsers fetched from it is \
+         not counted.",
+    ),
+    ("Seeders", "Others that seed it, as far as the node knows."),
+    ("", ""),
+];
+
 pub fn library(app: &mut App, ui: &mut egui::Ui) {
     let can = app.state.offers(cap::LIBRARY);
     if app.state.up() && !can {
@@ -255,19 +274,22 @@ pub fn library(app: &mut App, ui: &mut egui::Ui) {
         return;
     }
     let seeding_off = app.state.seeding_off();
-    // The titles get all the width the other columns leave (720 points), and some in a small
+    // The titles get all the width the other columns leave (810 points), and some in a small
     // window too, where the table is then moved sideways to reach its end.
-    let titles = (ui.available_width() - 720.0).max(160.0);
+    let titles = (ui.available_width() - 810.0).max(160.0);
     let table = Grid::new("library")
-        .num_columns(7)
+        .num_columns(8)
         .striped(true)
         .spacing([16.0, 6.0]);
     egui::ScrollArea::horizontal()
         .id_salt("library")
         .show(ui, |ui| {
             table.show(ui, |ui| {
-                for h in ["Title", "Size", "Held", "State", "Received", "Seeders", ""] {
-                    ui.label(RichText::new(h).strong());
+                for (h, about) in COLUMNS {
+                    let label = ui.label(RichText::new(h).strong());
+                    if !about.is_empty() {
+                        label.on_hover_text(about);
+                    }
                 }
                 ui.end_row();
                 for r in &rows {
@@ -296,6 +318,7 @@ pub fn library(app: &mut App, ui: &mut egui::Ui) {
                         state.on_hover_text(d);
                     }
                     ui.label(text::bytes(r.received));
+                    ui.label(r.sent.map_or_else(|| "–".into(), text::bytes));
                     ui.label(r.seeders.to_string());
                     ui.horizontal(|ui| {
                         let busy = app.state.busy(&r.a);

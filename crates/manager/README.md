@@ -108,5 +108,4 @@ adds about 60 crates and a D-Bus connection (zbus), whose split-off crates carry
 
 ## Not yet
 
-The tray icon (`nutflix-tray`), the Landlock sandbox, bytes sent per video, and the wallet
-(after M2.1).
+The tray icon (`nutflix-tray`), the Landlock sandbox, and the wallet (after M2.1).

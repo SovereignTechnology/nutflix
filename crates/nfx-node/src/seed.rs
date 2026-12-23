@@ -100,6 +100,8 @@ impl Node {
                 .await?,
         );
 
+        let mut blobs: Vec<Hash> = meta_members_held.iter().map(TempTag::hash).collect();
+        blobs.push(meta.hash());
         let mut renditions = BTreeMap::new();
         for r in &list.renditions {
             if only.is_some_and(|ids| !ids.contains(&r.id)) {
@@ -116,8 +118,12 @@ impl Node {
                 held.push(self.import(store, sha).await?);
             }
             let name = format!("{}r/{}", tag_prefix(root), r.id);
-            renditions.insert(r.id.clone(), self.ticket(self.add_seq(&held, &name).await?));
+            let ticket = self.ticket(self.add_seq(&held, &name).await?);
+            blobs.extend(held.iter().map(TempTag::hash));
+            blobs.push(ticket.hash());
+            renditions.insert(r.id.clone(), ticket);
         }
+        self.sent().seeded(root, &blobs);
         let chunks = if renditions.len() == list.renditions.len() {
             Chunks::All
         } else {
@@ -180,6 +186,7 @@ impl Node {
         if !is_sha256_name(root) {
             return Err(NodeError::Collection(format!("not a root: {root:?}")));
         }
+        self.sent().unseeded(root);
         self.blobs()
             .tags()
             .delete_prefix(tag_prefix(root))

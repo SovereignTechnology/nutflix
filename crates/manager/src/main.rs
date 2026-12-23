@@ -38,7 +38,7 @@ fn main() -> ExitCode {
             .with_app_id("nutflix-manager")
             // Drawn by the window itself: winit's Wayland frame would run `dbus-send`.
             .with_decorations(false)
-            .with_inner_size([980.0, 640.0])
+            .with_inner_size(nutflix_manager::app::SIZE)
             .with_min_inner_size([640.0, 400.0]),
         ..Default::default()
     };

@@ -140,6 +140,9 @@ pub struct StartForm {
     pub launched: Option<node::Launched>,
 }
 
+/// How large the window opens, in points: the library's table fits.
+pub const SIZE: [f32; 2] = [1070.0, 640.0];
+
 pub struct App {
     pub target: Target,
     pub state: State,

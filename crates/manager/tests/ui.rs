@@ -61,10 +61,11 @@ fn harness(app: App) -> Harness<'static, App> {
 #[test]
 fn titles_and_notices_fit_the_window_as_it_opens() {
     let (mut app, _) = connected(Fake::new(), Tab::Library);
+    let [width, height] = nutflix_manager::app::SIZE;
     let long = "The node cannot do that now. ".repeat(12);
     app.state.notice(long.trim_end(), true);
     let mut h = Harness::builder()
-        .with_size(egui::vec2(980.0, 640.0))
+        .with_size(egui::vec2(width, height))
         .with_context_setup(nutflix_manager::theme::install)
         .build_ui_state(|ui, app: &mut App| app.draw(ui), app);
     h.run();
@@ -72,11 +73,11 @@ fn titles_and_notices_fit_the_window_as_it_opens() {
     let title = h.get_by_label("A video nobody seeds").rect();
     assert!(title.height() < 1.5 * line, "{title:?}");
     for button in h.get_all_by_label("Copy address") {
-        assert!(button.rect().right() <= 980.0, "{:?}", button.rect());
+        assert!(button.rect().right() <= width, "{:?}", button.rect());
     }
     let notice = h.get_by_label(long.trim_end()).rect();
     assert!(
-        notice.right() <= 980.0 && notice.height() < 1.5 * line,
+        notice.right() <= width && notice.height() < 1.5 * line,
         "{notice:?}"
     );
 }
@@ -179,6 +180,7 @@ fn a_huge_hostile_title_is_cut_to_one_short_line() {
         size: 100,
         held: 1_000_000,
         received: 0,
+        sent: None,
         seeders: 1,
         added_at: 0,
     };

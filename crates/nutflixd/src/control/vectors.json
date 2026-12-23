@@ -419,6 +419,7 @@
               "size": 0,
               "held": 0,
               "received": 0,
+              "sent": 0,
               "seeders": 0,
               "added_at": 1795800100
             },
@@ -433,6 +434,7 @@
               "size": 276134947,
               "held": 276134947,
               "received": 276134947,
+              "sent": 828404841,
               "seeders": 3,
               "added_at": 1795800000
             }

@@ -4063,6 +4063,16 @@ async fn an_added_video_is_fetched_seeded_paused_resumed_and_removed() {
         (size, size, u64::MAX)
     );
     let fetched = received(&viewer, &root);
+    // All of it was sent by the seeder, which counts it a moment later.
+    let sent = || net.seeder.node().sent().bytes(&root);
+    tokio::time::timeout(WAIT, async {
+        while sent() < fetched {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("counted");
+    assert_eq!(v.sent, 0, "nobody asked the viewer");
 
     library.pause(&viewer, &a).await.unwrap();
     assert!(

@@ -47,6 +47,8 @@ pub struct Row {
     pub size: u64,
     pub held: u64,
     pub received: u64,
+    /// `None` from a node that does not count it.
+    pub sent: Option<u64>,
     pub seeders: u32,
 }
 
@@ -70,6 +72,7 @@ impl Row {
                 v.held
             },
             received: v.received,
+            sent: v.sent,
             seeders: v.seeders,
             a: v.a,
         }

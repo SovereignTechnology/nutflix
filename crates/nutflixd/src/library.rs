@@ -220,6 +220,8 @@ pub struct Listed {
     pub held: u64,
     /// Bytes this node fetched of it from peers since it started.
     pub received: u64,
+    /// Bytes this node sent of it to other nodes since it started ([`nfx_node::sent`]).
+    pub sent: u64,
     /// Seeders the node knows for it, itself not counted.
     pub seeders: usize,
     /// When it was added (or first kept), in Unix seconds.
@@ -1648,6 +1650,7 @@ impl Library {
                 size: 0,
                 held: 0,
                 received: 0,
+                sent: 0,
                 seeders: 0,
                 added_at: 0,
             },
@@ -1688,6 +1691,7 @@ impl Library {
                 .iter()
                 .map(|p| p.bytes)
                 .fold(0, u64::saturating_add),
+            sent: daemon.node().sent().bytes(&v.root),
             seeders: daemon.sources(&v.a).len(),
             added_at: v.kept_at,
         }

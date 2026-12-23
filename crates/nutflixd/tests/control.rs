@@ -294,6 +294,7 @@ async fn a_library_is_read_and_changed_over_the_socket() {
     assert_eq!(v.title, manifest.title);
     assert_eq!(v.reasons, [proto::Reason::Downloaded]);
     assert!(v.held > 0 && v.held == v.size && v.received > 0, "{v:?}");
+    assert_eq!(v.sent, Some(0), "counted, and nobody asked");
     // Once nothing changes, a list held is unchanged.
     let held = c.list().await;
     let again: ListOk = c
