@@ -35,18 +35,28 @@ until_true() {
     done
 }
 
+# The window keeps other programs out of its memory, where the names in its calls are. strace
+# may read them all the same in a user namespace of its own; without one it writes numbers.
+own_space=()
+if unshare --user --map-root-user true 2>/dev/null; then
+    own_space=(unshare --user --map-root-user)
+else
+    echo "window: no user namespaces here: the names in its calls are not seen"
+fi
+
 # The window NAME with its options, its calls written down.
 window() {
     local name=$1
     shift
-    strace -f -qq --signal=none -s 200 -o "$work/$name.calls" \
+    "${own_space[@]}" strace -f -qq --signal=none -s 200 -o "$work/$name.calls" \
         -e trace=landlock_restrict_self,seccomp,execve,socket,connect,openat "$bin" "$@" >"$work/$name.said" 2>&1 &
     window=$!
     started+=("$window")
 }
 
 confined() { grep -q 'landlock_restrict_self(.*= 0$' "$work/$1.calls" && grep -q 'seccomp(.*= 0$' "$work/$1.calls"; }
-again() { grep -q 'execve("/proc/self/exe"' "$work/$1.calls"; }
+# The program strace started has started one in its own place.
+again() { awk 'NR == 1 { me = $1 } $1 == me && /execve(\(| resumed>).*= 0$/ { n++ } END { exit !(n > 1) }' "$work/$1.calls"; }
 # More than the few colours of an empty screen.
 drawn() { [ "$(import -display :77 -window root png:- 2>/dev/null | identify -format %k - 2>/dev/null || echo 0)" -gt 20 ]; }
 committed() { grep -q 'wl_surface.*\.commit()' "$work/$1.said"; }
@@ -56,12 +66,18 @@ shot() { [ -z "${WINDOW_SHOTS:-}" ] || import -display :77 -window root "$WINDOW
 # thread's call came in between of is written on two lines, the first without its outcome.
 right_order() { # NAME DISPLAY'S-SOCKET
     awk -v socket="$2" '
-        /execve\("\/proc\/self\/exe"/ { confined = paths = calls = shown = 0; wrong = "" }
+        /execve(\(| resumed>).*= 0$/ {
+            if (confined) wrong = wrong "\nstarted after: " $0
+            else { paths = calls = shown = 0; wrong = "" }
+        }
         /landlock_restrict_self\(.*= 0$/ { paths = 1 }
         /seccomp\(.*= 0$/ { calls = 1 }
         { confined = paths && calls }
-        /connect\(/ && index($0, socket) { if (!confined) wrong = wrong "\nconnected before: " $0; if (/= 0$|unfinished/) shown = 1 }
-        confined && /execve\(/ && !/= -1 / { wrong = wrong "\nstarted after: " $0 }
+        /connect\(/ {
+            named = index($0, socket)
+            if (named && !confined) wrong = wrong "\nconnected before: " $0
+            if ((named || confined && /connect\([0-9]+, 0x/) && /= 0$|unfinished/) shown = 1
+        }
         END {
             if (!confined) wrong = wrong "\nnever confined"
             if (!shown) wrong = wrong "\nnever connected"
