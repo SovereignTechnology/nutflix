@@ -1486,6 +1486,8 @@ fn the_last_question_shows_all_that_goes_out_and_its_buttons_stay_in_sight() {
         .collect();
     form.tags = tags.join(",");
     h.run();
+    let button = h.get_by_label("Publish…").rect();
+    assert!(button.bottom() < 760.0, "{button:?}");
     click(&mut h, "Publish…");
     h.get_by_label(&form_title(&h));
     h.get_by_label_contains("Description (9999 characters): w w");
