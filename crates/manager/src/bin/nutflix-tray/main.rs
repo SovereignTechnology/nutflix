@@ -95,6 +95,8 @@ fn run() -> Result<(), String> {
                 Err(ksni::Error::Watcher(zbus::fdo::Error::NoReply(_))) if !tray_seen => {
                     tray_seen = true;
                 }
+                // The bus went just then, and the session with it.
+                Err(ksni::Error::Dbus(zbus::Error::InputOutput(_))) => return Ok(()),
                 Err(e) => return Err(format!("this desktop shows no tray icon: {e}")),
             }
         }
