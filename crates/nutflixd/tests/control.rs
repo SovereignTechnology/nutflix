@@ -5,6 +5,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
+#[path = "common/ports.rs"]
+mod ports;
 
 use std::net::Ipv4Addr;
 use std::os::unix::fs::PermissionsExt as _;
@@ -644,7 +646,7 @@ async fn settings_the_node_would_not_start_on_are_undone() {
             keys: Some(Keys::generate()),
             store: dir.join("store"),
             state: Some(state.clone()),
-            embed_relay: Some(free_tcp()),
+            embed_relay: Some(free_addr()),
             no_portmapper: true,
             ..fixed.config()
         },
@@ -761,19 +763,9 @@ async fn settings_the_node_would_not_start_on_are_undone() {
     served.shutdown().await.unwrap();
 }
 
-/// An address no one holds now: bound to port 0 and let go of.
-fn free_tcp() -> std::net::SocketAddr {
-    std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-}
-
-fn free_udp() -> std::net::SocketAddr {
-    std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
+/// An address on loopback no one holds now, and no other test gets ([`ports::free_port`]).
+fn free_addr() -> std::net::SocketAddr {
+    (Ipv4Addr::LOCALHOST, ports::free_port()).into()
 }
 
 /// Fixed addresses for every socket of a node that has one (but the mesh, which needs a
@@ -789,11 +781,11 @@ struct Fixed {
 impl Fixed {
     fn pick() -> Self {
         Self {
-            iroh: free_udp(),
-            tracker: free_tcp(),
-            bridge: free_udp(),
-            stun: free_udp(),
-            origin: free_tcp(),
+            iroh: free_addr(),
+            tracker: free_addr(),
+            bridge: free_addr(),
+            stun: free_addr(),
+            origin: free_addr(),
         }
     }
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# The manager's gate, until it has a CI job of its own: formatting, lints, tests, and the
-# dependency policy for the default build and for the `a11y` feature. Run it in a Kata VM
+# The manager's gate, which .github/workflows/manager.yml runs: formatting, lints, tests, and
+# the dependency policy for the default build and for the `a11y` feature. Run it in a Kata VM
 # (kata-run), not on a laptop: the tests open sockets and draw the window headless.
 #
 #   crates/manager/check.sh            everything

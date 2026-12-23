@@ -11,7 +11,9 @@ use std::fs::{File, OpenOptions};
 use std::hash::{BuildHasher as _, Hasher as _};
 use std::io::Write as _;
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::{
+    DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
+};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -199,6 +201,12 @@ fn fresh_name(dir: &Path, name: &str) -> PathBuf {
     ))
 }
 
+/// Set the open file's mode to 0600. The mode a file is made with is filtered by the umask (0400
+/// leaves 0200, which its owner cannot read); set on the open file, it holds whatever the umask.
+fn owner_only(f: &File) -> std::io::Result<()> {
+    f.set_permissions(std::fs::Permissions::from_mode(0o600))
+}
+
 /// A new file of mode 0600 at a [`fresh_name`], opened for writing.
 fn fresh_file(dir: &Path, name: &str) -> Result<(PathBuf, File), String> {
     let mut last = None;
@@ -211,7 +219,13 @@ fn fresh_file(dir: &Path, name: &str) -> Result<(PathBuf, File), String> {
             .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
             .open(&tmp)
         {
-            Ok(f) => return Ok((tmp, f)),
+            Ok(f) => {
+                if let Err(e) = owner_only(&f) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(format!("{}: {e}", tmp.display()));
+                }
+                return Ok((tmp, f));
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some(e),
             Err(e) => return Err(format!("{}: {e}", tmp.display())),
         }
@@ -221,6 +235,18 @@ fn fresh_file(dir: &Path, name: &str) -> Result<(PathBuf, File), String> {
         dir.display(),
         last.map_or_else(String::new, |e| e.to_string())
     ))
+}
+
+/// The own node's [`log`], made on the first start, opened to add to.
+fn open_log(app: &Path) -> Result<File, String> {
+    let made = OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .open(log(app));
+    made.and_then(|f| owner_only(&f).map(|()| f))
+        .map_err(|e| format!("the node's log: {e}"))
 }
 
 /// The setup as the node will take it: relays it takes ([`check_relays`]) and a storage
@@ -403,13 +429,7 @@ pub fn start(
         }
     })?;
 
-    let log = OpenOptions::new()
-        .append(true)
-        .create(true)
-        .mode(0o600)
-        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-        .open(log(app))
-        .map_err(|e| format!("the node's log: {e}"))?;
+    let log = open_log(app)?;
     let mut cmd = fixed_env(Command::new(&nutflixd));
     cmd.arg("run")
         .arg("--key")
@@ -546,8 +566,6 @@ fn private_dir_with(
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt as _;
-
     use super::*;
 
     fn scratch(name: &str) -> PathBuf {
@@ -680,6 +698,55 @@ mod tests {
         ] {
             assert!(ok(bad).is_err(), "{bad}");
         }
+    }
+
+    /// The umask is the whole process's, so this runs itself again, alone, to change it. Under
+    /// one that takes the owner's read, write or both, the setup and the log are 0600 all the
+    /// same, and the setup is read back.
+    #[test]
+    fn the_setup_and_the_log_are_their_owner_s_alone_under_any_umask() {
+        const NAME: &str =
+            "node::tests::the_setup_and_the_log_are_their_owner_s_alone_under_any_umask";
+        const ALONE: &str = "NUTFLIX_MANAGER_TEST_ALONE";
+        if std::env::var_os(ALONE).is_none_or(|t| t != NAME) {
+            let run = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--test-threads=1"])
+                .env(ALONE, NAME)
+                .output()
+                .unwrap();
+            let (out, err) = (
+                String::from_utf8_lossy(&run.stdout),
+                String::from_utf8_lossy(&run.stderr),
+            );
+            // Passed, and ran: a name that matched no test would pass too.
+            assert!(
+                run.status.success() && out.contains(" 1 passed"),
+                "{out}\n{err}"
+            );
+            return;
+        }
+        let dir = scratch("umask");
+        let mode = |p: PathBuf| std::fs::metadata(p).unwrap().mode() & 0o777;
+        for umask in [0o022, 0o400, 0o200, 0o600, 0o777] {
+            let app = dir.join(format!("app-{umask:o}"));
+            private_dir(&app).unwrap();
+            let before = rustix::process::umask(rustix::fs::Mode::from_raw_mode(umask));
+            let setup = Setup {
+                store: "/srv/videos".into(),
+                relays: vec!["wss://relay.example".into()],
+            };
+            save(&app, &setup).unwrap();
+            assert_eq!(load(&app), Some(setup), "{umask:o}");
+            assert_eq!(mode(app.join("node.json")), 0o600, "{umask:o}");
+            // Made, and opened again by the next start.
+            for line in ["one\n", "two\n"] {
+                open_log(&app).unwrap().write_all(line.as_bytes()).unwrap();
+            }
+            assert_eq!(mode(log(&app)), 0o600, "{umask:o}");
+            assert_eq!(std::fs::read(log(&app)).unwrap(), b"one\ntwo\n");
+            rustix::process::umask(before);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

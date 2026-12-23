@@ -5,6 +5,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
+#[path = "common/ports.rs"]
+mod ports;
 
 use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -1717,11 +1719,7 @@ async fn iroh_bind_and_external_addresses_that_cannot_work_are_refused_at_start(
     assert!(!err.to_string().is_empty());
 
     // Bound and advertised: the external address, and no loopback or private address.
-    let port = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = ports::free_port();
     let external = sa(&format!("203.0.113.7:{port}"));
     let ok = Daemon::start(Config {
         keys: Some(Keys::generate()),
@@ -1765,11 +1763,7 @@ async fn until_matches(
 
 /// An iroh relay URL on loopback with nothing behind it (yet), and its port.
 fn relay_not_up() -> (u16, RelayUrl) {
-    let port = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = ports::free_port();
     (port, format!("http://127.0.0.1:{port}").parse().unwrap())
 }
 
@@ -1798,11 +1792,7 @@ async fn a_seeder_with_an_external_address_seeds_at_once_whatever_its_iroh_relay
     let seed_dir = tmp("external-no-wait");
     let (event, manifest, _) = vector_package(&seed_dir);
     let a = manifest.a_tag();
-    let port = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = ports::free_port();
     let external: SocketAddr = format!("203.0.113.7:{port}").parse().unwrap();
     let started = std::time::Instant::now();
     let seeder = Daemon::start(Config {
@@ -2128,10 +2118,7 @@ async fn stun_settings_that_cannot_work_are_refused_at_start() {
     }
     // The stun port is free again after a start that failed later on (the tracker's port
     // was taken).
-    let stun_port = std::net::UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let stun_port: SocketAddr = (Ipv4Addr::LOCALHOST, ports::free_port()).into();
     let taken_tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let err = Daemon::start(Config {
         keys: Some(Keys::generate()),
@@ -3625,14 +3612,9 @@ async fn with_mesh_public_the_mesh_offers_that_address_and_not_the_bound_one() {
     use nostr_sdk::prelude as ns;
     let general = common::run_local_relay(ns::LocalRelay::builder()).await;
     let general_url = general.url().await.to_string();
-    // A fixed port, as a DNAT forwards one. (Free a moment ago; the bind proves it.) The
-    // public address must be one the daemon takes as public; nothing is ever sent to it.
-    let port = std::net::UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let bind: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    // A fixed port, as a DNAT forwards one. The public address must be one the daemon takes as
+    // public; nothing is ever sent to it.
+    let bind: SocketAddr = (Ipv4Addr::LOCALHOST, ports::free_port()).into();
     let public: SocketAddr = "8.8.8.8:7845".parse().unwrap();
     let node = Daemon::start(Config {
         keys: Some(Keys::generate()),
@@ -3658,16 +3640,6 @@ async fn with_mesh_public_the_mesh_offers_that_address_and_not_the_bound_one() {
     };
     assert_eq!(status.candidates, [format!("host {public}")]);
     node.shutdown().await;
-}
-
-/// A UDP port free on loopback now, for `iroh_bind`: a node bound there names
-/// `127.0.0.1:<port>`, an address that is not public, as its IPv4 direct address.
-fn loopback_iroh_port() -> u16 {
-    std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 /// A classifier that takes the relay on `port` for one reached at a public address (every
@@ -3741,7 +3713,9 @@ async fn a_relay_reached_at_a_public_address_never_hears_a_private_address() {
     let seed_dir = tmp("public-beacons");
     let (event, manifest, _) = vector_package(&seed_dir);
     let a = manifest.a_tag();
-    let port = loopback_iroh_port();
+    // A node bound on loopback names `127.0.0.1:<port>`, an address that is not public, as its
+    // IPv4 direct address.
+    let port = ports::free_port();
     let private: SocketAddr = (Ipv4Addr::LOCALHOST, port).into();
     let seeder = Daemon::start(Config {
         keys: Some(Keys::generate()),
@@ -3839,7 +3813,7 @@ async fn an_embedded_relay_on_every_interface_hears_only_public_addresses() {
     let seed_dir = tmp("embedded-everywhere");
     let (event, manifest, _) = vector_package(&seed_dir);
     let a = manifest.a_tag();
-    let private: SocketAddr = (Ipv4Addr::LOCALHOST, loopback_iroh_port()).into();
+    let private: SocketAddr = (Ipv4Addr::LOCALHOST, ports::free_port()).into();
     let seeder = Daemon::start(Config {
         keys: Some(Keys::generate()),
         store: seed_dir.join("store"),
@@ -3895,7 +3869,7 @@ async fn each_relay_that_refuses_its_beacon_is_paused_whichever_beacon_it_was() 
     let (event, manifest, _) = vector_package(&seed_dir);
     let a = manifest.a_tag();
     let world_url = world.url().await.to_string();
-    let private: SocketAddr = (Ipv4Addr::LOCALHOST, loopback_iroh_port()).into();
+    let private: SocketAddr = (Ipv4Addr::LOCALHOST, ports::free_port()).into();
     let seeder = Daemon::start(Config {
         keys: Some(Keys::generate()),
         store: seed_dir.join("store"),
