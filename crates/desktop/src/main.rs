@@ -2780,11 +2780,11 @@ mod tests {
         assert!(keep::is_whole(&store, &root), "two still keeps them");
         assert_eq!(lib.removals.get("one"), Some(&1));
 
-        // The last owner gone, so are its files.
+        // The last owner gone, so are its files: four of each rendition, and the hash list.
         assert_eq!(
             remove_video(&mut lib, None, &store, &dir, "two").await,
             Ok(Removed {
-                deleted: 3,
+                deleted: 9,
                 stay: 0
             })
         );
