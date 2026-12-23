@@ -18,9 +18,11 @@ use crate::store::is_sha256_name;
 /// They are listed in a file of the program's own, a line each (`<sha256> <nanoseconds since
 /// 1970>`), added once the content file is in its place, never before. So whatever goes wrong
 /// (a crash in between, a list that is lost or damaged, a store copied without its times)
-/// makes one of its files look like another's, and never the other way round. Only this goes
-/// the other way: the program drops a damaged file of another's, and ends before it has put a
-/// good one there. The one its next start puts there counts as its own.
+/// makes one of its files look like another's, and never the other way round. Only two things
+/// go the other way. The program drops a damaged file of another's, and ends before it has put
+/// a good one there: the one its next start puts there counts as its own. And on a filesystem
+/// without hard links, another program puts the same file there between this one's look at the
+/// name and its rename: this one's replaces it, and counts as new.
 ///
 /// The default is a list in memory alone: what this process puts there, forgotten with it.
 #[derive(Debug, Default)]
@@ -345,7 +347,7 @@ mod tests {
     /// Two programs put a damaged file right at once. The other drops it as this one finds it
     /// in the way, and has its own there before this one tries again: the file is not ours. One
     /// that is in the way of every link and never there to look at is not ours either; one that
-    /// is new on a filesystem without hard links is.
+    /// looks new on a filesystem without hard links is, for want of a better way to tell there.
     #[test]
     fn a_file_put_there_as_the_one_in_the_way_was_dropped_is_not_ours() {
         let dir = tmp("dropped");

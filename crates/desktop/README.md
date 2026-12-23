@@ -96,6 +96,8 @@ it goes. Everything else stays, and takes space, until you clear the store yours
 - what the app fetched before it kept `fetched.txt` (0.1.5's viewer deleted nothing, so every
   video ever played in it is still there);
 - a video a `nutflixd` fetched, also after you remove it from the History;
+- what the app fetched of a video whose hash list was found damaged, for as long as no good one
+  can be fetched: without it the app cannot tell which video a file is of;
 - what the app fetched while it could not write `fetched.txt`, or before that file was lost, or
   before the store was copied with a tool that does not keep modification times exactly;
 - `.tmp-…` files that a program left when it was stopped in the middle of a write.
@@ -111,8 +113,8 @@ there until the files are back and the node is started again, or until it is sta
 To clear the store by hand, close the app and delete the whole `store/` directory. Kept videos
 are fetched again at the next start, from whoever seeds them then; one kept in part, when you
 play it. Do not do it
-- if there is a `published.json` beside it: this computer's copy of a published video may be the
-  only one;
+- if a video was published from it: the copy there may be the only one. A `published.json` beside
+  `store/` says that one was; `nutflixd publish` on a terminal leaves no such record;
 - if a `nutflixd` uses this store: it needs its files, and nothing here says which they are.
 
 There is no safe way to clear only a part of it by hand.
