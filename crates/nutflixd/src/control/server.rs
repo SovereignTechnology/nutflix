@@ -1000,6 +1000,25 @@ mod tests {
         }
     }
 
+    const LOCKED: &str = "another node holds this control socket";
+    const IN_USE: &str = "may still be in use";
+
+    /// [`Listener::bind`] where this test let go of a lock or a socket a moment ago. A test
+    /// beside it that starts a child process gives the child a copy of all that is open
+    /// here, until the child runs its program: a refusal for one of `held` is tried again,
+    /// for 10 s at most.
+    fn bind_again(options: &Options, held: &[&str]) -> Result<Listener> {
+        let by = Instant::now() + Duration::from_secs(10);
+        loop {
+            match Listener::bind(options.clone()) {
+                Err(e) if Instant::now() < by && held.iter().any(|h| e.to_string().contains(h)) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                bound => return bound,
+            }
+        }
+    }
+
     struct Running {
         handler: Arc<Fake>,
         stop: watch::Sender<bool>,
@@ -1237,7 +1256,7 @@ mod tests {
         let path = scratch("one").join("ctl").join("control.sock");
         let first = Listener::bind(options(&path)).unwrap();
         let e = Listener::bind(options(&path)).unwrap_err().to_string();
-        assert!(e.contains("another node holds this control socket"), "{e}");
+        assert!(e.contains(LOCKED), "{e}");
         // The loser removed nothing: the first still answers.
         let node = start(first);
         Client::greeted(&path).await;
@@ -1248,7 +1267,7 @@ mod tests {
         let dead = std::os::unix::net::UnixListener::bind(&path).unwrap();
         drop(dead);
         assert!(path.exists());
-        let node = start(Listener::bind(options(&path)).unwrap());
+        let node = start(bind_again(&options(&path), &[LOCKED, IN_USE]).unwrap());
         Client::greeted(&path).await;
         node.stop.send_replace(true);
         node.task.await.unwrap();
@@ -1287,7 +1306,7 @@ mod tests {
 
         // Taken again as it is. Without the group the same directory is refused: it is
         // no longer this user's alone.
-        drop(Listener::bind(shared).unwrap());
+        drop(bind_again(&shared, &[LOCKED]).unwrap());
         let e = Listener::bind(options(&path)).unwrap_err().to_string();
         assert!(e.contains("open to group or others"), "{e}");
         // So is one the group could write to.
@@ -1321,7 +1340,7 @@ mod tests {
         // Another user with a group: the private directory is opened to that group.
         o.allow_uids = vec![other];
         o.group = Some(rustix::process::getegid().as_raw());
-        drop(Listener::bind(o).unwrap());
+        drop(bind_again(&o, &[LOCKED]).unwrap());
         assert_eq!(mode(&dir), 0o710);
     }
 
@@ -2037,13 +2056,13 @@ mod tests {
         let mut grouped = options(&path);
         grouped.group = Some(g);
         let e = Listener::bind(grouped.clone()).unwrap_err().to_string();
-        assert!(e.contains("another node holds this control socket"), "{e}");
+        assert!(e.contains(LOCKED), "{e}");
         assert_eq!((mode(&dir), gid(&dir)), (0o700, g));
         // The first starts again as it was.
         drop(first);
-        drop(Listener::bind(options(&path)).unwrap());
+        drop(bind_again(&options(&path), &[LOCKED]).unwrap());
         // Once it has the lock, the second opens the directory to its group.
-        drop(Listener::bind(grouped).unwrap());
+        drop(bind_again(&grouped, &[LOCKED]).unwrap());
         assert_eq!((mode(&dir), gid(&dir)), (0o710, g));
     }
 
@@ -2063,7 +2082,7 @@ mod tests {
         assert!(e.contains("is not a socket"), "{e}");
         assert_eq!((mode(&dir), gid(&dir)), before);
         // So a start without the group, by another name, takes the directory as it was.
-        drop(Listener::bind(options(&dir.join("other.sock"))).unwrap());
+        drop(bind_again(&options(&dir.join("other.sock")), &[LOCKED]).unwrap());
         assert_eq!((mode(&dir), gid(&dir)), before);
     }
 
@@ -2100,13 +2119,13 @@ mod tests {
         assert_eq!(before, (0o500, egid));
         let mut grouped = options(&path);
         grouped.group = Some(target);
-        let e = Listener::bind(grouped.clone()).unwrap_err().to_string();
+        let e = bind_again(&grouped, &[LOCKED]).unwrap_err().to_string();
         // Refused at the bind, with the directory as it was and no socket left.
         assert_eq!((mode(&dir), gid(&dir)), before, "{e}");
         assert!(std::fs::symlink_metadata(&path).is_err());
         // Writable again, the same start binds, and gives the directory to the group.
         std::fs::set_permissions(&dir, Permissions::from_mode(0o700)).unwrap();
-        drop(Listener::bind(grouped).unwrap());
+        drop(bind_again(&grouped, &[LOCKED]).unwrap());
         assert_eq!((mode(&dir), gid(&dir)), (0o710, target));
     }
 
@@ -2354,18 +2373,20 @@ mod tests {
         // A listener that takes no lock, and a datagram socket: both still bound.
         let live = Plain::bind(&path).unwrap();
         let e = Listener::bind(options(&path)).unwrap_err().to_string();
-        assert!(e.contains("may still be in use"), "{e}");
+        assert!(e.contains(IN_USE), "{e}");
         // It keeps its name, and still answers there.
         PlainStream::connect(&path).unwrap();
         drop(live);
         std::fs::remove_file(&path).unwrap();
         let live = UnixDatagram::bind(&path).unwrap();
-        let e = Listener::bind(options(&path)).unwrap_err().to_string();
-        assert!(e.contains("may still be in use"), "{e}");
+        let e = bind_again(&options(&path), &[LOCKED])
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains(IN_USE), "{e}");
         assert!(path.exists());
         // Once nothing is bound to it, it is a dead node's, and replaced.
         drop(live);
-        let node = start(Listener::bind(options(&path)).unwrap());
+        let node = start(bind_again(&options(&path), &[LOCKED, IN_USE]).unwrap());
         Client::greeted(&path).await;
         node.stop.send_replace(true);
         node.task.await.unwrap();

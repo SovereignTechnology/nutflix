@@ -205,7 +205,9 @@ mod tests {
         drop(old);
         assert!(Held::try_take(&dir).unwrap().is_none());
         drop(new);
-        assert!(Held::try_take(&dir).unwrap().is_some());
+        // Waited for: a child process that a test beside this one starts has a copy of the
+        // lock let go of until it runs its program.
+        drop(Held::take(&dir).await.unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
