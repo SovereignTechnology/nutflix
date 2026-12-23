@@ -277,79 +277,87 @@ pub fn library(app: &mut App, ui: &mut egui::Ui) {
         return;
     }
     let seeding_off = app.state.seeding_off();
-    Grid::new("library")
+    // The titles get all the width the other columns leave (720 points), and some in a small
+    // window too, where the table is then moved sideways to reach its end.
+    let titles = (ui.available_width() - 720.0).max(160.0);
+    let table = Grid::new("library")
         .num_columns(7)
         .striped(true)
-        .spacing([16.0, 6.0])
+        .spacing([16.0, 6.0]);
+    egui::ScrollArea::horizontal()
+        .id_salt("library")
         .show(ui, |ui| {
-            for h in ["Title", "Size", "Held", "State", "Received", "Seeders", ""] {
-                ui.label(RichText::new(h).strong());
-            }
-            ui.end_row();
-            for r in &rows {
-                ui.vertical(|ui| {
-                    ui.label(&r.title);
-                    ui.label(RichText::new(r.id()).small().weak());
-                })
-                .response
-                .on_hover_text(text::line(&r.a, text::ADDRESS));
-                ui.label(if r.size > 0 {
-                    text::bytes(r.size)
-                } else {
-                    "–".into()
-                });
-                match r.progress() {
-                    Some(p) => ui.add(
-                        ProgressBar::new(p)
-                            .desired_width(110.0)
-                            .text(format!("{:.0}%", p * 100.0)),
-                    ),
-                    None => ui.label("–"),
-                };
-                let state = ui.label(state_text(r));
-                if let Some(d) = &r.detail {
-                    state.on_hover_text(d);
+            table.show(ui, |ui| {
+                for h in ["Title", "Size", "Held", "State", "Received", "Seeders", ""] {
+                    ui.label(RichText::new(h).strong());
                 }
-                ui.label(text::bytes(r.received));
-                ui.label(r.seeders.to_string());
-                ui.horizontal(|ui| {
-                    let busy = app.state.busy(&r.a);
-                    let ok = can && !busy;
-                    if r.paused {
-                        let resume = ui
-                            .add_enabled(ok && !seeding_off, egui::Button::new("Resume"))
-                            .on_disabled_hover_text(if seeding_off {
-                                "Seeding is off: turn it on in Options first."
-                            } else {
-                                "Not now: the node is at this video."
-                            });
-                        if resume.clicked() {
-                            app.send(Call::Resume(VideoRef { a: r.a.clone() }));
-                        }
-                    } else if ui.add_enabled(ok, egui::Button::new("Pause")).clicked() {
-                        app.send(Call::Pause(VideoRef { a: r.a.clone() }));
-                    }
-                    if ui.add_enabled(ok, egui::Button::new("Remove…")).clicked() {
-                        app.confirm = Some(Confirm {
-                            a: r.a.clone(),
-                            title: r.title.clone(),
-                            published: r.published,
-                            held: r.held,
-                            delete_files: false,
-                        });
-                    }
-                    if ui.small_button("Copy address").clicked() {
-                        match copyable(&r.a) {
-                            Some(a) => ui.ctx().copy_text(a),
-                            None => app.state.notice(
-                                "This address has characters an address never has: not copied",
-                                true,
-                            ),
-                        }
-                    }
-                });
                 ui.end_row();
-            }
+                for r in &rows {
+                    ui.vertical(|ui| {
+                        ui.set_width(titles);
+                        ui.label(&r.title);
+                        ui.label(RichText::new(r.id()).small().weak());
+                    })
+                    .response
+                    .on_hover_text(text::line(&r.a, text::ADDRESS));
+                    ui.label(if r.size > 0 {
+                        text::bytes(r.size)
+                    } else {
+                        "–".into()
+                    });
+                    match r.progress() {
+                        Some(p) => ui.add(
+                            ProgressBar::new(p)
+                                .desired_width(110.0)
+                                .text(format!("{:.0}%", p * 100.0)),
+                        ),
+                        None => ui.label("–"),
+                    };
+                    let state = ui.label(state_text(r));
+                    if let Some(d) = &r.detail {
+                        state.on_hover_text(d);
+                    }
+                    ui.label(text::bytes(r.received));
+                    ui.label(r.seeders.to_string());
+                    ui.horizontal(|ui| {
+                        let busy = app.state.busy(&r.a);
+                        let ok = can && !busy;
+                        if r.paused {
+                            let resume = ui
+                                .add_enabled(ok && !seeding_off, egui::Button::new("Resume"))
+                                .on_disabled_hover_text(if seeding_off {
+                                    "Seeding is off: turn it on in Options first."
+                                } else {
+                                    "Not now: the node is at this video."
+                                });
+                            if resume.clicked() {
+                                app.send(Call::Resume(VideoRef { a: r.a.clone() }));
+                            }
+                        } else if ui.add_enabled(ok, egui::Button::new("Pause")).clicked() {
+                            app.send(Call::Pause(VideoRef { a: r.a.clone() }));
+                        }
+                        if ui.add_enabled(ok, egui::Button::new("Remove…")).clicked() {
+                            app.confirm = Some(Confirm {
+                                a: r.a.clone(),
+                                title: r.title.clone(),
+                                published: r.published,
+                                held: r.held,
+                                delete_files: false,
+                            });
+                        }
+                        if ui.small_button("Copy address").clicked() {
+                            match copyable(&r.a) {
+                                Some(a) => ui.ctx().copy_text(a),
+                                None => app.state.notice(
+                                    "This address has characters an address never has: not copied",
+                                    true,
+                                ),
+                            }
+                        }
+                    });
+                    ui.end_row();
+                }
+            });
         });
     if app.state.truncated {
         ui.label(

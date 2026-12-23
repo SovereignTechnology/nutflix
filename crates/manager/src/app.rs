@@ -460,20 +460,18 @@ impl App {
     }
 
     fn foot(&mut self, ui: &mut egui::Ui) {
+        let said = match self.state.notices.back() {
+            Some(n) if n.bad => RichText::new(&n.text).color(ui.visuals().error_fg_color),
+            Some(n) => RichText::new(&n.text),
+            None => RichText::new("Ready").weak(),
+        };
         ui.horizontal(|ui| {
-            match self.state.notices.back() {
-                Some(n) if n.bad => {
-                    ui.label(RichText::new(&n.text).color(ui.visuals().error_fg_color));
-                }
-                Some(n) => {
-                    ui.label(&n.text);
-                }
-                None => {
-                    ui.label(RichText::new("Ready").weak());
-                }
-            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 resize_grip(ui);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    // One line: a longer one ends in "…", and is whole under the pointer.
+                    ui.add(egui::Label::new(said).truncate());
+                });
             });
         });
     }

@@ -56,6 +56,31 @@ fn harness(app: App) -> Harness<'static, App> {
         .build_ui_state(|ui, app: &mut App| app.draw(ui), app)
 }
 
+/// In a window of the size it opens at, titles are read in one line, every button of a row is in
+/// it, and a notice too long for the foot ends inside it.
+#[test]
+fn titles_and_notices_fit_the_window_as_it_opens() {
+    let (mut app, _) = connected(Fake::new(), Tab::Library);
+    let long = "The node cannot do that now. ".repeat(12);
+    app.state.notice(long.trim_end(), true);
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(980.0, 640.0))
+        .with_context_setup(nutflix_manager::theme::install)
+        .build_ui_state(|ui, app: &mut App| app.draw(ui), app);
+    h.run();
+    let line = h.get_by_label("Title").rect().height();
+    let title = h.get_by_label("A video nobody seeds").rect();
+    assert!(title.height() < 1.5 * line, "{title:?}");
+    for button in h.get_all_by_label("Copy address") {
+        assert!(button.rect().right() <= 980.0, "{:?}", button.rect());
+    }
+    let notice = h.get_by_label(long.trim_end()).rect();
+    assert!(
+        notice.right() <= 980.0 && notice.height() < 1.5 * line,
+        "{notice:?}"
+    );
+}
+
 /// Click the button `name`: the last one drawn, which is a dialog's while one is open.
 fn click(h: &mut Harness<'static, App>, name: &str) {
     h.get_all_by_label(name).last().unwrap().click();
