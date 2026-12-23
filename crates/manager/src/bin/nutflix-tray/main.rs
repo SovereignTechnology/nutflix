@@ -9,8 +9,7 @@ mod icon;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use ksni::blocking::{Handle, TrayMethods as _};
@@ -77,30 +76,49 @@ fn run() -> Result<(), String> {
         std::process::exit(0);
     });
 
-    let tray_there = Arc::new(AtomicBool::new(true));
+    let tray = TrayGone::default();
     // Whether this desktop was seen to have a tray: on one that has none this ends at once.
     let mut tray_seen = false;
     let mut icon: Option<Handle<Icon>> = None;
-    let mut last = Instant::now();
+    let mut node_seen = Instant::now();
     loop {
-        if tray_there.load(Ordering::Relaxed) && socket().is_some_and(|s| node::listens(&s)) {
-            if icon.is_none() {
-                let new = Icon::new(Arc::clone(&tray_there)).assume_sni_available(tray_seen);
-                match new.spawn() {
-                    Ok(shown) => icon = Some(shown),
-                    // It was there, and went as the icon came to it.
-                    Err(ksni::Error::Watcher(zbus::fdo::Error::NoReply(_))) => tray_seen = true,
-                    Err(e) => return Err(format!("this desktop shows no tray icon: {e}")),
+        let node = socket().is_some_and(|s| node::listens(&s));
+        if node {
+            node_seen = Instant::now();
+        }
+        if node && icon.is_none() && tray.since().is_none() {
+            let new = Icon::new(tray.clone()).assume_sni_available(tray_seen);
+            match new.spawn() {
+                Ok(shown) => icon = Some(shown),
+                // It was there, and went as the icon came to it.
+                Err(ksni::Error::Watcher(zbus::fdo::Error::NoReply(_))) if !tray_seen => {
+                    tray_seen = true;
                 }
-            }
-            if icon.is_some() {
-                last = Instant::now();
+                Err(e) => return Err(format!("this desktop shows no tray icon: {e}")),
             }
         }
-        if last.elapsed() >= GONE || icon.as_ref().is_some_and(Handle::is_closed) {
+        if node_seen.elapsed() >= GONE
+            || tray.since().is_some_and(|went| went.elapsed() >= GONE)
+            || icon.as_ref().is_some_and(Handle::is_closed)
+        {
             return Ok(());
         }
         std::thread::sleep(LOOK);
+    }
+}
+
+/// When the desktop's tray went, while it is gone. The icon hears of it at once, so a tray that
+/// comes and goes between two looks is counted from when it last went.
+#[derive(Debug, Clone, Default)]
+struct TrayGone(Arc<Mutex<Option<Instant>>>);
+
+impl TrayGone {
+    fn since(&self) -> Option<Instant> {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set(&self, went: Option<Instant>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = went;
     }
 }
 
@@ -168,8 +186,8 @@ fn client() -> String {
 }
 
 struct Icon {
-    /// Whether the desktop's tray is there, for [`run`].
-    tray_there: Arc<AtomicBool>,
+    /// For [`run`].
+    tray: TrayGone,
     node: Node,
     window_open: bool,
     /// The window it opened last: that one is open before it holds its lock.
@@ -179,9 +197,9 @@ struct Icon {
 }
 
 impl Icon {
-    fn new(tray_there: Arc<AtomicBool>) -> Self {
+    fn new(tray: TrayGone) -> Self {
         Self {
-            tray_there,
+            tray,
             node: Node::ask(),
             window_open: window_is_open(None),
             window: None,
@@ -294,7 +312,7 @@ impl ksni::Tray for Icon {
     }
 
     fn watcher_online(&self) {
-        self.tray_there.store(true, Ordering::Relaxed);
+        self.tray.set(None);
     }
 
     /// The desktop's tray went, maybe just as the icon came to it. It comes back when the shell
@@ -302,7 +320,7 @@ impl ksni::Tray for Icon {
     /// other error is the end.
     fn watcher_offline(&self, reason: OfflineReason) -> bool {
         use zbus::fdo::Error::{NoReply, ServiceUnknown};
-        self.tray_there.store(false, Ordering::Relaxed);
+        self.tray.set(Some(Instant::now()));
         matches!(
             reason,
             OfflineReason::No
@@ -344,7 +362,7 @@ mod tests {
             ..StatusOk::default()
         };
         let mut icon = Icon {
-            tray_there: Arc::default(),
+            tray: TrayGone::default(),
             node: up(status, true),
             window_open: false,
             window: None,
