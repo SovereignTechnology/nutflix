@@ -55,6 +55,7 @@
 //! the page plays that address by itself, reports each step on stdout as JSON lines and
 //! exits with `RESULT PASS|FAIL`.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
@@ -335,6 +336,39 @@ impl Library {
         Ok(())
     }
 
+    /// Take `evict` off the kept list ([`evict_from`]), and put `entry` in it when there is one,
+    /// in one write ([`Library::commit_held`]): what the node is to let go of. One that stays in
+    /// `kept.json`, given a reason there since, stays here too, as it is there (a nutflixd may
+    /// have paused it, or completed it when it was kept in part): it makes no room, its files
+    /// stay, and the node lets go of it only when it is paused.
+    fn commit_evict(
+        &mut self,
+        held: &Held,
+        mut evict: Vec<KeptVideo>,
+        entry: Option<&KeptVideo>,
+    ) -> Result<Vec<KeptVideo>, String> {
+        // What the file says, which is changed first, holds for the list here.
+        let stay: RefCell<BTreeMap<String, KeptVideo>> = RefCell::default();
+        self.commit_held(held, |k| {
+            for v in &evict {
+                let there = stay.borrow().get(&v.a).cloned();
+                if let Some(there) = there {
+                    if let Some(here) = k.get_mut(&v.a) {
+                        *here = there;
+                    }
+                } else if let Some(there) = evict_from(k, v) {
+                    stay.borrow_mut().insert(v.a.clone(), there);
+                }
+            }
+            if let Some(entry) = entry {
+                keep_in(k, entry);
+            }
+        })?;
+        let stay = stay.into_inner();
+        evict.retain(|v| stay.get(&v.a).is_none_or(|there| there.paused));
+        Ok(evict)
+    }
+
     /// Save the history: an error only when the file was left as it was ([`keep::renamed`]).
     fn save_history(&self, dir: &Path) -> std::io::Result<()> {
         match self.history.save(&dir.join("history.json")) {
@@ -452,10 +486,38 @@ impl AppState {
         (stay, evict, true)
     }
 
-    /// [`take_off`] `evict`, what does not fit under `cap` ([`AppState::within_cap`]).
-    async fn make_room(&self, evict: Vec<KeptVideo>, cap: u64) -> Vec<KeptVideo> {
-        let mut lib = self.library.lock().await;
-        take_off(&mut lib, &self.dir, evict, cap).await
+    /// [`take_off`] `evict`, what does not fit under the cap ([`AppState::within_cap`]), once
+    /// `daemon` runs on `settings` without it. One that stays all the same, given a reason by a
+    /// nutflixd meanwhile, is started now, as [`AppState::start`] starts the others, and is one
+    /// of the roots the node seeds (`seeded`). When it cannot be (a relay is down), it is at the
+    /// next start.
+    async fn make_room(
+        &self,
+        daemon: &Daemon,
+        settings: &Settings,
+        evict: Vec<KeptVideo>,
+        seeded: &mut BTreeSet<String>,
+    ) -> Vec<KeptVideo> {
+        let (evicted, stay) = {
+            let mut lib = self.library.lock().await;
+            let evicted = take_off(&mut lib, &self.dir, evict.clone(), settings.cap()).await;
+            // Not one that is only waiting to be taken off ([`Library::over_cap`]).
+            let stay: Vec<KeptVideo> = evict
+                .iter()
+                .filter_map(|v| lib.kept_at(&v.a, &v.root))
+                .filter(|v| !v.reasons.watched_only())
+                .cloned()
+                .collect();
+            (evicted, stay)
+        };
+        if settings.seeding() {
+            for v in to_start(&stay) {
+                seeded.insert(v.root.clone());
+                let started = daemon.seed(&v.a, &v.root, v.renditions.as_deref()).await;
+                logged("starting a video that stays kept", started.map(drop));
+            }
+        }
+        evicted
     }
 
     /// Once a node runs: the iroh-blobs tags of the videos it does not seed (`seeded`) are
@@ -508,9 +570,9 @@ impl AppState {
         }
         // The saved cap first: what makes room is never started.
         let (stay, evict, known) = self.within_cap(settings.cap()).await;
-        let (daemon, seeded) = self.start(settings, &stay).await?;
+        let (daemon, mut seeded) = self.start(settings, &stay).await?;
         *self.daemon.write().await = Some(daemon.clone());
-        let evicted = self.make_room(evict, settings.cap()).await;
+        let evicted = self.make_room(&daemon, settings, evict, &mut seeded).await;
         self.settle(Some(&*daemon), &seeded, &evicted, known).await;
         let lib = self.library.lock().await;
         if lib.kept.is_some() {
@@ -545,9 +607,10 @@ impl AppState {
         // the new settings, and stays if they cannot run.
         let (stay, evict, known) = self.within_cap(new.cap()).await;
         let (started, seeded, evicted) = match self.start(&new, &stay).await {
-            Ok((d, seeded)) => {
+            Ok((d, mut seeded)) => {
+                let evicted = self.make_room(&d, &new, evict, &mut seeded).await;
                 *daemon = Some(d);
-                (Ok(()), seeded, self.make_room(evict, new.cap()).await)
+                (Ok(()), seeded, evicted)
             }
             Err(e) => {
                 // A privacy stop holds though the rest goes back: no node shares that the
@@ -713,19 +776,19 @@ async fn hold(dir: &Path) -> Result<Held, String> {
 
 /// Take the kept video `v`, evicted to make room, off `list`, unless it is there at another
 /// revision, or for more than having been watched: a nutflixd on the same directory may have
-/// added or published it for its user since.
-fn evict_from(list: &mut Kept, v: &KeptVideo) {
-    if list
-        .get(&v.a)
-        .is_some_and(|there| there.root == v.root && there.reasons.watched_only())
-    {
-        list.remove(&v.a);
+/// added or published it for its user since. The entry there, when that revision stays for it.
+fn evict_from(list: &mut Kept, v: &KeptVideo) -> Option<KeptVideo> {
+    let there = list.get(&v.a).filter(|there| there.root == v.root)?;
+    if !there.reasons.watched_only() {
+        return Some(there.clone());
     }
+    list.remove(&v.a);
+    None
 }
 
-/// Take `evict` off the kept list, saved ([`evict_from`]), so that it fits under `cap`: what
-/// made room. When it cannot be saved, nothing: they stay kept, and room is made at the next
-/// removal or end of a play ([`Library::over_cap`]).
+/// Take `evict` off the kept list, saved ([`Library::commit_evict`]), so that it fits under
+/// `cap`: what the node is to let go of. When it cannot be saved, nothing: they stay kept, and
+/// room is made at the next removal or end of a play ([`Library::over_cap`]).
 async fn take_off(
     lib: &mut Library,
     dir: &Path,
@@ -733,17 +796,21 @@ async fn take_off(
     cap: u64,
 ) -> Vec<KeptVideo> {
     lib.over_cap = Some(cap);
-    if !evict.is_empty()
-        && let Err(e) = lib
-            .commit_kept(dir, |k| {
-                for v in &evict {
-                    evict_from(k, v);
-                }
-            })
-            .await
-    {
-        nutflixd::status!("nutflix-viewer: making room under the cap: {e}; tried again later");
-        return Vec::new();
+    let mut evicted = Vec::new();
+    if !evict.is_empty() {
+        let left = match hold(dir).await {
+            Ok(held) => lib.commit_evict(&held, evict, None),
+            Err(e) => Err(e),
+        };
+        match left {
+            Ok(left) => evicted = left,
+            Err(e) => {
+                nutflixd::status!(
+                    "nutflix-viewer: making room under the cap: {e}; tried again later"
+                );
+                return Vec::new();
+            }
+        }
     }
     // Still over it when one that plays, or is being watched, would have to go.
     if let Some(kept) = &lib.kept
@@ -751,7 +818,7 @@ async fn take_off(
     {
         lib.over_cap = None;
     }
-    evict
+    evicted
 }
 
 /// Make the room that could not be made before ([`Library::over_cap`]), as the list is now: the
@@ -920,9 +987,9 @@ async fn drop_video(
 }
 
 /// Try again what [`drop_video`] could not finish ([`Library::pending`]). A revision that
-/// plays or is kept again is the node's once more: it is taken off, and its own end lets it
-/// go. One of a video being watched waits: the node may be taking it up. The room that could
-/// not be made is made first ([`meet_cap`]).
+/// plays or is kept again, not paused, is the node's once more: it is taken off, and its own end
+/// lets it go. One of a video being watched waits: the node may be taking it up. The room that
+/// could not be made is made first ([`meet_cap`]).
 async fn retry_pending(lib: &mut Library, daemon: Option<&Daemon>, store: &FsStore, dir: &Path) {
     meet_cap(lib, daemon, store, dir).await;
     let pending: Vec<(String, String)> = lib.pending.iter().cloned().collect();
@@ -931,7 +998,7 @@ async fn retry_pending(lib: &mut Library, daemon: Option<&Daemon>, store: &FsSto
             .play
             .as_ref()
             .is_some_and(|p| p.a == a && p.root == root)
-            || lib.kept_at(&a, &root).is_some();
+            || lib.kept_at(&a, &root).is_some_and(|v| !v.paused);
         if again {
             lib.pending.remove(&(a, root));
         } else if !lib.watching.values().any(|w| *w == a) {
@@ -1052,7 +1119,7 @@ async fn keep_playing(
     // gone already: this one replaces it.
     let mut after = kept.clone();
     let replaced = after.remove(&play.a);
-    let (evict, fits) = after.to_evict(settings.cap(), Some(size), &[]);
+    let (mut evict, fits) = after.to_evict(settings.cap(), Some(size), &[]);
     if !fits {
         return Decision::Not(format!(
             "it takes {:.1} GiB, more than the space set for kept videos",
@@ -1087,6 +1154,7 @@ async fn keep_playing(
     // when the list is full: otherwise once the node has it, since a keep that fails must
     // leave them as they are, whatever a nutflixd does to them meanwhile.
     let at_once;
+    let mut evicted;
     let on_disk = {
         let held = match hold(dir).await {
             Ok(held) => held,
@@ -1118,15 +1186,14 @@ async fn keep_playing(
             ));
         }
         at_once = !whole || (there.is_none() && on_disk.videos().len() >= keep::MAX_KEPT);
-        if let Err(e) = lib.commit_held(&held, |k| {
-            if at_once {
-                for v in &evict {
-                    evict_from(k, v);
-                }
-            }
-            keep_in(k, &entry);
-        }) {
-            return Decision::Not(e);
+        let now_out = if at_once {
+            std::mem::take(&mut evict)
+        } else {
+            Vec::new()
+        };
+        match lib.commit_evict(&held, now_out, Some(&entry)) {
+            Ok(left) => evicted = left,
+            Err(e) => return Decision::Not(e),
         }
         on_disk
     };
@@ -1144,13 +1211,9 @@ async fn keep_playing(
         }
     }
     // The keep stands though the room cannot be made now: it is made later ([`meet_cap`]).
-    let evicted = if at_once {
-        evict
-    } else if failed.is_some() {
-        Vec::new()
-    } else {
-        take_off(lib, dir, evict, settings.cap()).await
-    };
+    if !at_once && failed.is_none() {
+        evicted = take_off(lib, dir, evict, settings.cap()).await;
+    }
     for v in evicted {
         logged(
             "letting go of a video that made room",
@@ -2298,6 +2361,12 @@ mod tests {
     /// A video of two renditions (720p, 360p: an init and two segments each) put whole in
     /// `store`: its root, and the first segment of 360p.
     fn two_renditions(store: &FsStore) -> (String, String) {
+        two_renditions_of(store, "video-two")
+    }
+
+    /// [`two_renditions`], of the video `id`: the same files under another hash list.
+    fn two_renditions_of(store: &FsStore, id: &str) -> (String, String) {
+        let video = format!("nfx:testnet:1:{id}");
         let mut files = Vec::new();
         let mut renditions = Vec::new();
         let mut first_360 = String::new();
@@ -2333,7 +2402,7 @@ mod tests {
             }));
         }
         let list = serde_json::json!({
-            "v": 1, "video": "nfx:testnet:1:two", "files": files, "renditions": renditions,
+            "v": 1, "video": video, "files": files, "renditions": renditions,
         });
         (put(store, list.to_string().as_bytes()), first_360)
     }
@@ -3044,9 +3113,16 @@ mod tests {
         as_they_left_it(&on_disk());
         assert!(!on_disk().contains(&watched));
         let made = super::take_off(&mut lib, &dir, vec![kept_video(&asked, &new)], 0).await;
-        assert_eq!(made.len(), 1);
+        assert!(
+            made.is_empty(),
+            "it stays there, so nothing of it is let go of"
+        );
         as_they_left_it(&on_disk());
-        assert!(!lib.kept.as_ref().unwrap().contains(&asked));
+        // It stays here too, and makes no room any more.
+        let here = lib.kept.as_mut().unwrap();
+        assert!(!here.get(&asked).unwrap().reasons.watched_only());
+        assert!(here.to_evict(0, None, &[]).0.iter().all(|v| v.a != asked));
+        here.remove(&asked);
 
         // A minute of another revision of the paused one keeps nothing.
         for _ in 0..keep::BUDGET_VIDEOS {
@@ -3366,6 +3442,136 @@ mod tests {
             .unwrap();
         assert!(!on_disk().contains(&own));
         assert!(keep::is_whole(&store, &same), "recorded, so its files stay");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A viewer on `dir`, its node not started.
+    fn viewer(dir: &Path, settings: &Settings) -> super::AppState {
+        super::AppState {
+            dir: dir.to_path_buf(),
+            pubkey: String::new(),
+            daemon: tokio::sync::RwLock::new(None),
+            settings: tokio::sync::RwLock::new(settings.clone()),
+            library: tokio::sync::Mutex::new(library(dir)),
+            ops: tokio::sync::Mutex::new(()),
+            served: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            keep_after: super::KEEP_AFTER,
+            test: None,
+        }
+    }
+
+    /// Two videos do not fit as the viewer starts, so its node starts without them. Before they
+    /// leave the list a nutflixd on the same directory gives both a reason, completes the first,
+    /// kept in part until then, and pauses the other. Both stay, with their files, as the file
+    /// has them. The node takes up the first at once. It lets go of what it still held of the
+    /// paused one, and does not start it the next time.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_video_that_stays_as_room_is_made_is_shared_unless_it_is_paused() {
+        let dir = tmp("stays");
+        let store = FsStore::open(dir.join("store")).unwrap();
+        let (asked_root, _) = two_renditions_of(&store, "video-asked");
+        let (paused_root, _) = two_renditions_of(&store, "video-paused");
+        let meta = serde_json::json!({
+            "root": asked_root, "video": "nfx:testnet:1:video-asked", "segs": 8,
+        });
+        std::fs::write(dir.join("nfx.json"), meta.to_string()).unwrap();
+        let package = nutflixd::package::Package::open(&dir).unwrap();
+        let creator = nutflixd::key::create(&dir.join("creator.key")).unwrap();
+        let about = nutflixd::publish::About {
+            title: "asked for",
+            ..Default::default()
+        };
+        let (event, manifest) = nutflixd::publish::sign_package(&creator, &package, about)
+            .await
+            .unwrap();
+        let asked = manifest.a_tag();
+        let paused = format!("38504:{}:nfx:testnet:1:video-paused", "a".repeat(64));
+        let relay = Daemon::start(Config {
+            store: dir.join("relay-store"),
+            embed_relay: Some("127.0.0.1:0".parse().unwrap()),
+            namespaces: vec![nfx_proto::namespace::Namespace::parse("nfx:testnet:1").unwrap()],
+            no_portmapper: true,
+            ..Config::default()
+        })
+        .await
+        .unwrap();
+        nutflixd::key::create(&dir.join("node.key")).unwrap();
+        let settings = Settings {
+            relays: vec![relay.relay_url.clone().unwrap()],
+            ..sharing()
+        };
+        let viewer = viewer(&dir, &settings);
+        let size = settings.cap() + 1;
+        viewer
+            .library
+            .lock()
+            .await
+            .commit_kept(&dir, |k| {
+                for (at, root) in [(&asked, &asked_root), (&paused, &paused_root)] {
+                    let partial = at == &asked;
+                    k.insert(KeptVideo {
+                        size,
+                        partial,
+                        renditions: partial.then(|| vec!["720p".to_owned()]),
+                        ..kept_video(at, root)
+                    });
+                }
+            })
+            .await
+            .unwrap();
+        let (stay, evict, known) = viewer.within_cap(settings.cap()).await;
+        assert!(stay.is_empty() && evict.len() == 2 && known);
+        let (node, mut seeded) = viewer.start(&settings, &stay).await.unwrap();
+        node.relays().publish(&event).await.unwrap();
+        // A tag an earlier run left.
+        let (_, video) = nfx_proto::beacon::parse_a_tag(&paused).unwrap();
+        node.node()
+            .seed(&store, &paused_root, &video, 8)
+            .await
+            .unwrap();
+
+        change_kept("node", &Held::take(&dir).await.unwrap(), |k| {
+            for at in [&asked, &paused] {
+                let there = k.get_mut(at).unwrap();
+                there.reasons.insert(keep::Reason::Downloaded);
+                there.paused = at == &paused;
+            }
+            let whole = k.get_mut(&asked).unwrap();
+            (whole.partial, whole.renditions, whole.size) = (false, None, 1);
+        })
+        .unwrap();
+        let on_disk = std::fs::read(dir.join("kept.json")).unwrap();
+        let evicted = viewer.make_room(&node, &settings, evict, &mut seeded).await;
+        let let_go: Vec<&str> = evicted.iter().map(|v| v.a.as_str()).collect();
+        assert_eq!(let_go, [paused.as_str()]);
+        let tagged = || async { node.node().seeded_roots().await.unwrap() };
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            while !tagged().await.contains(&asked_root) {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("never seeded: {:?}", node.state()));
+        assert!(tagged().await.contains(&paused_root));
+        viewer.settle(Some(&*node), &seeded, &evicted, known).await;
+        assert_eq!(tagged().await, BTreeSet::from([asked_root.clone()]));
+        assert!(!node.state().contains_key(&paused));
+        for root in [&asked_root, &paused_root] {
+            assert!(keep::is_whole(&store, root), "{root}");
+        }
+
+        {
+            let lib = viewer.library.lock().await;
+            let kept = lib.kept.as_ref().unwrap();
+            assert_eq!(kept, &Kept::load(&dir.join("kept.json")).unwrap());
+            assert!(kept.get(&paused).unwrap().paused);
+            let next: Vec<&str> = to_start(kept.videos()).map(|v| v.a.as_str()).collect();
+            assert_eq!(next, [asked.as_str()]);
+            assert!(lib.over(0).is_empty(), "neither makes room any more");
+        }
+        assert_eq!(std::fs::read(dir.join("kept.json")).unwrap(), on_disk);
+        node.shutdown().await;
+        relay.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

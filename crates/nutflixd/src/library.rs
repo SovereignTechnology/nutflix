@@ -304,6 +304,8 @@ struct Inner {
     /// node, which forgets what it has to let go of when it is started again. A pause finishes
     /// those releases and no more ([`Library::finish_releases`]), so it never ends a watch of
     /// the video begun since; a removal releases the revision kept again, and finishes them.
+    /// Those of a video not in the library are tried again by the next publish that keeps its
+    /// video, pause or removal of any, and by a node started again ([`Library::finish_unkept`]).
     unreleased: BTreeMap<String, BTreeSet<String>>,
     /// The videos the node's command line names (`seed`, `fetch` or `pull`), as the last
     /// [`Library::configure`] found them: the command line's, which no change here touches.
@@ -358,6 +360,17 @@ impl Inner {
                 self.unreleased.remove(a);
             }
         }
+    }
+
+    /// Fail when a test asked this write to ([`Inner::fail_commit_after`]).
+    #[cfg(test)]
+    fn fail_commit(&mut self) -> io::Result<()> {
+        let left = self.fail_commit_after.take();
+        self.fail_commit_after = left.and_then(|n| n.checked_sub(1));
+        if left == Some(0) {
+            return Err(io::Error::other("a write made to fail"));
+        }
+        Ok(())
     }
 
     /// Forget all that is known of `a` while the node runs: it left the library.
@@ -700,6 +713,12 @@ impl Library {
         self.lock().kept.get(a).map(|v| v.root.clone())
     }
 
+    /// The next write of `kept.json` fails.
+    #[cfg(test)]
+    pub(crate) fn fail_next_commit(&self) {
+        self.lock().fail_commit_after = Some(0);
+    }
+
     /// Whether [`Library::keep_published`] may keep `a`: it is held already, or the library
     /// holds fewer than [`MAX_KEPT`] videos.
     #[must_use]
@@ -739,7 +758,8 @@ impl Library {
     /// When the node cannot take this one on, or it cannot be recorded (the node then lets go
     /// of it again), the error says why, and the entry stays as it was, or paused at the
     /// revision before when it was held at another; what the node could not let go of then a
-    /// pause or a removal of the entry lets go of.
+    /// pause or a removal of the entry lets go of, or, with no entry, the next publish, pause or
+    /// removal of any video tries to ([`Library::finish_unkept`]).
     ///
     /// Not held, in a library of [`MAX_KEPT`] videos: [`LibraryError::Full`]
     /// ([`Library::has_room_for`] tells first). Named by the command line:
@@ -752,6 +772,7 @@ impl Library {
     ) -> Result<(), LibraryError> {
         let (a, root) = (manifest.a_tag(), manifest.root_hex());
         let _ops = self.ops.lock().await;
+        self.finish_unkept(daemon).await;
         self.lock().changeable(&a)?;
         // The store is read off the runtime.
         let store = daemon.store().clone();
@@ -820,8 +841,17 @@ impl Library {
             // is one of this node's own.
             Ok(held) => match record_moving(held.clone(), daemon.store(), &entry, &root).await {
                 Ok(()) => {
-                    self.commit_off(held, move |k| k.insert(entry.clone()))
-                        .await
+                    self.commit_off(held, move |k| {
+                        let mut entry = entry.clone();
+                        // Later than the entry there, within one second too: by that a viewer
+                        // that undoes a change of its own knows of this ([`Kept::undo`]).
+                        if let Some(there) = k.get(&entry.a) {
+                            let next = there.last_watched.saturating_add(1);
+                            entry.last_watched = entry.last_watched.max(next);
+                        }
+                        k.insert(entry);
+                    })
+                    .await
                 }
                 Err(e) => Err(e),
             },
@@ -835,15 +865,10 @@ impl Library {
         }
         if let Err(e) = recorded {
             if started && daemon.release(&a, &root).await.is_err() {
-                if before.is_some() {
-                    // Recorded at this revision still, or paused at the one before: a pause
-                    // or a removal of the entry finishes letting go of this one.
-                    self.lock().left(&a, &root);
-                } else {
-                    crate::status!(
-                        "nutflixd: publish: the node has not let go of all of a video it could not record yet"
-                    );
-                }
+                // Recorded at this revision still, or paused at the one before: a pause or a
+                // removal of the entry finishes letting go of this one. With no entry, the next
+                // change that lets go of anything does ([`Library::finish_unkept`]).
+                self.lock().left(&a, &root);
             }
             return Err(e.into());
         }
@@ -868,14 +893,7 @@ impl Library {
         here: impl FnOnce(&mut Kept),
     ) -> io::Result<()> {
         #[cfg(test)]
-        match inner.fail_commit_after {
-            Some(0) => {
-                inner.fail_commit_after = None;
-                return Err(io::Error::other("a write made to fail"));
-            }
-            Some(n) => inner.fail_commit_after = Some(n - 1),
-            None => {}
-        }
+        inner.fail_commit()?;
         change_kept("nutflixd", held, on_disk)?;
         here(&mut inner.kept);
         Ok(())
@@ -889,6 +907,8 @@ impl Library {
         held: Held,
         change: impl Fn(&mut Kept) + Send + 'static,
     ) -> io::Result<()> {
+        #[cfg(test)]
+        self.lock().fail_commit()?;
         let change = tokio::task::spawn_blocking(move || {
             change_kept("nutflixd", &held, &change).map(|()| change)
         })
@@ -910,7 +930,8 @@ impl Library {
     /// list that cannot be read here), as no removal deletes anything then; and a hash list
     /// this publish put back for a root the record marks unknown stays, with what it names:
     /// without it, no file could be deleted again (the record names every file of this
-    /// publish by now, so the others it names say nothing here). Nothing either when the lock
+    /// publish by now, so the others it names say nothing here: a file of an earlier publication
+    /// that was missing before goes again, and the store is as it was). Nothing either when the lock
     /// on the directory cannot be had. Under the change lock and that one, and off the runtime;
     /// the record, and what a viewer keeps, are read from disk. `held` is asked once both are
     /// had, so that it names what the node came to hold while this waited.
@@ -1184,6 +1205,7 @@ impl Library {
     pub async fn pause(&self, daemon: &Daemon, a: &str) -> Result<(), LibraryError> {
         parse_a_tag(a).map_err(|_| LibraryError::Invalid("a"))?;
         let _ops = self.ops.lock().await;
+        self.finish_unkept(daemon).await;
         let (root, renditions, paused) = {
             let inner = self.lock();
             let v = inner.kept.get(a).ok_or(LibraryError::NotFound)?;
@@ -1241,6 +1263,33 @@ impl Library {
             self.lock().settled(a, &root);
         }
         Ok(())
+    }
+
+    /// [`Library::finish_unkept`], on a node just started again, which knows nothing of what the
+    /// one before had left to let go of. Not while a change runs: the next one does it.
+    pub async fn finish_left(&self, daemon: &Daemon) {
+        if let Ok(_ops) = self.ops.try_lock() {
+            self.finish_unkept(daemon).await;
+        }
+    }
+
+    /// [`Library::finish_releases`] of each video that is not in the library: one whose publish
+    /// could neither be recorded nor let go of, which no pause or removal can name. What fails
+    /// again stays noted for the next time.
+    async fn finish_unkept(&self, daemon: &Daemon) {
+        let left: Vec<String> = {
+            let inner = self.lock();
+            let unkept = inner.unreleased.keys().filter(|a| !inner.kept.contains(a));
+            unkept.cloned().collect()
+        };
+        for a in left {
+            // Its error names the address, which is not logged from here.
+            if self.finish_releases(daemon, &a).await.is_err() {
+                crate::status!(
+                    "nutflixd: the node has not let go of all of a video it could not record yet"
+                );
+            }
+        }
     }
 
     /// Record `a` paused (`pause`), with the state it was in, before the node lets go of it.
@@ -1343,6 +1392,7 @@ impl Library {
     ) -> Result<u64, LibraryError> {
         parse_a_tag(a).map_err(|_| LibraryError::Invalid("a"))?;
         let _ops = self.ops.lock().await;
+        self.finish_unkept(daemon).await;
         let v = {
             let inner = self.lock();
             let v = inner.kept.get(a).cloned().ok_or(LibraryError::NotFound)?;
@@ -3054,13 +3104,14 @@ mod tests {
 
     /// A revision a publish started, could not record and could not let go of is let go of by the
     /// next pause or removal of the entry, though the entry is at another revision and the node
-    /// was started again since, which forgets what it had left to let go of.
+    /// was started again since, which forgets what it had left to let go of. With no entry, as
+    /// the node is started again.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_pause_and_a_removal_let_go_of_what_a_failed_publish_left() {
         let dir = tmp("left");
         let path = dir.join(KEPT_FILE);
         let creator = Keys::generate().public_key().to_hex();
-        let ids = ["paused-video-1", "removed-video-1"];
+        let ids = ["paused-video-1", "removed-video-1", "unkept-video-1"];
         let mut daemon = node(&dir).await;
         let mut kept = Kept::default();
         let mut left = Vec::new();
@@ -3075,7 +3126,9 @@ mod tests {
             let hash = iroh_blobs::HashAndFormat::raw(iroh_blobs::Hash::new(&new));
             let tags = daemon.node().blobs().tags();
             tags.set(tag, hash).await.unwrap();
-            kept.insert(entry(&a, &old, 1, 1));
+            if n < 2 {
+                kept.insert(entry(&a, &old, 1, 1));
+            }
             left.push((a, new));
         }
         kept.save(&path).unwrap();
@@ -3087,6 +3140,9 @@ mod tests {
         daemon = node(&dir).await;
         let roots = daemon.node().seeded_roots().await.unwrap();
         assert!(left.iter().all(|(_, new)| roots.contains(new)), "{roots:?}");
+        library.finish_left(&daemon).await;
+        let roots = daemon.node().seeded_roots().await.unwrap();
+        assert!(!roots.contains(&left[2].1) && roots.len() == 2, "{roots:?}");
 
         library.pause(&daemon, &left[0].0).await.unwrap();
         let roots = daemon.node().seeded_roots().await.unwrap();

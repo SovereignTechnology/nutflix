@@ -740,6 +740,7 @@ impl Manager {
             }
         };
         if let Some(daemon) = started {
+            self.library.finish_left(&daemon).await;
             self.library.set_cap(new.cap_bytes);
             let mut node = lock(&self.node);
             node.settings = new;
@@ -759,6 +760,7 @@ impl Manager {
             Ok(daemon) if self.is_stopping() => daemon.shutdown().await,
             // A stop that comes past this check waits for this call to end, then stops it.
             Ok(daemon) => {
+                self.library.finish_left(&daemon).await;
                 lock(&self.node).daemon = Some(daemon);
                 return Err(ErrorBody::about(ErrorCode::Internal, "settings"));
             }

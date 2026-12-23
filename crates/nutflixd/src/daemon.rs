@@ -4475,6 +4475,89 @@ mod tests {
         s.daemon.shutdown().await;
     }
 
+    /// A first publish that can be neither recorded nor let go of leaves no entry for a pause or
+    /// a removal to name: the next of them, though it finds nothing at its address, lets go of
+    /// what the publish left.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_first_publish_neither_recorded_nor_let_go_of_is_finished_by_the_next_change() {
+        use crate::library::{Library, LibraryError};
+
+        let s = Served::start_keyed("publish-left", unix_now() - 40, Some(Keys::generate())).await;
+        let _dir = Scratch(s.dir.clone());
+        let path = s.dir.join("kept.json");
+        let library = Library::open(&path, u64::MAX).unwrap();
+        let (event, m, _) = with_init(&s, unix_now() - 30, true).await;
+        s.relays.publish(&event).await.unwrap();
+        let left = || !s.daemon.lives.lock().unwrap().leaving.is_empty();
+
+        library.fail_next_commit();
+        let failing = &s.daemon.shared.fail_unseeds;
+        failing.store(1, std::sync::atomic::Ordering::SeqCst);
+        let e = library.keep_published(&s.daemon, &m).await.unwrap_err();
+        assert!(matches!(e, LibraryError::Io(_)), "{e}");
+        assert!(!path.exists(), "not recorded");
+        assert!(left(), "not let go of either");
+
+        let e = library.pause(&s.daemon, &m.a_tag()).await.unwrap_err();
+        assert!(matches!(e, LibraryError::NotFound), "{e}");
+        assert!(!left(), "let go of");
+        let roots = s.daemon.node().seeded_roots().await.unwrap();
+        assert!(!roots.contains(&m.root_hex()), "{roots:?}");
+        s.relays.shutdown().await;
+        s.daemon.shutdown().await;
+    }
+
+    /// A publish is always later than the entry it replaces, so that a viewer undoing a keep of
+    /// its own leaves it: here everything else in the entry is as the viewer wrote it, and the
+    /// clock has not moved past the viewer's write.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_publish_in_the_same_second_is_not_undone_by_a_viewer() {
+        use crate::keep::{Kept, KeptVideo, Reason, Reasons, video_files};
+        use crate::library::{Library, change_kept};
+        use crate::shared::Held;
+
+        let s =
+            Served::start_keyed("publish-second", unix_now() - 40, Some(Keys::generate())).await;
+        let _dir = Scratch(s.dir.clone());
+        let path = s.dir.join("kept.json");
+        let (event, m, _) = with_init(&s, unix_now() - 30, true).await;
+        s.relays.publish(&event).await.unwrap();
+        let (a, root) = (m.a_tag(), m.root_hex());
+        let (_, size) = video_files(&s.store, &root).unwrap();
+        let entry = |partial: bool, last_watched: u64| KeptVideo {
+            a: a.clone(),
+            root: root.clone(),
+            title: m.title.clone(),
+            size,
+            kept_at: 5,
+            last_watched,
+            renditions: None,
+            partial,
+            reasons: Reasons::of(Reason::Published),
+            paused: false,
+        };
+        // Kept in part, with the reason of the revision before it; the node starts on that.
+        let mut before = Kept::default();
+        before.insert(entry(true, 5));
+        before.save(&path).unwrap();
+        let library = Library::open(&path, u64::MAX).unwrap();
+        // The viewer keeps it whole; then the node publishes it.
+        let wrote = entry(false, unix_now() + 100);
+        let held = Held::try_take(&s.dir).unwrap().expect("no one holds it");
+        change_kept("viewer", &held, |k| k.insert(wrote.clone())).unwrap();
+        drop(held);
+        library.keep_published(&s.daemon, &m).await.unwrap();
+
+        let mut now = Kept::load(&path).unwrap();
+        let published = now.clone();
+        let v = published.get(&a).unwrap();
+        assert_eq!(v.last_watched, wrote.last_watched + 1, "{v:?}");
+        now.undo(&a, &before, |k| k.insert(wrote.clone()));
+        assert_eq!(now, published);
+        s.relays.shutdown().await;
+        s.daemon.shutdown().await;
+    }
+
     /// [`crate::library::Library::keep_published`] keeps a video for `published` only once its
     /// hash list and every file that names are in the store, and changes nothing of a video the
     /// command line names. A video kept for `published` that moves to another revision has the

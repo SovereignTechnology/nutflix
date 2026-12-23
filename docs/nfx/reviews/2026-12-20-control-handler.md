@@ -369,3 +369,33 @@ Four findings, each checked against the code first; all held.
 
 Found on reading: an `add` that replaces an entry a viewer kept for `published` at another
 revision now records that one first, as a publish does. No test of its own.
+
+## The pull request's fifth review (2026-12-22)
+
+Five findings, none Major, each checked against the code first.
+
+| # | Finding | Severity | Resolution |
+|---|---|---|---|
+| V1 | **A publish within the second of the viewer's write could be undone.** When the entry had the reason `published` already, only its time told the publish from the viewer's own write. In the case described its `kept_at` differs too; it does not when the node was started again since a viewer kept that revision in part. | Minor | **Fixed.** A publish is always later than the entry it replaces, by a second when the clock has not moved. Test: `a_publish_in_the_same_second_is_not_undone_by_a_viewer`. |
+| V2 | **A watch between a keep and its undo reads as a publish**, so the failed keep stays. Marked unverified by the reviewer. | Minor | **Not reached, not changed.** A viewer holds its list from the keep to the undo, and a second viewer on the directory gets no node (the blob store admits one), so it can watch nothing. Were it reached, keeping the entry is the safer mistake; the code says so. |
+| V3 | **A failed publish takes out a file it put back for an earlier publication** that had lost it. | Minor | **Said in `control.md` §4.9, not changed.** The store is as it was before, and nothing that was there goes. To spare every file the record named before would keep the files of a publish that failed twice: its first try recorded them, and nothing could delete them again. |
+| V4 | **A first publish neither recorded nor let go of was only logged.** No entry was there to pause or remove, and a node started again forgets what it had left to do. | Minor | **Fixed.** It is noted as any other is; the next publish, pause or removal of any video tries again (W1), or the node once `settings.set` has started it again. Tests: `a_first_publish_neither_recorded_nor_let_go_of_is_finished_by_the_next_change`, `a_pause_and_a_removal_let_go_of_what_a_failed_publish_left`. |
+| V5 | **Making room, the viewer stopped its own job for a video that stayed in the list** since a node had given it a reason. Its files were safe. | Trivial | **Fixed.** Only what left the list is let go of; one that stays keeps its reason in the viewer's list too, and makes no room any more. Test: `what_a_node_changed_in_the_list_since_stays_changed`, extended. |
+
+## The follow-up pull request's first review (2026-12-22)
+
+Four findings, none Major, on two points, each checked against the code first; both held.
+
+| # | Finding | Severity | Resolution |
+|---|---|---|---|
+| W1 | **`control.md` promised that V4's release is finished, "whatever that call answers".** A `publish` that fails before it keeps its video (no key, no relay) never reaches it, and one that is tried can fail again, which no reply says. | Minor | **Said in `control.md` §4.9, not changed.** It names the calls that try again, and says that a failure is on stderr alone and that the note is lost when nutflixd stops. A `publish` that tried first could fail in the same way, so the promise would still not hold. |
+| W2 | **A video that stays in the list as the viewer makes room (V5) was not seeded when the room was made at a start** or a settings change: the node had been started without it, and its tag was dropped. And a pause the node's user had given it was not taken over, so the viewer shared it, or did once it started its node again. | Minor | **Fixed.** The viewer's node takes it up at once, unless it is paused: then the node lets go of it, its files stay, and it is not started the next time. When it cannot let go of it: X2. Test: `a_video_that_stays_as_room_is_made_is_shared_unless_it_is_paused`. No test makes that release fail. |
+
+## The follow-up pull request's second review (2026-12-22)
+
+Two findings, none Major, each checked against the code first; both held.
+
+| # | Finding | Severity | Resolution |
+|---|---|---|---|
+| X1 | **A video that stays as the viewer makes room (W2) took over the reasons and the pause of the entry in `kept.json`, but not whether it is kept in part, its renditions or its size.** One the viewer had kept in part and a node had completed since was still taken for a partial one, so the viewer did not seed it until its next start, and its old size counted as the viewer made room again. | Minor | **Fixed.** The viewer takes the entry over as the file has it, which is what it reads at its next start. The test of W2 has such a video now. |
+| X2 | **W2 said that what the node could not let go of "is tried again", not when.** | Minor | **Said here, not changed.** Room made at the end of a play or at a removal: at the next of either (`retry_pending`). Room made as the viewer's node starts, or at a settings change: at the next of those (`settle`). Until then a paused video is neither announced nor started, but its tag stays, so a peer that knows its hashes can still fetch it. |
