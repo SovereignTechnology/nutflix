@@ -225,11 +225,15 @@ async function removeVideo(a) {
     $('title').textContent = '';
   }
   try {
-    // How many of its files stay: those that are not this app's to delete.
-    const stay = await invoke('remove', { a });
-    say(stay > 0
-      ? `Removed from the history. ${stay} of its files stay on this computer: this app has no record that it fetched them, or this node published them.`
-      : "Removed from the history, and this computer's copy deleted.");
+    // How many of its files went, and how many stay: those that are not this app's to delete.
+    // None of either does not mean that no file of it is here, so nothing is said of one then.
+    const { deleted, stay } = await invoke('remove', { a });
+    const files = (n) => `${n} file${n === 1 ? '' : 's'}`;
+    let said = 'Removed from the history';
+    if (deleted > 0) said += `, and ${files(deleted)} of it deleted from this computer`;
+    said += '.';
+    if (stay > 0) said += ` Still on this computer: ${files(stay)} of it that this app has no record of fetching, or that this node published.`;
+    say(said);
   } catch (e) {
     say(String(e));
   }

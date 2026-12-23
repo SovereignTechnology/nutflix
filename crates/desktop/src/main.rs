@@ -75,7 +75,7 @@ use http_body_util::BodyExt as _;
 use nfx_proto::Verified;
 use nfx_proto::manifest::Manifest;
 use nutflixd::daemon::{Config, Daemon, VideoState};
-use nutflixd::keep::{self, Budget, FsStore, History, Kept, KeptVideo, Written};
+use nutflixd::keep::{self, Budget, ContentStore as _, FsStore, History, Kept, KeptVideo, Written};
 use nutflixd::key;
 use nutflixd::library::{Protected, change_kept};
 use nutflixd::shared::{self, Held};
@@ -951,23 +951,33 @@ async fn sweep_store(lib: &Library, store: &FsStore, dir: &Path) -> Result<usize
     }
 }
 
+/// What came of a video's files as this app let it go.
+#[derive(Debug, Default)]
+struct Dropped {
+    /// How many were deleted.
+    deleted: usize,
+    /// Those that stay though no kept video uses them: this app did not put them in the store,
+    /// or `published.json` names them.
+    stay: BTreeSet<String>,
+}
+
 /// Delete the files of the video `root` that this app put in the store itself, but those a kept
 /// video or the one playing uses, whatever its address (two addresses may share a hash list),
-/// and those [`protected`] names ([`keep::delete_own_until`]). How many of its files stay
-/// though no kept video uses them. A video whose hash list this app did not put there loses
-/// nothing: a nutflixd may seed it from the same store. Nothing goes while `kept.json` cannot
-/// be read; nothing, an error, while which files `published.json` protects is not known. In
-/// steps of a second at most, each under the lock on `dir` ([`hold`]) and each reading again
-/// what is protected, so that a nutflixd on the same directory never waits long, and what it
-/// comes to protect in between is spared.
+/// and those [`protected`] names ([`keep::delete_own_until`]). A video whose hash list this app
+/// did not put there loses nothing: a nutflixd may seed it from the same store. Nothing goes
+/// while `kept.json` cannot be read; nothing, an error, while which files `published.json`
+/// protects is not known. In steps of a second at most, each under the lock on `dir`
+/// ([`hold`]) and each reading again what is protected, so that a nutflixd on the same
+/// directory never waits long, and what it comes to protect in between is spared.
 async fn delete_unowned(
     lib: &Library,
     store: &FsStore,
     dir: &Path,
     root: &str,
-) -> Result<usize, String> {
+) -> Result<Dropped, String> {
+    let mut dropped = Dropped::default();
     let Some(kept) = &lib.kept else {
-        return Ok(0);
+        return Ok(dropped);
     };
     loop {
         {
@@ -976,11 +986,13 @@ async fn delete_unowned(
             let there = protected(&held, kept, store)?;
             let mut roots = lib.protected_roots();
             roots.extend(there.roots.iter().map(String::as_str));
-            let (left, done) =
+            let (went, here, done) =
                 keep::delete_own_until(store, root, &roots, &there.files, Some(until))
                     .map_err(|e| format!("its files could not all be deleted: {e}"))?;
+            dropped.deleted += went.files;
             if done {
-                return Ok(left);
+                dropped.stay = here;
+                return Ok(dropped);
             }
         }
         tokio::time::sleep(shared::BETWEEN).await;
@@ -991,8 +1003,7 @@ async fn delete_unowned(
 /// kept or playing at the address stays, [`Daemon::release`]), then delete its files as
 /// [`delete_unowned`] does. It waits in [`Library::pending`] until both are done, so that
 /// what fails is tried again ([`retry_pending`]): an error then. While `kept.json` cannot be
-/// read it waits too, and nothing is let go of or deleted: the list may name it. How many of
-/// its files stay for good, as [`delete_unowned`] says.
+/// read it waits too, and nothing is let go of or deleted: the list may name it.
 async fn drop_video(
     lib: &mut Library,
     daemon: Option<&Daemon>,
@@ -1000,7 +1011,7 @@ async fn drop_video(
     dir: &Path,
     a: &str,
     root: &str,
-) -> Result<usize, String> {
+) -> Result<Dropped, String> {
     let key = (a.to_owned(), root.to_owned());
     lib.pending.insert(key.clone());
     if lib.kept.is_none() {
@@ -1013,9 +1024,9 @@ async fn drop_video(
             "the node could not let go of it ({e}); its files stay until it does"
         ));
     }
-    let left = delete_unowned(lib, store, dir, root).await?;
+    let dropped = delete_unowned(lib, store, dir, root).await?;
     lib.pending.remove(&key);
-    Ok(left)
+    Ok(dropped)
 }
 
 /// Try again what [`drop_video`] could not finish ([`Library::pending`]). A revision that
@@ -1296,6 +1307,15 @@ async fn undo_keep(
     Ok(())
 }
 
+/// What a removal did with the video's files, for the page: how many it deleted, and how many
+/// it found and left ([`Dropped`]). With neither, files of it may be here all the same: a
+/// revision that this app has let go of before is no longer known.
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+struct Removed {
+    deleted: usize,
+    stay: usize,
+}
+
 /// Remove the video `a`: from the kept list (saved before anything else: a removal the
 /// list does not record is no removal), then the node lets go of each revision of it there is
 /// and their files are deleted (but those another kept video or the one playing uses), and
@@ -1308,15 +1328,13 @@ async fn undo_keep(
 /// cannot be written, or its hash list cannot be read, so which files are its is not known),
 /// nothing changes, and the error says why. The revision kept here alone leaves `kept.json`:
 /// one a nutflixd on the same directory added or published at the address since stays its own.
-/// How many of its files stay, though no kept video uses them: those this app did not put in
-/// the store ([`delete_unowned`]), and those `published.json` names.
 async fn remove_video(
     lib: &mut Library,
     daemon: Option<&Daemon>,
     store: &FsStore,
     dir: &Path,
     a: &str,
-) -> Result<usize, String> {
+) -> Result<Removed, String> {
     if !lib.reload_kept(dir) {
         return Err(format!(
             "{UNREADABLE}; this computer's copy is left as it is"
@@ -1352,10 +1370,13 @@ async fn remove_video(
         .filter(|(p, _)| p == a)
         .map(|(_, root)| root.clone())
         .collect();
-    let (mut left, mut failed) = (0, None);
+    let (mut all, mut failed) = (Dropped::default(), None);
     for root in &roots {
         match drop_video(lib, daemon, store, dir, a, root).await {
-            Ok(stay) => left += stay,
+            Ok(one) => {
+                all.deleted += one.deleted;
+                all.stay.extend(one.stay);
+            }
             Err(e) => failed = failed.or(Some(e)),
         }
     }
@@ -1368,11 +1389,16 @@ async fn remove_video(
     {
         lib.history = before;
         return Err(format!(
-            "this computer's copy is gone, but the history could not be saved: {e}"
+            "it is still in the history, which could not be saved: {e}"
         ));
     }
     retry_pending(lib, daemon, store, dir).await;
-    Ok(left)
+    // One that stayed for one revision may have gone with another.
+    all.stay.retain(|f| store.has(f));
+    Ok(Removed {
+        deleted: all.deleted,
+        stay: all.stay.len(),
+    })
 }
 
 fn plain(status: StatusCode, text: &str) -> Response<Vec<u8>> {
@@ -1852,10 +1878,10 @@ fn history_items(
 /// Remove a video from the history, and this computer's copy with it: it is no longer
 /// kept or seeded, and its files are deleted ([`remove_video`]), but never those this app did
 /// not fetch, nor those of a video this node published. The page stops it first if it is
-/// playing. How many of its files stay, which the page says. An error says what is left to do;
-/// removing it again does it.
+/// playing, and says what came of it. An error says what is left to do; removing it again does
+/// it.
 #[tauri::command]
-async fn remove(state: State<'_, AppState>, a: String) -> Result<usize, String> {
+async fn remove(state: State<'_, AppState>, a: String) -> Result<Removed, String> {
     // One at a time with settings changes: no node is started on a kept list this changes.
     let _ops = state.ops.lock().await;
     let daemon = state.daemon().await;
@@ -2164,10 +2190,10 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{
-        DEFAULT_CAP_GIB, Decision, Library, PAUSED, Play, SETTINGS_VERSION, Settings, SettingsForm,
-        UNREADABLE, UNREADABLE_PUBLISHED, checked, drop_video, end_play, history_items,
-        keep_playing, keep_state, load_fetched, load_settings, remove_video, retry_pending,
-        served_file, sweep_store, to_start,
+        DEFAULT_CAP_GIB, Decision, Library, PAUSED, Play, Removed, SETTINGS_VERSION, Settings,
+        SettingsForm, UNREADABLE, UNREADABLE_PUBLISHED, checked, drop_video, end_play,
+        history_items, keep_playing, keep_state, load_fetched, load_settings, remove_video,
+        retry_pending, served_file, sweep_store, to_start,
     };
     use nutflixd::daemon::{Config, Daemon, VideoState};
     use nutflixd::keep::{self, ContentStore as _, FsStore, History, Kept, KeptVideo};
@@ -2743,10 +2769,11 @@ mod tests {
         std::fs::write(dir.join("kept.json"), saved).unwrap();
 
         // Removed: off the list, saved, out of the history, and the files another address
-        // keeps under the same root stay.
-        remove_video(&mut lib, None, &store, &dir, "one")
-            .await
-            .unwrap();
+        // keeps under the same root stay, and are not counted.
+        assert_eq!(
+            remove_video(&mut lib, None, &store, &dir, "one").await,
+            Ok(Removed::default())
+        );
         let on_disk = Kept::load(&dir.join("kept.json")).unwrap();
         assert!(!on_disk.contains("one") && on_disk.contains("two"));
         assert!(lib.history.get("one").is_none());
@@ -2754,9 +2781,13 @@ mod tests {
         assert_eq!(lib.removals.get("one"), Some(&1));
 
         // The last owner gone, so are its files.
-        remove_video(&mut lib, None, &store, &dir, "two")
-            .await
-            .unwrap();
+        assert_eq!(
+            remove_video(&mut lib, None, &store, &dir, "two").await,
+            Ok(Removed {
+                deleted: 3,
+                stay: 0
+            })
+        );
         assert!(!store.dir().join(&root).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3816,7 +3847,7 @@ mod tests {
     /// file of the other's in it. Removed by the user, or making room (at the end of a play, or
     /// as the node starts), both leave the list, and only what this app fetched is deleted. A
     /// segment it fetched for the other program's video stays too. A removal says how many
-    /// files stay.
+    /// files went, and how many stay.
     #[tokio::test]
     async fn a_removal_and_making_room_leave_what_the_viewer_did_not_fetch() {
         for how in ["removed", "room at an end", "room at a start"] {
@@ -3840,9 +3871,13 @@ mod tests {
             .unwrap();
             match how {
                 "removed" => {
-                    let theirs = remove_video(&mut lib, None, &store, &dir, "theirs").await;
-                    let ours = remove_video(&mut lib, None, &store, &dir, "ours").await;
-                    assert_eq!((theirs, ours), (Ok(3), Ok(1)));
+                    for (a, deleted, stay) in [("theirs", 0, 3), ("ours", 2, 1)] {
+                        assert_eq!(
+                            remove_video(&mut lib, None, &store, &dir, a).await,
+                            Ok(Removed { deleted, stay }),
+                            "{a}"
+                        );
+                    }
                 }
                 "room at an end" => {
                     lib.over_cap = Some(0);
@@ -3870,6 +3905,41 @@ mod tests {
             assert!(store.has(&shared) && !store.has(&ours), "{how}");
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// Two revisions of a video go at once, the kept one and the one playing. A file of another
+    /// program's that both have stays, and is counted once.
+    #[tokio::test]
+    async fn a_file_that_two_revisions_have_is_counted_once() {
+        let dir = tmp("both-have");
+        let shared = put(&node_store(&dir), b"in both");
+        let store = own_store(&dir);
+        let revision = |own: &str| {
+            let files = [shared.clone(), put(&store, own.as_bytes())].map(|sha| {
+                serde_json::json!({ "name": sha, "role": "segment", "sha256": sha, "size": 7 })
+            });
+            let list = serde_json::json!({
+                "v": 1, "video": "nfx:testnet:1:v", "files": files, "renditions": [],
+            });
+            put(&store, list.to_string().as_bytes())
+        };
+        let (kept, played) = (revision("first"), revision("later"));
+        let mut lib = library(&dir);
+        lib.commit_kept(&dir, |k| {
+            k.insert(kept_video("v", &kept));
+        })
+        .await
+        .unwrap();
+        lib.play = playing("v", &played);
+        assert_eq!(
+            remove_video(&mut lib, None, &store, &dir, "v").await,
+            Ok(Removed {
+                deleted: 4,
+                stay: 1
+            })
+        );
+        assert!(store.has(&shared) && !store.has(&kept) && !store.has(&played));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Without its list the viewer takes nothing in the store for its own, and deletes nothing:
@@ -3905,7 +3975,12 @@ mod tests {
             lib.play = playing("v", &root);
             end_play(&mut lib, None, &store, &dir).await.unwrap();
             assert!(lib.pending.is_empty(), "{how}");
-            assert_eq!(remove_video(&mut lib, None, &store, &dir, "v").await, Ok(0));
+            // Its play over, the revision is not known any more: the removal says nothing of a
+            // copy that went, or of one that stays.
+            assert_eq!(
+                remove_video(&mut lib, None, &store, &dir, "v").await,
+                Ok(Removed::default())
+            );
             assert!(keep::is_whole(&store, &root), "{how}");
             // What it fetches from now on is its own again, listed or not.
             let (next, _) = small_video(&store, "next");

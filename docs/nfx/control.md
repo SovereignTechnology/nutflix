@@ -534,15 +534,19 @@ put there too: a node fetches a video's hash list first, so one that another pro
 loses nothing, not even what the viewer fetched for it. That holds for every deletion of the
 viewer's: at the end of a play, for a removal, to make room, and at its start, which clears
 what plays left behind when it stopped before they ended. Another program's temporary files
-stay as well. A list that is missing, cannot be read or misses a file never leads to a
-deletion: the file stays, and the viewer's README says how to clear such files by hand. A
-removal of a video in the shared library that `nutflixd` fetched takes it off the list, its
-files stay, and the viewer says so.
+stay as well. A file that the list does not name stays, and so does everything that was in the
+store before the viewer started, when the list is missing or cannot be read then: the viewer's
+README says how to clear the store by hand. A removal of a video in the shared library that
+`nutflixd` fetched takes it off the list, its files stay, and the viewer says so.
 **Known limits:** the viewer cannot know that a node came to count on a file after the viewer
 fetched it. A video the viewer put in the store first, and that a command line names later
 (or one that shares files with it), is still the viewer's to delete, and the node then has to
-fetch it again. Give a node that seeds from its command line a store of its own. And a viewer
-built before this deletes, at its start, every file its two lists do not name.
+fetch it again. The same happens in two rare cases, since no lock covers what the two write to
+the store. The node puts a file there just as the viewer deletes its own of the same name. Or
+the viewer drops a damaged hash list of the node's and ends before it has a good one: the one
+that its next start fetches counts as the viewer's. Give a node that seeds from its command line
+a store of its own. And a viewer built before this deletes, at its start, every file its two
+lists do not name.
 
 ### 4.8 `remove` (destructive)
 

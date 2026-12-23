@@ -18,7 +18,9 @@ use crate::store::is_sha256_name;
 /// They are listed in a file of the program's own, a line each (`<sha256> <nanoseconds since
 /// 1970>`), added once the content file is in its place, never before. So whatever goes wrong
 /// (a crash in between, a list that is lost or damaged, a store copied without its times)
-/// makes one of its files look like another's, and never the other way round.
+/// makes one of its files look like another's, and never the other way round. Only this goes
+/// the other way: the program drops a damaged file of another's, and ends before it has put a
+/// good one there. The one its next start puts there counts as its own.
 ///
 /// The default is a list in memory alone: what this process puts there, forgotten with it.
 #[derive(Debug, Default)]
@@ -32,7 +34,7 @@ struct Files {
     /// Each file by name, and its modification time in nanoseconds since 1970.
     ours: BTreeMap<String, u128>,
     /// Files of others that this program dropped because they were damaged: a good copy it puts
-    /// in the place of one stays theirs.
+    /// in the place of one stays theirs, as long as this process runs.
     others: BTreeSet<String>,
     /// The list, open to add to, once something was added.
     log: Option<File>,
@@ -86,23 +88,40 @@ impl Written {
     /// it is new there or replaces one of this program's. One that another program put there
     /// meanwhile, or that is there damaged, is replaced and stays that program's.
     pub(crate) fn place(&self, name: &str, tmp: &Path, path: &Path) -> io::Result<()> {
+        self.place_by(name, tmp, path, |tmp, path| fs::hard_link(tmp, path))
+    }
+
+    /// [`Written::place`], with `link` to make the hard link.
+    fn place_by(
+        &self,
+        name: &str,
+        tmp: &Path,
+        path: &Path,
+        mut link: impl FnMut(&Path, &Path) -> io::Result<()>,
+    ) -> io::Result<()> {
         let mut files = self.lock();
         let at = modified(&fs::symlink_metadata(tmp)?);
-        // A hard link never replaces a file, so it tells whether this one is new.
-        let ours = match fs::hard_link(tmp, path) {
-            Ok(()) => {
+        let mut again = 5;
+        let ours = loop {
+            // A hard link never replaces a file, so it tells whether this one is new.
+            let Err(refused) = link(tmp, path) else {
                 let _ = fs::remove_file(tmp);
-                true
-            }
-            // There already, or a filesystem without hard links.
-            Err(_) => {
-                let ours = match fs::symlink_metadata(path) {
-                    Ok(there) => files.is_ours(name, &there),
-                    Err(e) => e.kind() == io::ErrorKind::NotFound,
-                };
-                fs::rename(tmp, path)?;
-                ours
-            }
+                break true;
+            };
+            let in_the_way = refused.kind() == io::ErrorKind::AlreadyExists;
+            let ours = match fs::symlink_metadata(path) {
+                Ok(there) => files.is_ours(name, &there),
+                // Another program dropped the one in the way, and may put its own there next:
+                // only a link tells which of the two is there first.
+                Err(e) if in_the_way && e.kind() == io::ErrorKind::NotFound && again > 0 => {
+                    again -= 1;
+                    continue;
+                }
+                // New, as far as a filesystem without hard links lets it be told.
+                Err(e) => !in_the_way && e.kind() == io::ErrorKind::NotFound,
+            };
+            fs::rename(tmp, path)?;
+            break ours;
         };
         if let Some(at) = at
             && ours
@@ -320,6 +339,47 @@ mod tests {
         other.raw_write(&b, b"b").unwrap();
         age(&other, &b);
         assert!(!store.wrote(&b) && store.get(&b).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Two programs put a damaged file right at once. The other drops it as this one finds it
+    /// in the way, and has its own there before this one tries again: the file is not ours. One
+    /// that is in the way of every link and never there to look at is not ours either; one that
+    /// is new on a filesystem without hard links is.
+    #[test]
+    fn a_file_put_there_as_the_one_in_the_way_was_dropped_is_not_ours() {
+        let dir = tmp("dropped");
+        let other = FsStore::open(dir.join("store")).unwrap();
+        let store = recording(&dir);
+        let bytes = b"put right by both";
+        let name = hex::encode(nfx_proto::sha256(bytes));
+        let path = store.dir().join(&name);
+        let place = |link: &mut dyn FnMut(&Path, &Path) -> io::Result<()>| {
+            let _ = fs::remove_file(&path);
+            fs::write(dir.join("new"), bytes).unwrap();
+            let written = store.written().unwrap();
+            written
+                .place_by(&name, &dir.join("new"), &path, link)
+                .unwrap();
+            assert!(store.get(&name).is_ok() && !dir.join("new").exists());
+            store.wrote(&name)
+        };
+        let in_the_way = || Err(io::ErrorKind::AlreadyExists.into());
+
+        let mut links = 0;
+        let ours = place(&mut |new, there| {
+            links += 1;
+            if links == 1 {
+                return in_the_way();
+            }
+            other.raw_write(&name, bytes).unwrap();
+            fs::hard_link(new, there)
+        });
+        assert_eq!((links, ours), (2, false));
+        assert!(!place(&mut |_, _| in_the_way()));
+        assert!(place(&mut |_, _| Err(
+            io::ErrorKind::PermissionDenied.into()
+        )));
         let _ = fs::remove_dir_all(&dir);
     }
 

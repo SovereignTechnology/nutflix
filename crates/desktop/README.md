@@ -81,7 +81,7 @@ The data directory is the app's data dir, or `NUTFLIX_VIEWER_DATA`:
 | `settings.json` | `version` (1; a file without it is from before keeping, and sharing turns on when it is read), `relays` (Nostr scoped relays), `iroh_relays` (the network's own iroh relays; none disables relaying, so direct connections only), `share` (keep and seed what is watched; `true` unless turned off), `keep_notice_seen` (the user answered the notice; nothing is kept before), `cap_gib` (disk space for kept videos), and for seeder ratings `rating_root` (the user's key, hex; unset = off), `rating_trusted` (more keys, hex) and `general_relays`. Written whole and atomically. |
 | `kept.json` | The kept videos: `a`, `root` (the revision kept), `title`, `size` (bytes, once whole), `kept_at`, `last_watched`, `renditions` (those that played; absent: every one) and `partial` (kept as far as it played; absent: false). An entry that is not `partial` is seeded again at start while sharing is on, bound to that revision and those renditions: from the store when whole, its missing files fetched first otherwise (a keep the app closed during finishes then), a file that does not match its sha256 fetched again. A `partial` entry stays on this computer as it is: at start it is neither fetched further nor seeded. A file that cannot be read is never taken for an empty one: nothing is kept, let go or deleted (no start-up sweep, and no seeded video's tags dropped, either) until it can be read, and it is never written over meanwhile. |
 | `history.json` | What was watched: `a`, `title`, `position` (seconds), `watched_at`. Never published. |
-| `fetched.txt` | The files in `store/` that the app put there itself, a line each: the sha256 and the file's modification time. They are the only files the app ever deletes, but for one that no longer matches its sha256, which it drops to fetch it again. Without this file, or while it cannot be read, everything in the store stays. |
+| `fetched.txt` | The files in `store/` that the app put there itself, a line each: the sha256 and the file's modification time. They are the only files the app ever deletes, but for one that no longer matches its sha256, which it drops to fetch it again. When this file is missing or cannot be read as the app starts, everything that is in the store by then stays; what the app fetches after that is its own to delete as ever. |
 | `store/` | Content by sha256: the kept videos, the one playing, and whatever another program put there. At start the app deletes what it fetched itself for videos that are not kept, and nothing else ("Clearing old files" below). `store/.nutflixd/` holds iroh-blobs' index. A data directory made before the rename has `store/.nfxd/` instead: it is kept and used as long as there is no `store/.nutflixd/` (with both, `.nutflixd` is used). |
 
 `NFX_DESKTOP_DATA`, the variable's name while nutflix-viewer was nfx-desktop, is read when
@@ -92,7 +92,7 @@ The data directory is the app's data dir, or `NUTFLIX_VIEWER_DATA`:
 A `nutflixd` may seed videos from this store that only its command line names, so the app
 deletes a file only when `fetched.txt` says that the app put it there, as the file is now. It
 looks at the video as a whole first: when another program put its hash list there, no file of
-it goes. Everything else stays, and takes space, until you delete it yourself:
+it goes. Everything else stays, and takes space, until you clear the store yourself:
 - what the app fetched before it kept `fetched.txt` (0.1.5's viewer deleted nothing, so every
   video ever played in it is still there);
 - a video a `nutflixd` fetched, also after you remove it from the History;
@@ -100,40 +100,20 @@ it goes. Everything else stays, and takes space, until you delete it yourself:
   before the store was copied with a tool that does not keep modification times exactly;
 - `.tmp-…` files that a program left when it was stopped in the middle of a write.
 
-**Known limit:** the app cannot know that a `nutflixd` came to use a video after the app fetched
-it. When you name a video on a `nutflixd` command line that this app put in the store, the app
-still deletes it when its play ends, when it makes room or when you remove it, and the node has
-to fetch it again. Give such a node a store of its own.
+**Known limit:** the app cannot know that a `nutflixd` came to use a file after the app fetched
+it. When a video you name on a `nutflixd` command line is one that this app put in the store, or
+shares files with one, the app still deletes the files it fetched when its own play of that video
+ends, when it makes room or when you remove it, and the node has to fetch them again. Give such a
+node a store of its own.
 
-To clear the store by hand, close the app first. Do it only if no `nutflixd` uses this store:
-nothing here says which files such a node needs. (Give it a store of its own first.)
-- **Everything at once:** delete the `store/` directory, unless there is a `published.json`
-  beside it: this computer's copy of a published video may be the only one. Kept videos are
-  fetched again at the next start, from whoever seeds them then; one kept in part, when you
-  play it.
-- **Only what nothing uses:** this lists those files in `unused.txt` and deletes nothing (it
-  needs `jq`). It keeps every file of a kept or published video off the list, and fails, with
-  no list, when it cannot tell which those are.
+To clear the store by hand, close the app and delete the whole `store/` directory. Kept videos
+are fetched again at the next start, from whoever seeds them then; one kept in part, when you
+play it. Do not do it
+- if there is a `published.json` beside it: this computer's copy of a published video may be the
+  only one;
+- if a `nutflixd` uses this store: it needs its files, and nothing here says which they are.
 
-  ```sh
-  cd "<data directory>"
-  bash -euo pipefail >unused.new <<'END' && mv unused.new unused.txt
-  roots=$([ ! -e kept.json ] || jq -r '.[].root' kept.json)
-  named=$roots
-  if [ -e published.json ]; then
-    named+=$'\n'$(jq -r '.videos[][]' published.json)
-    roots+=$'\n'$(jq -r '.files_unknown // [] | .[]' published.json)
-  fi
-  for root in $roots; do
-    named+=$'\n'$(jq -r '.files[].sha256' "store/$root")$'\n'$root
-  done
-  ls -A store | grep -E '^([0-9a-f]{64}|\.tmp-.*)$' |
-    grep -vxF -f <(printf '%s\n' "$named") || [ $? -eq 1 ]
-  END
-  ```
-
-  Then, if you agree with the list, `(cd store && xargs -r rm -- <../unused.txt)` deletes
-  those files.
+There is no safe way to clear only a part of it by hand.
 
 ## Security
 

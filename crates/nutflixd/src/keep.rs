@@ -778,8 +778,9 @@ fn delete_members(
 
 /// Delete the files of the video `root` that this program put in the store itself
 /// ([`FsStore::wrote`]) and that neither a video in `keep` (roots) nor `spare` names, in
-/// steps as [`delete_video_until`]: how many of its files stay all the same, though no video in
-/// `keep` uses them, and whether nothing is left to do.
+/// steps as [`delete_video_until`]: what went, which of its files are still here though no video
+/// in `keep` uses them (once nothing is left to do, those that stay), and whether nothing is
+/// left to do.
 ///
 /// A video whose hash list another program put there is that program's, and all its files
 /// stay, those this one fetched for it too: a node fetches a video's hash list first, and one
@@ -792,28 +793,28 @@ pub fn delete_own_until(
     keep: &[&str],
     spare: &BTreeSet<String>,
     until: Option<Instant>,
-) -> io::Result<(usize, bool)> {
-    let stay = |files: &BTreeSet<String>, used: &BTreeSet<String>| {
-        let unused = files.iter().filter(|f| !used.contains(*f));
-        unused.filter(|f| store.has(f)).count()
+) -> io::Result<(Deleted, BTreeSet<String>, bool)> {
+    let here = |mut files: BTreeSet<String>, used: &BTreeSet<String>| {
+        files.retain(|f| !used.contains(f) && store.has(f));
+        files
     };
     if !store.wrote(root) {
         if !store.has(root) {
-            return Ok((0, true));
+            return Ok((Deleted::default(), BTreeSet::new(), true));
         }
         // Nothing of it goes, whatever its hash list says, or if it cannot be read.
         let files = owned_files(store, root).ok().flatten();
         let files = files.unwrap_or_else(|| BTreeSet::from([root.to_owned()]));
         let used = files_of(store, keep).unwrap_or_default();
-        return Ok((stay(&files, &used), true));
+        return Ok((Deleted::default(), here(files, &used), true));
     }
     let Some(files) = owned_files(store, root)? else {
-        return Ok((0, true));
+        return Ok((Deleted::default(), BTreeSet::new(), true));
     };
     let used = files_of(store, keep)?;
     let may_go = |f: &str| !used.contains(f) && !spare.contains(f) && store.wrote(f);
-    let (_, done) = delete_members(store, root, &files, may_go, until)?;
-    Ok((stay(&files, &used), done))
+    let (deleted, done) = delete_members(store, root, &files, may_go, until)?;
+    Ok((deleted, here(files, &used), done))
 }
 
 /// Delete the store's file `sha`: the bytes it took, or `None` when it was not there. One
@@ -1635,7 +1636,7 @@ mod tests {
 
     /// A video another program put in the store loses nothing, a file this one fetched for it
     /// included; one this program put there loses only the files it put there. Each says how
-    /// many stay that no kept video uses.
+    /// many went, and which stay that no kept video uses.
     #[test]
     fn a_deletion_of_our_own_leaves_what_another_program_put_there() {
         let dir = tmp("own");
@@ -1648,27 +1649,29 @@ mod tests {
         store.put(b"fetched here").unwrap();
         let ours = put_video(&store, "ours", &[shared, b"ours alone"], true);
         let own = |root: &str, keep: &[&str], spare: &BTreeSet<String>| {
-            delete_own_until(&store, root, keep, spare, None).unwrap()
+            let (went, stay, done) = delete_own_until(&store, root, keep, spare, None).unwrap();
+            assert!(done && stay.iter().all(|f| store.has(f)));
+            (went.files, stay.len())
         };
 
-        assert_eq!(own(&theirs, &[], &none), (3, true), "all of it stays");
+        assert_eq!(own(&theirs, &[], &none), (0, 3), "all of it stays");
         assert!(is_whole(&store, &theirs));
         // Its hash list damaged, it is no less the other's.
         let path = store.dir().join(&theirs);
         let good = fs::read(&path).unwrap();
         fs::write(&path, b"{").unwrap();
-        assert_eq!(own(&theirs, &[], &none), (1, true));
+        assert_eq!(own(&theirs, &[], &none), (0, 1));
         assert!(store.has(&theirs));
         fs::write(&path, &good).unwrap();
 
         // Kept, all of it is used; to be spared, all of it stays and is counted.
-        assert_eq!(own(&ours, &[&ours], &none), (0, true));
+        assert_eq!(own(&ours, &[&ours], &none), (0, 0));
         let (spare, _) = video_files(&store, &ours).unwrap();
-        assert_eq!(own(&ours, &[], &spare), (3, true));
+        assert_eq!(own(&ours, &[], &spare), (0, 3));
         assert!(is_whole(&store, &ours));
-        assert_eq!(own(&ours, &[], &none), (1, true), "the one there before it");
+        assert_eq!(own(&ours, &[], &none), (2, 1), "the one there before it");
         assert!(!store.has(&ours) && is_whole(&store, &theirs));
-        assert_eq!(own(&ours, &[], &none), (0, true), "nothing left to find");
+        assert_eq!(own(&ours, &[], &none), (0, 0), "nothing left to find");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1708,9 +1711,12 @@ mod tests {
         // The same of this program's own, one video at a time, and of a sweep over two of them.
         let y = put_video(&store, "y", &[b"four", b"five"], true);
         let z = put_video(&store, "z", &[b"six", b"seven"], true);
-        let own = || delete_own_until(&store, &y, &[], &none, Some(now)).unwrap();
-        assert_eq!(own(), (2, false));
-        assert_eq!(own(), (0, true));
+        let own = || {
+            let (went, here, done) = delete_own_until(&store, &y, &[], &none, Some(now)).unwrap();
+            (went.files, here.len(), done)
+        };
+        assert_eq!(own(), (1, 2, false));
+        assert_eq!(own(), (2, 0, true));
         let w = put_video(&store, "w", &[b"eight", b"nine"], true);
         let mut went = 0;
         for step in 1.. {
