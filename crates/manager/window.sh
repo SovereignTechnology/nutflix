@@ -52,7 +52,8 @@ fi
 window() {
     local name=$1
     shift
-    "${own_space[@]}" strace -f -qq --signal=none -s 200 -o "$work/$name.calls" \
+    # With -o it would ignore the signal that ends it, and the window with it, but for -I 2.
+    "${own_space[@]}" strace -I 2 -f -qq --signal=none -s 200 -o "$work/$name.calls" \
         -e trace=landlock_restrict_self,seccomp,execve,socket,connect,openat "$bin" "$@" >"$work/$name.said" 2>&1 &
     window=$!
     started+=("$window")

@@ -1045,7 +1045,13 @@ mod tests {
         let heard = node.accept().unwrap_err().kind();
         assert_eq!(heard, std::io::ErrorKind::WouldBlock);
         drop(node);
-        assert!(path.exists() && !listens(&path), "left behind");
+        assert!(path.exists());
+        // A program another test starts at this moment holds a copy until it runs.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while listens(&path) && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!listens(&path), "left behind");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -26,8 +26,11 @@ address and the list of videos it seeds are public. Turn seeding off in Options.
 
 pub fn overview(app: &mut App, ui: &mut egui::Ui) {
     ui.heading("Node");
+    // With a limit its text is wrapped: what the sandbox does not hold ends the longest line.
+    let width = ui.available_width();
     Grid::new("overview")
         .num_columns(2)
+        .max_col_width(width)
         .spacing([24.0, 6.0])
         .show(ui, |ui| {
             ui.label("Node");

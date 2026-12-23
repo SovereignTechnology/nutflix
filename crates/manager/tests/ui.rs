@@ -81,6 +81,34 @@ fn titles_and_notices_fit_the_window_as_it_opens() {
     );
 }
 
+/// So does the longest line of the overview: what the sandbox does not hold on X11 is its end.
+#[test]
+fn the_overview_is_read_whole_in_the_window_as_it_opens() {
+    let inside = Hardened {
+        sandbox: nutflix_manager::sandbox::Sandbox::On {
+            landlock: 7,
+            calls: true,
+            x11: true,
+        },
+        ..Hardened::default()
+    };
+    let mut app = App::detached(Target::Demo, inside);
+    let why = "the node said something long. ".repeat(12);
+    app.state.reduce(Msg::Down(why.trim_end().into()));
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(980.0, 640.0))
+        .with_context_setup(nutflix_manager::theme::install)
+        .build_ui_state(|ui, app: &mut App| app.draw(ui), app);
+    h.run();
+    for line in [
+        "type into your other windows (X11, Landlock 7)",
+        "not connected: the node said",
+    ] {
+        let line = h.get_by_label_contains(line).rect();
+        assert!(line.right() <= 980.0, "{line:?}");
+    }
+}
+
 /// Click the button `name`: the last one drawn, which is a dialog's while one is open.
 fn click(h: &mut Harness<'static, App>, name: &str) {
     h.get_all_by_label(name).last().unwrap().click();
