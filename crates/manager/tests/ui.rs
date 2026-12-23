@@ -131,6 +131,21 @@ fn looked_up(fake: Fake) -> (Harness<'static, App>, Fake) {
     (h, fake)
 }
 
+/// What a video's row says of the bytes sent: a dash for a node that does not count them, not 0.
+#[test]
+fn what_was_sent_is_shown_and_unknown_is_not_nothing() {
+    let (app, _) = connected(Fake::new(), Tab::Library);
+    assert_eq!(app.state.rows[0].sent, Some(7 << 30));
+    let mut h = harness(app);
+    h.get_by_label("Sent");
+    h.get_by_label("7.0 GiB");
+    let dashes = h.query_all_by_label("–").count();
+    h.state_mut().state.rows[0].sent = None;
+    h.run();
+    assert!(h.query_by_label("7.0 GiB").is_none());
+    assert_eq!(h.query_all_by_label("–").count(), dashes + 1);
+}
+
 /// The address of the fake creator's video `id`, in the library or not.
 fn published(h: &Harness<'static, App>, id: &str) -> String {
     let c = h.state().state.creator.as_ref().expect("a creator shown");
