@@ -79,16 +79,23 @@ fn run() -> Result<(), String> {
     });
 
     let tray_there = Arc::new(AtomicBool::new(true));
+    // Whether this desktop was seen to have a tray: on one that has none this ends at once.
+    let mut tray_seen = false;
     let mut icon: Option<Handle<Icon>> = None;
     let mut last = Instant::now();
     loop {
         if tray_there.load(Ordering::Relaxed) && socket().is_some_and(|s| node_there(&s)) {
-            last = Instant::now();
             if icon.is_none() {
-                let shown = Icon::new(Arc::clone(&tray_there))
-                    .spawn()
-                    .map_err(|e| format!("this desktop shows no tray icon: {e}"))?;
-                icon = Some(shown);
+                let new = Icon::new(Arc::clone(&tray_there)).assume_sni_available(tray_seen);
+                match new.spawn() {
+                    Ok(shown) => icon = Some(shown),
+                    // It was there, and went as the icon came to it.
+                    Err(ksni::Error::Watcher(zbus::fdo::Error::NoReply(_))) => tray_seen = true,
+                    Err(e) => return Err(format!("this desktop shows no tray icon: {e}")),
+                }
+            }
+            if icon.is_some() {
+                last = Instant::now();
             }
         }
         if last.elapsed() >= GONE || icon.as_ref().is_some_and(Handle::is_closed) {
@@ -276,13 +283,14 @@ impl ksni::Tray for Icon {
             }
             .into(),
             MenuItem::Separator,
-            // Two clicks: it seeds and downloads nothing until it is started again.
+            // Two clicks: it seeds and downloads nothing until it is started again, and a
+            // publish it is at is cut off.
             SubMenu {
                 label: "Stop node".into(),
                 visible: may_stop,
                 submenu: vec![
                     StandardItem {
-                        label: "Stop seeding and downloading now".into(),
+                        label: "Stop seeding, downloading and publishing now".into(),
                         activate: Box::new(Self::stop),
                         ..StandardItem::default()
                     }
@@ -298,11 +306,17 @@ impl ksni::Tray for Icon {
         self.tray_there.store(true, Ordering::Relaxed);
     }
 
-    /// The desktop's tray went. It comes back when the shell only started again, not when the
-    /// session ended ([`run`] waits as long as for a node); an error is the end.
+    /// The desktop's tray went, maybe just as the icon came to it. It comes back when the shell
+    /// only started again, not when the session ended ([`run`] waits as long as for a node). Any
+    /// other error is the end.
     fn watcher_offline(&self, reason: OfflineReason) -> bool {
+        use zbus::fdo::Error::{NoReply, ServiceUnknown};
         self.tray_there.store(false, Ordering::Relaxed);
-        matches!(reason, OfflineReason::No)
+        matches!(
+            reason,
+            OfflineReason::No
+                | OfflineReason::Error(ksni::Error::Watcher(NoReply(_) | ServiceUnknown(_)))
+        )
     }
 }
 

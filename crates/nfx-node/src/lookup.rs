@@ -38,9 +38,11 @@ pub const OVERALL_PER_SEC: u64 = 4;
 pub const ANSWER_AGAIN_SECS: u64 = 10;
 /// How long an answered ask is remembered.
 pub const SEEN_SECS: u64 = 120;
-/// A tell embeds the newest beacon only if it has this long to live, so that it is still useful
-/// to a viewer whose clock differs by up to 30 s. Otherwise a new one is signed.
-pub const MIN_BEACON_LIFE: u64 = 30;
+/// A tell embeds the newest beacon only if it has more than this long to live as the tell is
+/// signed (NFX-17 §3); otherwise a new one is signed. A copy of the tell may go out up to
+/// [`ANSWER_AGAIN_SECS`] later, so every copy leaves with more than 30 s to live: unexpired for a
+/// viewer whose clock runs up to 30 s ahead, less the time the copy takes to arrive.
+pub const MIN_BEACON_LIFE: u64 = 30 + ANSWER_AGAIN_SECS;
 
 /// Answered asks remembered at once; past this the oldest go.
 const MAX_ANSWERED: usize = 8192;
@@ -259,7 +261,7 @@ impl Book {
             return None;
         };
 
-        if video.expiration.saturating_sub(now) < MIN_BEACON_LIFE {
+        if video.expiration.saturating_sub(now) <= MIN_BEACON_LIFE {
             let tags = beacon::tags(&shape.a, now, BEACON_TTL).ok()?;
             let fresh =
                 Event::sign(secret, now, KIND_BEACON, tags, video.content.to_content()).ok()?;
@@ -681,21 +683,29 @@ mod tests {
         }
     }
 
+    /// NFX-17 §3: only a beacon with more than 40 s to live is embedded, so that a copy of the
+    /// tell sent 10 s later still leaves with more than 30.
     #[test]
-    fn a_beacon_with_under_thirty_seconds_left_is_replaced() {
+    fn a_beacon_without_more_than_forty_seconds_left_is_replaced() {
+        assert_eq!(MIN_BEACON_LIFE, 40);
         let f = fixture();
         let mut b = book(&f);
         let held = Beacon::from_event(&f.beacon, f.now).unwrap().expiration;
-        let late = held - MIN_BEACON_LIFE + 1;
-        let tell = b
-            .offer(&ask(1, &f, late), "r", &f.seeder, late * 1000)
-            .unwrap();
-        let Parsed::Tell(told) = lookup::read(&tell, late).unwrap() else {
-            panic!("a tell")
+        let mut told = |key: u8, at: u64| {
+            let tell = b.offer(&ask(key, &f, at), "r", &f.seeder, at * 1000);
+            let Parsed::Tell(told) = lookup::read(&tell.unwrap(), at).unwrap() else {
+                panic!("a tell");
+            };
+            told
         };
-        assert_ne!(told.event.id, f.beacon.id);
-        assert_eq!(told.beacon.created_at, late);
-        assert_eq!(told.expiration, late + BEACON_TTL);
+        // 41 s left: the newest beacon, as signed.
+        assert_eq!(told(1, held - 41).event, f.beacon);
+        // 40 s left: a new one.
+        let late = held - 40;
+        let fresh = told(2, late);
+        assert_ne!(fresh.event.id, f.beacon.id);
+        assert_eq!(fresh.beacon.created_at, late);
+        assert_eq!(fresh.expiration, late + BEACON_TTL);
     }
 
     /// A video that stops being served stops being answered, on every relay.

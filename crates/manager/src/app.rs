@@ -1,22 +1,23 @@
-//! The window: a title bar it draws itself, four tabs, and a line of notices at its foot.
+//! The window: a title bar it draws itself, five tabs, and a line of notices at its foot.
 //!
 //! Drawing never waits on the node. What a click asks for goes into an outbox; after each
 //! frame the outbox goes to the worker ([`crate::worker`]), and answers come back as
-//! messages that [`State::reduce`] applies at the start of the next frame.
+//! messages that [`State::reduce`] applies at the start of the next frame. Videos to add are
+//! asked for one at a time: the node looks for each for up to a minute, and answers nothing
+//! else from this window meanwhile.
 
+use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use eframe::egui::{self, Id, RichText, Sense, ViewportCommand};
+use eframe::egui::{self, Id, RichText, Sense, ViewportCommand, text_edit::TextEditState};
 
 use crate::fake::Fake;
 use crate::harden::Hardened;
-use crate::node;
-use crate::proto::Call;
-use crate::screens;
-use crate::socket;
+use crate::proto::{self, Call, VideoRef, cap};
 use crate::state::{Conn, State};
 use crate::worker::{Connect, Link, Worker};
+use crate::{lookup, node, publish, screens, socket, text};
 
 /// The node this window is for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,10 +36,7 @@ impl Target {
     /// What the Overview calls it.
     pub fn label(&self) -> String {
         match self {
-            Self::Socket(p) => format!(
-                "the node at {}",
-                crate::text::line(&p.display().to_string(), 120)
-            ),
+            Self::Socket(p) => format!("the node at {}", text::line(&p.display().to_string(), 120)),
             Self::Service(_) => "the service node".into(),
             Self::Own(_) => "your own node".into(),
             Self::Demo => "a demonstration node in memory".into(),
@@ -79,6 +77,12 @@ impl Target {
         }
     }
 
+    /// Whether its command line may name videos (`--seed`, `--fetch`, `--pull`), which its
+    /// seeding switch does not reach. The own node's never does; the socket does not say.
+    pub fn may_name_videos(&self) -> bool {
+        matches!(self, Self::Socket(_) | Self::Service(_))
+    }
+
     /// How the worker connects to it.
     pub fn connect(&self) -> Connect {
         match self {
@@ -102,6 +106,7 @@ impl Target {
 pub enum Tab {
     Overview,
     Library,
+    Publish,
     Options,
     Wallet,
 }
@@ -152,12 +157,22 @@ pub struct App {
     pub hardened: Hardened,
     pub tab: Tab,
     pub filter: Filter,
-    /// The address being typed into Add.
+    /// What is being typed into Add: a video's address, or a creator's npub.
     pub add: String,
+    /// The network typed beside an npub, once it was changed.
+    pub network: Option<String>,
+    /// The videos ticked in what a lookup found, by address.
+    pub picked: BTreeSet<String>,
+    /// The videos still to be added, in this order, by address.
+    pub queue: VecDeque<String>,
     pub confirm: Option<Confirm>,
     pub confirm_stop: bool,
     pub form: Form,
+    pub publish: publish::Form,
     pub start: StartForm,
+    /// A secret key was typed or pasted, and a part of it may still be in a field: until none
+    /// is, no field keeps what undo would bring back.
+    key_typed: bool,
     worker: Option<Worker>,
     outbox: Vec<Call>,
     /// What was sent with no worker (tests).
@@ -169,7 +184,12 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, target: Target, hardened: Hardened) -> Self {
         crate::theme::install(&cc.egui_ctx);
         let ctx = cc.egui_ctx.clone();
-        let worker = Worker::spawn(target.connect(), move || ctx.request_repaint());
+        Self::attached(target, hardened, move || ctx.request_repaint())
+    }
+
+    /// The window over `target`, its worker started: `wake` is called when that has news.
+    pub fn attached(target: Target, hardened: Hardened, wake: impl Fn() + Send + 'static) -> Self {
+        let worker = Worker::spawn(target.connect(), wake);
         let mut app = Self::detached(target, hardened);
         app.worker = Some(worker);
         app
@@ -197,10 +217,15 @@ impl App {
             tab: Tab::Overview,
             filter: Filter::All,
             add: String::new(),
+            network: None,
+            picked: BTreeSet::new(),
+            queue: VecDeque::new(),
             confirm: None,
             confirm_stop: false,
             form: Form::default(),
+            publish: publish::Form::default(),
             start,
+            key_typed: false,
             worker: None,
             outbox: Vec::new(),
             sent: Vec::new(),
@@ -217,13 +242,121 @@ impl App {
         std::mem::take(&mut self.sent)
     }
 
-    /// One frame: take the worker's news, draw, send what the frame asked for.
-    pub fn draw(&mut self, ui: &mut egui::Ui) {
+    /// Take what the worker has to say.
+    fn news(&mut self) {
         if let Some(w) = &self.worker {
             for msg in w.drain() {
                 self.state.reduce(msg);
             }
         }
+        if let Some(a) = self.state.unsent.take() {
+            self.queue.push_front(a);
+        }
+        if std::mem::take(&mut self.state.moved) {
+            self.moved();
+        }
+        self.publish.take_up(&mut self.state);
+    }
+
+    /// Another node answers now: nothing meant for the one before goes to it unasked.
+    fn moved(&mut self) {
+        if !self.queue.is_empty() {
+            let said = format!(
+                "Another node answers here now: {} still to be added to the one before it will not be asked for",
+                text::count(self.queue.len(), "video")
+            );
+            self.state.notice(said, true);
+        }
+        self.queue.clear();
+        self.picked.clear();
+        // Nor is a question that was put for the other answered for this one.
+        self.confirm = None;
+        self.confirm_stop = false;
+        self.publish.confirm = None;
+        self.publish.confirm_key = false;
+        self.form = Form::default();
+    }
+
+    /// Send what was asked for, and the next video to add once the node has answered for the
+    /// one before it, unless they wait for something more ([`State::adds_wait`]).
+    fn dispatch(&mut self) {
+        if self.state.offers(cap::LIBRARY)
+            && self.state.adding().is_none()
+            && self.state.adds_wait().is_none()
+            && !self.outbox.contains(&Call::Shutdown)
+            && let Some(a) = self.queue.pop_front()
+        {
+            self.send(Call::Add(VideoRef { a }));
+        }
+        for call in std::mem::take(&mut self.outbox) {
+            self.state.begin(&call);
+            match &self.worker {
+                Some(w) => w.send(call),
+                None => self.sent.push(call),
+            }
+        }
+    }
+
+    /// What goes on with no frame to draw, as while the window is hidden: the worker's news,
+    /// and the rest of the videos to add.
+    pub fn step(&mut self) {
+        self.news();
+        self.dispatch();
+    }
+
+    /// Whether a field holds what is, or may be, a secret key.
+    fn holds_secret(&self) -> bool {
+        lookup::may_be_secret(&self.add)
+            || self.network.as_deref().is_some_and(proto::holds_key)
+            || self.publish.holds_secret()
+            || self
+                .options_and_start()
+                .into_iter()
+                .any(proto::holds_nsec_text)
+    }
+
+    /// Whether a field may hold what is left of a secret key.
+    fn holds_part(&self) -> bool {
+        [Some(self.add.as_str()), self.network.as_deref()]
+            .into_iter()
+            .flatten()
+            .chain(self.publish.fields())
+            .chain(self.options_and_start())
+            .any(lookup::may_be_part)
+    }
+
+    fn options_and_start(&self) -> [&str; 5] {
+        let (options, start) = (&self.form, &self.start);
+        [
+            &options.relays,
+            &options.iroh_relays,
+            &options.cap_gib,
+            &start.store,
+            &start.relays,
+        ]
+    }
+
+    /// Undo would bring a secret key back after it was refused, or deleted by hand: from the
+    /// frame one came in until nothing of it is left, no field keeps an undo history.
+    fn forget_secrets(&mut self, ctx: &egui::Context) {
+        self.key_typed |= self.holds_secret();
+        if !self.key_typed {
+            return;
+        }
+        ctx.data_mut(|d| {
+            for field in d.iter_mut_temp_by_type::<TextEditState>() {
+                field.clear_undoer();
+            }
+        });
+        self.key_typed = self.holds_secret() || self.holds_part();
+    }
+
+    /// One frame: take the worker's news, draw, send what the frame asked for.
+    pub fn draw(&mut self, ui: &mut egui::Ui) {
+        self.news();
+        // Seen here as well as after the frame: a click in it may empty the field, and an undo
+        // in it may take back what was pasted.
+        self.key_typed |= self.holds_secret() || secret_came_in(ui.ctx());
         egui::Panel::top("title").show(ui, |ui| self.title_bar(ui));
         egui::Panel::bottom("foot").show(ui, |ui| self.foot(ui));
         egui::CentralPanel::default().show(ui, |ui| {
@@ -232,18 +365,15 @@ impl App {
                 .show(ui, |ui| match self.tab {
                     Tab::Overview => screens::overview(self, ui),
                     Tab::Library => screens::library(self, ui),
+                    Tab::Publish => publish::screen(self, ui),
                     Tab::Options => screens::options(self, ui),
                     Tab::Wallet => screens::wallet(self, ui),
                 });
         });
         screens::dialogs(self, ui.ctx());
-        for call in std::mem::take(&mut self.outbox) {
-            self.state.begin(&call);
-            match &self.worker {
-                Some(w) => w.send(call),
-                None => self.sent.push(call),
-            }
-        }
+        publish::dialogs(self, ui.ctx());
+        self.forget_secrets(ui.ctx());
+        self.dispatch();
     }
 
     fn title_bar(&mut self, ui: &mut egui::Ui) {
@@ -266,6 +396,7 @@ impl App {
             for (tab, name) in [
                 (Tab::Overview, "Overview"),
                 (Tab::Library, "Library"),
+                (Tab::Publish, "Publish"),
                 (Tab::Options, "Options"),
                 (Tab::Wallet, "Wallet"),
             ] {
@@ -310,9 +441,25 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// Called while the window is hidden, too, when the worker has news.
+    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.step();
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.draw(ui);
     }
+}
+
+/// Whether what is, or may be, a secret key came in with this frame, pasted or at one stroke.
+fn secret_came_in(ctx: &egui::Context) -> bool {
+    ctx.input(|i| {
+        i.events.iter().any(|event| match event {
+            egui::Event::Paste(s) | egui::Event::Text(s) => lookup::may_be_secret(s),
+            egui::Event::Ime(egui::ImeEvent::Commit(s)) => lookup::may_be_secret(s),
+            _ => false,
+        })
+    })
 }
 
 /// Where the own node keeps videos unless told otherwise: `~/Videos/nfx`.

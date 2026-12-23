@@ -18,16 +18,27 @@ use std::time::{Duration, Instant};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::proto::{self, Call, ErrorBody, ErrorCode, Hello, HelloOk, Reply, Request};
+use crate::proto::{self, Call, Class, ErrorBody, ErrorCode, Hello, HelloOk, Reply, Request};
 use crate::text;
 
-/// How long a request may wait for its reply to start. `settings.set` restarts the node, so
-/// this is well above the protocol's per-frame limit.
+/// How long a request that changes nothing may wait for its reply to start: well above the
+/// protocol's per-frame limit.
 pub const REPLY: Duration = Duration::from_secs(60);
-/// How long a `publish` may wait for its reply to start: it copies and hashes a whole
-/// package and can take minutes (`docs/nfx/control.md` §2). One not answered by then is read
-/// back by its attempt with `publish.status` ([`crate::worker`]), never sent again.
-pub const PUBLISH_REPLY: Duration = Duration::from_secs(10 * 60);
+/// The longest one change takes the node, in seconds: an `add` looks for the video for
+/// [`proto::ADD_SECS`] and only then says that nobody seeds it, and may take up to 10 s more
+/// to record one it found (`docs/nfx/control.md` §4.7).
+const ADD_ALL: u64 = proto::ADD_SECS + 10;
+/// How long a request that changes something may wait for its reply to start. The library makes
+/// one change at a time (`docs/nfx/control.md` §2), so before this one may come an `add` of
+/// every other client the node has.
+pub const CHANGE_REPLY: Duration =
+    Duration::from_secs(proto::MAX_CONNECTIONS as u64 * ADD_ALL + 20);
+/// How long a `publish` may wait for its reply to start: long enough for a refusal, or for a
+/// short clip. The node copies and hashes a whole package, which can take minutes, and answers
+/// nothing else on the connection meanwhile (`docs/nfx/control.md` §2). One not answered by
+/// then is left to the node ([`Error::Unanswered`]) and read back by its attempt with
+/// `publish.status` ([`crate::worker`]), never sent again.
+pub const PUBLISH_REPLY: Duration = Duration::from_secs(3);
 /// How long a reply may take to arrive whole once its first byte has
 /// (`docs/nfx/control.md` §2).
 pub const FRAME: Duration = Duration::from_secs(proto::FRAME_SECS);
@@ -39,6 +50,9 @@ pub enum Error {
     Place(String),
     /// Connecting, reading or writing failed.
     Io(std::io::Error),
+    /// The node did not begin to answer in the time the request had: it may be at it still.
+    /// The connection is closed, so that a late answer is never read as the next one's.
+    Unanswered,
     /// The process at the other end does not run as this user.
     Peer,
     /// The other end does not speak this protocol (what it got wrong).
@@ -52,6 +66,7 @@ impl fmt::Display for Error {
         match self {
             Self::Place(why) => write!(f, "{why}"),
             Self::Io(e) => write!(f, "{}", text::line(&e.to_string(), text::DETAIL)),
+            Self::Unanswered => write!(f, "the node did not answer in time"),
             Self::Peer => write!(f, "the process at the socket does not run as this user"),
             Self::Protocol(what) => write!(f, "the node does not speak this protocol: {what}"),
             Self::Node(e) => write!(f, "{}", refusal(e)),
@@ -87,9 +102,10 @@ pub struct Client {
     stream: UnixStream,
     next: u32,
     hello: HelloOk,
-    /// How long a reply has to wait for its start (a `publish`'s, `publish`), and then to
-    /// arrive whole.
+    /// How long a reply may take to start (that to a change, `change`; to a `publish`,
+    /// `publish`), and then to arrive whole.
     reply: Duration,
+    change: Duration,
     publish: Duration,
     frame: Duration,
 }
@@ -97,11 +113,16 @@ pub struct Client {
 impl Client {
     /// Connect to the socket at `path` and say `hello`.
     pub fn connect(path: &Path) -> Result<Self, Error> {
-        Self::connect_as(path, &client_name(), REPLY)
+        Self::reach(path, &client_name(), REPLY, CHANGE_REPLY)
     }
 
-    /// [`Client::connect`] by the name `client`, no reply taking longer than `reply` to start.
-    pub fn connect_as(path: &Path, client: &str, reply: Duration) -> Result<Self, Error> {
+    /// [`Client::connect`] by the name `client`, no reply taking longer than `wait` to start,
+    /// not even one to a change.
+    pub fn connect_as(path: &Path, client: &str, wait: Duration) -> Result<Self, Error> {
+        Self::reach(path, client, wait, wait)
+    }
+
+    fn reach(path: &Path, client: &str, reply: Duration, change: Duration) -> Result<Self, Error> {
         check_place(path)?;
         let stream = UnixStream::connect(path)?;
         let peer = rustix::net::sockopt::socket_peercred(&stream).map_err(std::io::Error::from)?;
@@ -109,19 +130,25 @@ impl Client {
             return Err(Error::Peer);
         }
         stream.set_write_timeout(Some(reply))?;
-        Self::greet(stream, client, reply)
+        Self::greet(stream, client, reply, change)
     }
 
     /// Say `hello` over a stream that is already connected (the checks are the caller's).
     pub fn over(stream: UnixStream) -> Result<Self, Error> {
-        Self::greet(stream, &client_name(), REPLY)
+        Self::greet(stream, &client_name(), REPLY, CHANGE_REPLY)
     }
 
-    fn greet(stream: UnixStream, client: &str, reply: Duration) -> Result<Self, Error> {
+    fn greet(
+        stream: UnixStream,
+        client: &str,
+        reply: Duration,
+        change: Duration,
+    ) -> Result<Self, Error> {
         let mut c = Self {
             stream,
             next: 1,
             reply,
+            change,
             publish: PUBLISH_REPLY,
             frame: FRAME,
             hello: HelloOk {
@@ -163,10 +190,10 @@ impl Client {
             let _ = self.stream.shutdown(Shutdown::Both);
             return Err(e.into());
         }
-        let start = if matches!(call, Call::Publish(_)) {
-            self.publish
-        } else {
-            self.reply
+        let start = match (call, call.class()) {
+            (Call::Publish(_), _) => self.publish,
+            (_, Class::Read) => self.reply,
+            (_, Class::Change | Class::Destructive) => self.change,
         };
         let body = self.read_frame(start)?;
         let reply: Reply =
@@ -190,10 +217,13 @@ impl Client {
         let stream = &mut self.stream;
         let whole = (|| {
             let mut header = [0u8; 4];
-            let silent = "the node did not answer in time";
-            read_by(stream, &mut header[..1], Instant::now() + reply, silent)?;
+            let by = Instant::now() + reply;
+            read_by(stream, &mut header[..1], by, || Error::Unanswered)?;
             let deadline = Instant::now() + frame;
-            let late = "the node's reply did not arrive whole in time";
+            let late = || {
+                let why = "the node's reply did not arrive whole in time";
+                Error::Io(std::io::Error::new(ErrorKind::TimedOut, why))
+            };
             read_by(stream, &mut header[1..], deadline, late)?;
             let len = proto::frame_len(header)
                 .map_err(|_| Error::Protocol("a reply that is empty or over the frame limit"))?;
@@ -215,18 +245,17 @@ impl Client {
 }
 
 /// Fill `buf` from `stream` by `deadline`, each read waiting no longer than what is left.
-/// Running out of time is an error that says `late`.
+/// Running out of time is the error `late`.
 fn read_by(
     stream: &mut UnixStream,
     mut buf: &mut [u8],
     deadline: Instant,
-    late: &'static str,
+    late: fn() -> Error,
 ) -> Result<(), Error> {
-    let timed_out = || Error::Io(std::io::Error::new(ErrorKind::TimedOut, late));
     while !buf.is_empty() {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            return Err(timed_out());
+            return Err(late());
         }
         stream.set_read_timeout(Some(left))?;
         match stream.read(buf) {
@@ -234,7 +263,7 @@ fn read_by(
             Ok(n) => buf = &mut buf[n..],
             Err(e) if e.kind() == ErrorKind::Interrupted => {}
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                return Err(timed_out());
+                return Err(late());
             }
             Err(e) => return Err(e.into()),
         }
@@ -538,9 +567,8 @@ mod tests {
         let mut c = Client::connect(&path).unwrap();
         c.reply = Duration::from_millis(300);
         match c.call(&Call::Status) {
-            Err(Error::Io(e)) => {
-                assert_eq!(e.kind(), ErrorKind::TimedOut);
-                assert!(e.to_string().contains("did not answer"), "{e}");
+            Err(e @ Error::Unanswered) => {
+                assert_eq!(e.to_string(), "the node did not answer in time");
             }
             other => panic!("{other:?}"),
         }
@@ -553,15 +581,35 @@ mod tests {
     }
 
     #[test]
-    fn a_publish_may_wait_longer_than_any_other_request_for_its_reply_to_start() {
-        let dir = scratch("publish");
+    fn a_change_waits_longer_for_its_reply_to_start_and_a_publish_less_long() {
+        // Longer than the node may take over an `add` of each client it has, all of videos
+        // nobody seeds and each answered at the very end of the node's own wait.
+        let all = proto::MAX_CONNECTIONS as u64 * (proto::ADD_SECS + 10);
+        assert!(CHANGE_REPLY > Duration::from_secs(all));
+        // As the protocol's text has it.
+        assert_eq!(CHANGE_REPLY, Duration::from_secs(5 * 60));
+        assert!(PUBLISH_REPLY < REPLY);
+        let dir = scratch("waits");
         let path = writing_node(&dir, |request, s| {
             std::thread::sleep(Duration::from_millis(500));
             s.write_all(&honest(request))
         });
         let mut c = Client::connect(&path).unwrap();
+        // A change is answered where a read would have been given up on.
         c.reply = Duration::from_millis(200);
-        c.publish = Duration::from_secs(5);
+        c.change = Duration::from_secs(5);
+        let v = || proto::VideoRef { a: "x".into() };
+        let remove = proto::Remove {
+            a: "x".into(),
+            delete_files: false,
+        };
+        for change in [Call::Add(v()), Call::Resume(v()), Call::Remove(remove)] {
+            c.call(&change).unwrap();
+        }
+        // A publish is left to the node where any other request is answered.
+        c.reply = Duration::from_secs(5);
+        c.publish = Duration::from_millis(200);
+        c.call(&Call::Status).unwrap();
         let publish = Call::Publish(proto::Publish {
             attempt: "0".repeat(proto::ATTEMPT_HEX),
             package: "/srv/package".into(),
@@ -571,12 +619,7 @@ mod tests {
             alt: None,
             tags: Vec::new(),
         });
-        c.call(&publish).unwrap();
-        // Any other request still waits no longer than its own limit.
-        match c.call(&Call::Status) {
-            Err(Error::Io(e)) => assert!(e.to_string().contains("did not answer"), "{e}"),
-            other => panic!("{other:?}"),
-        }
+        assert!(matches!(c.call(&publish), Err(Error::Unanswered)));
     }
 
     #[test]

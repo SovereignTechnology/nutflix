@@ -166,13 +166,18 @@ impl Drop for Session {
     }
 }
 
-/// The stand-in for the desktop's tray: it hands on the name of each icon that comes.
-struct Watcher(mpsc::Sender<String>);
+/// The stand-in for the desktop's tray: it hands on the name of each icon that comes, and says
+/// that it has it after `answers_in`.
+struct Watcher {
+    icons: mpsc::Sender<String>,
+    answers_in: Duration,
+}
 
 #[zbus::interface(name = "org.kde.StatusNotifierWatcher")]
 impl Watcher {
     fn register_status_notifier_item(&self, service: String) {
-        let _ = self.0.send(service);
+        let _ = self.icons.send(service);
+        std::thread::sleep(self.answers_in);
     }
 
     #[zbus(property)]
@@ -188,11 +193,19 @@ struct Desktop {
 
 impl Desktop {
     fn on(session: &Session) -> Self {
+        Self::answering_in(Duration::ZERO, session)
+    }
+
+    fn answering_in(answers_in: Duration, session: &Session) -> Self {
         let (tx, icons) = mpsc::channel();
+        let watcher = Watcher {
+            icons: tx,
+            answers_in,
+        };
         let bus = connection::Builder::address(session.address.as_str())
             .unwrap()
             .method_timeout(Duration::from_secs(10))
-            .serve_at("/StatusNotifierWatcher", Watcher(tx))
+            .serve_at("/StatusNotifierWatcher", watcher)
             .unwrap()
             .name("org.kde.StatusNotifierWatcher")
             .unwrap()
@@ -285,7 +298,11 @@ fn the_icon_opens_the_window_shows_numbers_and_stops_the_node() {
         "Seeding {} · Downloading {} · Failed {}",
         status.seeding, status.downloading, status.failed
     );
-    let (open, stop, now) = ("Open", "Stop node", "Stop seeding and downloading now");
+    let (open, stop, now) = (
+        "Open",
+        "Stop node",
+        "Stop seeding, downloading and publishing now",
+    );
     assert_eq!(icon.words(), [open, &numbers, stop, now]);
     let shown: Vec<_> = icon.entries().into_iter().map(|e| (e.2, e.3)).collect();
     let (on, off) = ((true, true), (false, true));
@@ -368,16 +385,19 @@ fn it_ends_with_the_session_and_where_no_icon_can_be_shown() {
     let ended = program.ended_within(SOON);
     assert_eq!(ended.unwrap().code(), Some(1));
 
-    // The desktop's tray goes, and is back before long: so is the icon.
-    let desktop = Desktop::on(&session);
+    // The desktop's tray goes, and is back before long: so is the icon. It goes before it has
+    // said that it took the icon, then once it has it, then as the icon comes back to it.
+    let slow = Duration::from_secs(2);
+    let mut desktop = Desktop::answering_in(slow, &session);
     let mut program = session.icon();
     assert!(desktop.icon(SOON).is_some());
-    let Desktop { bus, .. } = desktop;
-    bus.close().unwrap();
-    std::thread::sleep(Duration::from_secs(7));
-    let desktop = Desktop::on(&session);
-    let icon = desktop.icon(SOON).expect("the icon is shown again");
-    assert_eq!(icon.words()[0], "Open");
+    for answers_in in [Duration::ZERO, slow, Duration::ZERO] {
+        let Desktop { bus, .. } = desktop;
+        bus.close().unwrap();
+        assert!(program.ended_within(Duration::from_secs(7)).is_none());
+        desktop = Desktop::answering_in(answers_in, &session);
+        assert!(desktop.icon(SOON).is_some(), "the icon is shown again");
+    }
 
     // The desktop's tray goes for good, as when the session ends while the bus stays.
     let Desktop { bus, .. } = desktop;
