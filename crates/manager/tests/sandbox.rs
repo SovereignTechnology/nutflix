@@ -2,16 +2,20 @@
 //! what a window that was taken over would. It holds for that thread alone, so the test beside
 //! it still can.
 //!
-//! What is refused depends on the kernel. Where it has no Landlock nothing can be tried, and the
-//! test says so; with `NUTFLIX_NEEDS_LANDLOCK` set, it fails there.
+//! What is refused depends on the kernel's version of Landlock. Where it has none, files and
+//! other programs cannot be tried, and the test says so; with `NUTFLIX_NEEDS_LANDLOCK` set, it
+//! fails there.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
 use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::os::fd::OwnedFd;
 use std::os::linux::net::SocketAddrExt as _;
 use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use rustix::net::{AddressFamily, Protocol, SocketType, ipproto};
 
 use nutflix_manager::sandbox::{Display, Sandbox, confine};
 use nutflix_manager::socket::Client;
@@ -51,16 +55,19 @@ impl Drop for Home {
 /// is given the version of Landlock that holds it.
 fn inside(display: &Display, socket: &Path, tries: impl FnOnce(u8) + Send) {
     std::thread::scope(|s| {
-        s.spawn(|| match confine(display, Some(socket)) {
-            Sandbox::On(abi) => tries(abi),
-            Sandbox::Missing => {
-                assert!(
-                    std::env::var_os("NUTFLIX_NEEDS_LANDLOCK").is_none(),
-                    "this kernel has no Landlock"
-                );
+        s.spawn(|| {
+            let sandbox = confine(display, Some(socket));
+            let Sandbox::On { landlock, calls } = sandbox else {
+                panic!("{sandbox:?}");
+            };
+            assert!(calls, "the filter on calls is refused");
+            if landlock == 0 {
+                let needed = std::env::var_os("NUTFLIX_NEEDS_LANDLOCK").is_some();
+                assert!(!needed, "this kernel has no Landlock");
                 eprintln!("NOT TRIED: this kernel has no Landlock");
             }
-            other => panic!("{other:?}"),
+            eprintln!("tried under Landlock {landlock}: {}", sandbox.describe());
+            tries(landlock);
         });
     });
 }
@@ -70,6 +77,37 @@ fn inside(display: &Display, socket: &Path, tries: impl FnOnce(u8) + Send) {
 fn refused<T: std::fmt::Debug>(what: &str, r: std::io::Result<T>) {
     let e = r.expect_err(what);
     assert_eq!(e.kind(), ErrorKind::PermissionDenied, "{what}: {e}");
+}
+
+/// Ways off this computer, or to its network's settings, that are neither TCP nor UDP.
+const OTHER_WAYS: [(&str, AddressFamily, SocketType, Option<Protocol>); 4] = [
+    (
+        "multipath TCP",
+        AddressFamily::INET,
+        SocketType::STREAM,
+        Some(ipproto::MPTCP),
+    ),
+    (
+        "ping",
+        AddressFamily::INET6,
+        SocketType::DGRAM,
+        Some(ipproto::ICMPV6),
+    ),
+    ("netlink", AddressFamily::NETLINK, SocketType::RAW, None),
+    (
+        "the host of a VM",
+        AddressFamily::VSOCK,
+        SocketType::STREAM,
+        None,
+    ),
+];
+
+fn socket_of(
+    family: AddressFamily,
+    kind: SocketType,
+    protocol: Option<Protocol>,
+) -> std::io::Result<OwnedFd> {
+    Ok(rustix::net::socket(family, kind, protocol)?)
 }
 
 /// [`refused`], but for the build with a screen reader's support, which needs such a socket.
@@ -95,6 +133,10 @@ fn it_reads_the_system_s_files_and_none_of_the_user_s_and_changes_nothing() {
     // Open before, as the lock is that says a window is open: that stays so.
     let lock = File::open(&key).unwrap();
     inside(&display, &socket, |abi| {
+        refused("start a program", Command::new("/bin/true").status());
+        if abi == 0 {
+            return;
+        }
         refused("read a key", fs::read(&key));
         refused("list a home", fs::read_dir(&home.0));
         refused("read /etc/passwd", fs::read("/etc/passwd"));
@@ -117,7 +159,6 @@ fn it_reads_the_system_s_files_and_none_of_the_user_s_and_changes_nothing() {
             );
             refused("empty a file", r.map_err(Into::into));
         }
-        refused("start a program", Command::new("/bin/true").status());
 
         assert!(fs::read_dir("/usr").unwrap().next().is_some());
         assert!(!fs::read("/proc/self/maps").unwrap().is_empty());
@@ -143,8 +184,6 @@ fn it_reaches_the_node_and_the_display_and_no_one_else() {
     let display = Display::Wayland(Some(wayland.clone()));
     let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
     let there = tcp.local_addr().unwrap();
-    let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let hears = udp.local_addr().unwrap();
     let name = format!("nutflix-sandbox-{}", std::process::id());
     let name = SocketAddr::from_abstract_name(name).unwrap();
     let _hidden = UnixListener::bind_addr(&name).unwrap();
@@ -154,13 +193,22 @@ fn it_reaches_the_node_and_the_display_and_no_one_else() {
     }
     TcpStream::connect(there).unwrap();
     UnixStream::connect_addr(&name).unwrap();
+    UdpSocket::bind("127.0.0.1:0").unwrap();
+    for (what, family, kind, protocol) in OTHER_WAYS {
+        // Some a kernel is built without.
+        if let Err(e) = socket_of(family, kind, protocol) {
+            eprintln!("not here, sandbox or none: {what}: {e}");
+        }
+    }
 
     inside(&display, &socket, |abi| {
         UnixStream::connect(&socket).unwrap();
         UnixStream::connect(&wayland).unwrap();
-        if abi >= 4 {
-            refused("connect over TCP", TcpStream::connect(there));
-            refused("listen on TCP", TcpListener::bind("127.0.0.1:0"));
+        refused("connect over TCP", TcpStream::connect(there));
+        refused("listen on TCP", TcpListener::bind("127.0.0.1:0"));
+        refused("send over UDP", UdpSocket::bind("127.0.0.1:0"));
+        for (what, family, kind, protocol) in OTHER_WAYS {
+            refused(what, socket_of(family, kind, protocol));
         }
         if abi >= 6 {
             refused_by_default(
@@ -181,16 +229,5 @@ fn it_reaches_the_node_and_the_display_and_no_one_else() {
                 assert!(said.contains("open it again"), "{said}");
             }
         }
-        if abi >= 10 {
-            let send = || {
-                let from = UdpSocket::bind("127.0.0.1:0")?;
-                from.send_to(b"x", hears)
-            };
-            refused("send over UDP", send());
-        }
-        eprintln!(
-            "tried under Landlock {abi}: {}",
-            Sandbox::On(abi).describe()
-        );
     });
 }

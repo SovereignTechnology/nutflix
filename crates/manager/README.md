@@ -108,19 +108,17 @@ not without its AppIndicator extension. The node goes on either way.
 
 ## The sandbox
 
-Before it connects to the node or to the display, the window gives up what it does not need
-(Landlock, `src/sandbox.rs`). It cannot get it back, and what the window starts would not have
-it either:
+Before it connects to the node or to the display, the window gives up what it does not need, by
+Landlock and by a filter on its system calls (`src/sandbox.rs`). It cannot get it back:
 
 | It cannot | From kernel |
 |---|---|
 | read any file but the system's (`/usr`, a few places in `/etc`, what `/sys` says of the devices), its own entry in `/proc` and, on X11, `~/.Xauthority` or the file `XAUTHORITY` names | 5.13 |
-| write, make, move or delete a file, or start a program | 5.13 |
+| write, make, move or delete a file | 5.13 |
+| start a program, or make a network socket of any kind | any |
 | empty a file | 6.2 |
-| open or take a TCP connection | 6.7 |
 | reach a socket by an abstract name, or signal another program | 6.12 |
 | reach any other socket but the node's and the display's | 7.1 |
-| send over UDP | 7.2 |
 
 The Overview says what the kernel here leaves open. What follows from it:
 

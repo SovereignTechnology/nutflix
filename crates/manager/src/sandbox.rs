@@ -1,17 +1,23 @@
-//! The window's own file and network sandbox (Landlock; ADR 0113, decision 10).
+//! The window's own sandbox (ADR 0113, decision 10): Landlock for files and other programs'
+//! sockets, and a filter on the calls it makes (seccomp) for the network.
 //!
 //! A window that shows a node reads what strangers wrote. Before it connects to the node or to
 //! the display it gives up, for good, all it does not need: from then on it reads the system's
-//! files and none of its user's, writes nothing, starts no program, and reaches the node's
-//! socket and the display's alone. How much of that holds depends on the kernel, and the
-//! Overview says it ([`Sandbox::describe`]).
+//! files and none of its user's, writes nothing, starts no program, makes no network socket,
+//! and reaches the node's socket and the display's alone. How much of that holds depends on
+//! the kernel, and the Overview says it ([`Sandbox::describe`]).
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use landlock::{
     ABI, Access as _, AccessFs, AccessNet, BitFlags, LandlockStatus, Ruleset, RulesetAttr as _,
     RulesetCreatedAttr as _, RulesetError, RulesetStatus, Scope, path_beneath_rules,
+};
+use seccompiler::{
+    BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
+    SeccompRule,
 };
 
 /// The newest version of Landlock whose rights are asked for. An older kernel gives what it has.
@@ -55,43 +61,47 @@ pub enum Sandbox {
     /// Nothing, by choice: this window only offers to start a node, and shows none.
     #[default]
     Off,
-    /// Nothing: the kernel has no Landlock, or it is switched off.
-    Missing,
-    /// Nothing: the kernel has Landlock and would not apply it.
-    Failed,
-    /// All that this version of Landlock can.
-    On(u8),
+    /// All that this kernel would.
+    On {
+        /// The version of Landlock that applies; 0 for none.
+        landlock: u8,
+        /// Whether the calls it has no use for are refused: network sockets and new programs.
+        calls: bool,
+    },
 }
 
 impl Sandbox {
     /// One line for the Overview: what this window cannot do, and what it still could.
     pub fn describe(self) -> String {
-        let abi = match self {
-            Self::Off => return "no sandbox, since it starts programs; it shows no node".into(),
-            Self::Missing => return "NO sandbox: this kernel has no Landlock".into(),
-            Self::Failed => return "NO sandbox: the kernel would not apply it".into(),
-            Self::On(abi) => abi,
+        let Self::On { landlock, calls } = self else {
+            return "no sandbox, since it starts programs; it shows no node".into();
         };
-        let mut held = vec!["read or change your files", "start programs"];
-        let mut open = Vec::new();
-        for (from, what) in [
-            (3, "empty a file of yours"),
-            (4, "open a TCP connection"),
-            (9, "reach other programs' sockets"),
-            (10, "send over UDP"),
+        let (mut held, mut open) = (Vec::new(), Vec::new());
+        for (given_up, what) in [
+            (landlock >= 1, "read or change your files"),
+            (landlock >= 1 || calls, "start programs"),
+            // Landlock's rules are for TCP, and from version 10 for UDP: not all there is.
+            (calls, "use the network"),
+            (
+                landlock >= 9 && NO_OTHER_SOCKETS,
+                "reach other programs' sockets",
+            ),
         ] {
-            if abi >= from && (from != 9 || NO_OTHER_SOCKETS) {
-                // It comes with the first of them.
-                if from != 3 {
-                    held.push(what);
-                }
-            } else {
-                open.push(what);
-            }
+            if given_up { &mut held } else { &mut open }.push(what);
+        }
+        if (1..3).contains(&landlock) {
+            open.insert(0, "empty a file of yours");
+        }
+        if held.is_empty() {
+            return format!("NO sandbox: it could {}", listed(&open));
         }
         let mut line = format!("sandboxed: it cannot {}", listed(&held));
         if !open.is_empty() {
-            line += &format!("; it still could {} (Landlock {abi})", listed(&open));
+            let version = match landlock {
+                0 => "no Landlock".into(),
+                n => format!("Landlock {n}"),
+            };
+            line += &format!("; it still could {} ({version})", listed(&open));
         }
         line
     }
@@ -174,33 +184,73 @@ fn local_x11(name: &str) -> Option<u32> {
 /// Give up all that a window on `display` over the node's `socket` does not need. It holds for
 /// this thread and all it starts from here on, so it comes before any other thread.
 pub fn confine(display: &Display, socket: Option<&Path>) -> Sandbox {
-    let status = (|| -> Result<_, RulesetError> {
-        let mut rules = Ruleset::default()
-            .handle_access(handled())?
-            .handle_access(AccessNet::from_all(NEWEST))?
-            .scope(scopes())?
-            .create()?;
-        for (paths, access) in grants(display, socket) {
-            // A right that is not given up needs no leave.
-            let access = access & handled();
-            if !access.is_empty() {
-                rules = rules.add_rules(path_beneath_rules(paths, access))?;
-            }
-        }
-        rules.restrict_self()
-    })();
-    match status {
-        Err(_) => Sandbox::Failed,
-        Ok(status) => match (status.landlock, status.ruleset) {
-            (LandlockStatus::Available { effective_abi, .. }, held)
-                if held != RulesetStatus::NotEnforced =>
-            {
-                Sandbox::On(effective_abi as u8)
-            }
-            (LandlockStatus::Available { .. }, _) => Sandbox::Failed,
-            _ => Sandbox::Missing,
-        },
+    Sandbox::On {
+        landlock: paths(display, socket).unwrap_or(0),
+        calls: calls().is_ok(),
     }
+}
+
+/// Landlock's part. The version that applies, or 0 where the kernel has none or none is on.
+fn paths(display: &Display, socket: Option<&Path>) -> Result<u8, RulesetError> {
+    let mut rules = Ruleset::default()
+        .handle_access(handled())?
+        .handle_access(AccessNet::from_all(NEWEST))?
+        .scope(scopes())?
+        .create()?;
+    for (paths, access) in grants(display, socket) {
+        // A right that is not given up needs no leave.
+        let access = access & handled();
+        if !access.is_empty() {
+            rules = rules.add_rules(path_beneath_rules(paths, access))?;
+        }
+    }
+    let status = rules.restrict_self()?;
+    Ok(match status.landlock {
+        LandlockStatus::Available { effective_abi, .. }
+            if status.ruleset != RulesetStatus::NotEnforced =>
+        {
+            effective_abi as u8
+        }
+        _ => 0,
+    })
+}
+
+/// The filter's part: the calls of [`refused`] fail as forbidden, and every other goes through.
+/// A call made the way of another processor (32-bit code on a 64-bit one) ends the window.
+fn calls() -> Result<(), seccompiler::Error> {
+    let arch = std::env::consts::ARCH.try_into()?;
+    let forbidden = SeccompAction::Errno(libc::EACCES as u32);
+    let filter = SeccompFilter::new(refused()?, SeccompAction::Allow, forbidden, arch)?;
+    let program: BpfProgram = filter.try_into()?;
+    seccompiler::apply_filter(&program)
+}
+
+/// The calls refused, each with when: none given is always.
+///
+/// A socket of any kind but the Unix one, which is what the node, the display and the clipboard
+/// are reached by. That takes in what Landlock's rules for TCP and UDP leave out, such as
+/// multipath TCP. `io_uring` goes too, since it makes sockets without the call that is refused.
+fn refused() -> Result<BTreeMap<i64, Vec<SeccompRule>>, seccompiler::BackendError> {
+    let not_unix = || {
+        let unix = libc::AF_UNIX as u64;
+        SeccompCondition::new(0, SeccompCmpArgLen::Dword, SeccompCmpOp::Ne, unix)
+            .and_then(|other| SeccompRule::new(vec![other]))
+    };
+    let mut rules = BTreeMap::from([
+        (libc::SYS_socket, vec![not_unix()?]),
+        (libc::SYS_io_uring_setup, vec![]),
+        (libc::SYS_execve, vec![]),
+        (libc::SYS_execveat, vec![]),
+    ]);
+    if cfg!(target_arch = "x86_64") {
+        // The same calls by their x32 numbers, which a kernel may take from any program.
+        const X32: i64 = 0x4000_0000;
+        rules.insert(X32 | libc::SYS_socket, vec![not_unix()?]);
+        for call in [libc::SYS_io_uring_setup, 520, 545] {
+            rules.insert(X32 | call, vec![]);
+        }
+    }
+    Ok(rules)
 }
 
 /// What it can do to files only where [`grants`] says so.
@@ -333,22 +383,26 @@ mod tests {
     #[test]
     #[cfg(not(feature = "a11y"))]
     fn it_says_what_the_kernel_leaves_open() {
+        let says = |landlock, calls| Sandbox::On { landlock, calls }.describe();
         assert_eq!(
-            Sandbox::On(10).describe(),
-            "sandboxed: it cannot read or change your files, start programs, open a TCP \
-             connection, reach other programs' sockets or send over UDP"
+            says(10, true),
+            "sandboxed: it cannot read or change your files, start programs, use the network or \
+             reach other programs' sockets"
         );
         assert_eq!(
-            Sandbox::On(6).describe(),
-            "sandboxed: it cannot read or change your files, start programs or open a TCP \
-             connection; it still could reach other programs' sockets or send over UDP \
-             (Landlock 6)"
+            says(6, true),
+            "sandboxed: it cannot read or change your files, start programs or use the network; \
+             it still could reach other programs' sockets (Landlock 6)"
         );
         assert_eq!(
-            Sandbox::On(1).describe(),
+            says(1, false),
             "sandboxed: it cannot read or change your files or start programs; it still could \
-             empty a file of yours, open a TCP connection, reach other programs' sockets or send \
-             over UDP (Landlock 1)"
+             empty a file of yours, use the network or reach other programs' sockets (Landlock 1)"
+        );
+        assert_eq!(
+            says(0, true),
+            "sandboxed: it cannot start programs or use the network; it still could read or \
+             change your files or reach other programs' sockets (no Landlock)"
         );
     }
 
@@ -356,11 +410,11 @@ mod tests {
     #[test]
     #[cfg(feature = "a11y")]
     fn with_a_screen_reader_s_support_other_programs_can_be_reached() {
+        let (landlock, calls) = (10, true);
         assert_eq!(
-            Sandbox::On(10).describe(),
-            "sandboxed: it cannot read or change your files, start programs, open a TCP \
-             connection or send over UDP; it still could reach other programs' sockets \
-             (Landlock 10)"
+            Sandbox::On { landlock, calls }.describe(),
+            "sandboxed: it cannot read or change your files, start programs or use the network; \
+             it still could reach other programs' sockets (Landlock 10)"
         );
         assert!(!handled().contains(AccessFs::ResolveUnix));
         assert_eq!(scopes(), Scope::Signal);
@@ -368,9 +422,12 @@ mod tests {
 
     #[test]
     fn it_says_when_there_is_none() {
-        for none in [Sandbox::Missing, Sandbox::Failed] {
-            assert!(none.describe().starts_with("NO sandbox"));
-        }
+        let (landlock, calls) = (0, false);
+        assert_eq!(
+            Sandbox::On { landlock, calls }.describe(),
+            "NO sandbox: it could read or change your files, start programs, use the network or \
+             reach other programs' sockets"
+        );
         assert!(Sandbox::Off.describe().starts_with("no sandbox"));
     }
 }

@@ -668,7 +668,10 @@ fn a_window_starts_a_node_or_shows_one_and_never_both() {
     drop(node);
 
     let inside = Hardened {
-        sandbox: nutflix_manager::sandbox::Sandbox::On(6),
+        sandbox: nutflix_manager::sandbox::Sandbox::On {
+            landlock: 6,
+            calls: true,
+        },
         ..Hardened::default()
     };
     let mut h = harness(App::detached(Target::Own(dir.clone()), inside));

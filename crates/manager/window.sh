@@ -40,12 +40,12 @@ window() {
     local name=$1
     shift
     strace -f -qq --signal=none -s 200 -o "$work/$name.calls" \
-        -e trace=landlock_restrict_self,execve,connect,openat "$bin" "$@" >"$work/$name.said" 2>&1 &
+        -e trace=landlock_restrict_self,seccomp,execve,socket,connect,openat "$bin" "$@" >"$work/$name.said" 2>&1 &
     window=$!
     started+=("$window")
 }
 
-confined() { grep -q 'landlock_restrict_self(.*= 0$' "$work/$1.calls"; }
+confined() { grep -q 'landlock_restrict_self(.*= 0$' "$work/$1.calls" && grep -q 'seccomp(.*= 0$' "$work/$1.calls"; }
 again() { grep -q 'execve("/proc/self/exe"' "$work/$1.calls"; }
 # More than the few colours of an empty screen.
 drawn() { [ "$(import -display :77 -window root png:- 2>/dev/null | identify -format %k - 2>/dev/null || echo 0)" -gt 20 ]; }
@@ -56,15 +56,22 @@ shot() { [ -z "${WINDOW_SHOTS:-}" ] || import -display :77 -window root "$WINDOW
 # thread's call came in between of is written on two lines, the first without its outcome.
 right_order() { # NAME DISPLAY'S-SOCKET
     awk -v socket="$2" '
-        /execve\("\/proc\/self\/exe"/ { confined = shown = 0 }
-        /landlock_restrict_self\(.*= 0$/ { confined = 1; next }
-        /connect\(/ && index($0, socket) { if (!confined) { print "connected before: " $0; bad = 1 }; if (/= 0$|unfinished/) shown = 1 }
-        confined && /execve\(/ && !/= -1 / { print "started after: " $0; bad = 1 }
-        END { if (!confined) print "never confined"; if (!shown) print "never connected"; exit !(confined && shown && !bad) }
+        /execve\("\/proc\/self\/exe"/ { confined = paths = calls = shown = 0; wrong = "" }
+        /landlock_restrict_self\(.*= 0$/ { paths = 1 }
+        /seccomp\(.*= 0$/ { calls = 1 }
+        { confined = paths && calls }
+        /connect\(/ && index($0, socket) { if (!confined) wrong = wrong "\nconnected before: " $0; if (/= 0$|unfinished/) shown = 1 }
+        confined && /execve\(/ && !/= -1 / { wrong = wrong "\nstarted after: " $0 }
+        END {
+            if (!confined) wrong = wrong "\nnever confined"
+            if (!shown) wrong = wrong "\nnever connected"
+            if (wrong) { print substr(wrong, 2); exit 1 }
+        }
     ' "$work/$1.calls" || fail "$1: not in the right order"
     echo "window: $1: in its sandbox, then on the display"
     # For whoever changes what the window may read: what it asked for and was refused.
-    sed -n "s/.*openat([^\"]*\(\"[^\"]*\"\).* EACCES .*/\1/p" "$work/$1.calls" | sort | uniq -c | sed "s/^/window: $1: refused/"
+    sed -n -e "s/.*openat([^\"]*\(\"[^\"]*\"\).* EACCES .*/\1/p" \
+        -e "s/.*\(socket(.*)\) .* EACCES .*/\1/p" "$work/$1.calls" | sort | uniq -c | sed "s/^/window: $1: refused/"
 }
 
 Xvfb :77 -screen 0 1280x800x24 >"$work/xvfb.said" 2>&1 &
