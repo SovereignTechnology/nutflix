@@ -546,9 +546,10 @@ file there just as the viewer deletes its own of the same name. Or the viewer dr
 hash list of the node's and ends before it has a good one: the one that its next start fetches
 counts as the viewer's. Or, on a filesystem without hard links, both put the same file there at
 the same moment, and it counts as the viewer's. What is lost is fetched again when the node next
-starts, if the library keeps the whole video and it is not paused, or if it is named with
-`--fetch`. A node that names it with `--seed` never fetches: the video fails there until the
-files are back and the node is started again, or until it is started with `--fetch`. Give a node
+starts, if the library keeps the whole video, it is not paused, and the node has a key and
+`seeding` on; or if the video is named with `--fetch`. A node that names it with `--seed` never
+fetches: the video fails there until the files are back and the node is started again, or until
+it is started with `--fetch`. Give a node
 that seeds from its command line a store of its own. And a viewer built before this deletes, at
 its start, every file its two lists do not name.
 
