@@ -696,6 +696,72 @@ async fn fetch_serve_and_reseed_through_an_embedded_relay() {
     b.shutdown().await;
 }
 
+/// A node with a video to fetch and no relay given could never find it: refused, before anything
+/// is opened.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_with_a_video_and_no_relay_is_refused() {
+    let dir = scratch("no-relay");
+    let creator = Keys::generate().public_key().to_hex();
+    let refused = Daemon::start(Config {
+        keys: Some(Keys::generate()),
+        store: dir.join("store"),
+        fetch: vec![format!("38504:{creator}:nfx:testnet:1:a-video")],
+        ..Config::default()
+    })
+    .await
+    .err()
+    .unwrap();
+    assert!(
+        refused.to_string().contains("no relay is given"),
+        "{refused}"
+    );
+    assert!(!dir.join("store").exists());
+}
+
+/// A node starts while none of its relays can be reached, and fetches and seeds its videos once
+/// one can: an outage must not keep it down.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_started_while_its_relay_is_down_fetches_and_seeds_once_it_is_up() {
+    let (_iroh, iroh_url) = iroh_relay().await;
+    let seed_dir = scratch("relay-down-seed");
+    let (event, manifest, list) = vector_package(&seed_dir);
+    let a = manifest.a_tag();
+    let relay: SocketAddr = (Ipv4Addr::LOCALHOST, ports::free_port()).into();
+    let dir = scratch("relay-down");
+    let node = Daemon::start(Config {
+        keys: Some(Keys::generate()),
+        store: dir.join("store"),
+        relays: vec![format!("ws://{relay}")],
+        iroh_relays: vec![iroh_url.clone()],
+        fetch: vec![a.clone()],
+        ..Config::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(node.relays().connected().await, 0);
+
+    // The relay comes up in another node, which seeds the video.
+    let seeder = Daemon::start(Config {
+        keys: Some(Keys::generate()),
+        store: seed_dir.join("store"),
+        embed_relay: Some(relay),
+        iroh_relays: vec![iroh_url.clone()],
+        seed: vec![a.clone()],
+        ..Config::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(seeder.relays().publish(&event).await.unwrap(), 1);
+    until_state(&seeder, &a, &VideoState::Seeding).await;
+    until_state_within(&node, &a, &VideoState::Seeding, 2 * WAIT).await;
+    let store = FsStore::open(dir.join("store")).unwrap();
+    for f in &list.files {
+        assert!(store.has(&f.sha256), "{} fetched", f.name);
+    }
+    node.shutdown().await;
+    seeder.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_viewer_watches_plays_through_its_origin_and_then_seeds() {
     let (_iroh, iroh_url) = iroh_relay().await;
