@@ -111,6 +111,9 @@ pub struct Config {
     /// Signs beacons. Required to seed or fetch (a fetched video is seeded).
     pub keys: Option<Keys>,
     pub store: PathBuf,
+    /// List each file this node puts in the store here, so that a program that deletes files of
+    /// a store it shares ([`crate::keep::delete_own_until`]) knows them for its own.
+    pub written: Option<Arc<nfx_node::written::Written>>,
     /// The node's own state (iroh-blobs' index). Default: [`default_state`] of the store,
     /// `<store>/.nutflixd`. Kept on disk so seeded files are imported by reference, not
     /// copied into memory. When given, an embedded relay also keeps the manifests it accepts
@@ -2310,7 +2313,11 @@ impl Daemon {
             classes.pin_public(url);
         }
         let relays = Arc::new(Relays::connect_with(&relays, CONNECT_TIMEOUT, classes).await?);
-        let store = Arc::new(FsStore::open(&cfg.store)?);
+        let mut store = FsStore::open(&cfg.store)?;
+        if let Some(written) = &cfg.written {
+            store = store.recording(written.clone());
+        }
+        let store = Arc::new(store);
         let pull = Arc::new(SwarmPull::new(node.clone()));
         let bridge = match (cfg.bridge, &tracker) {
             (Some(addr), Some(tracker)) => {
