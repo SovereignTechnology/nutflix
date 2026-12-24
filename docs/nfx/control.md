@@ -551,10 +551,13 @@ file there just as the viewer deletes its own of the same name. Or the viewer dr
 hash list of the node's and ends before it has a good one: the one that its next start fetches
 counts as the viewer's. Or, on a filesystem without hard links, both put the same file there at
 the same moment, and it counts as the viewer's. What is lost comes back only if the node fetches
-the video again. At its start it tries that for a video named with `--fetch` and for those its
-library starts then (§4.5), never for one named with `--seed`. Give a node that seeds from its
-command line a store of its own. And a viewer built before this deletes, at its start, every
-file its two lists do not name.
+it again or another program puts it back: files that are in the store again count once the node
+is started again. At its start the node tries to fetch each video named with `--fetch` and, with
+a key and `seeding` on (§4.5), each one its library keeps whole and has not paused, at the
+revision it keeps and only while that is its creator's current one. Of one named with `--pull`
+it fetches a file when it is asked for it, and it never fetches one named with `--seed`. Give a
+node that seeds from its command line a store of its own. And a viewer built before this
+deletes, at its start, every file its two lists do not name.
 
 ### 4.8 `remove` (destructive)
 
