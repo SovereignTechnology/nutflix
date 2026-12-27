@@ -104,7 +104,9 @@ crates/manager/e2e.sh            # the window over real nodes, headless: publish
 
 `--features a11y` builds in screen-reader support (AccessKit). It is off by default: it
 adds about 60 crates and a D-Bus connection (zbus), whose split-off crates carry
-"unmaintained" notices (`deny.toml`).
+"unmaintained" notices (`deny.toml`). This zbus also has a known fault (RUSTSEC-2026-0724):
+another program of the same login session can cut the window off from the screen reader until
+the window is started again. AccessKit has no release with the fixed zbus yet.
 
 ## Not yet
 

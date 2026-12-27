@@ -25,6 +25,12 @@ ignore = [
     { id = "RUSTSEC-2026-0370", reason = "zvariant via accesskit_unix > zbus, a11y feature only; unmaintained notice; revisit by 2027-01-31" },
     { id = "RUSTSEC-2026-0371", reason = "zbus_names via accesskit_unix > zbus, a11y feature only; unmaintained notice; revisit by 2027-01-31" },
     { id = "RUSTSEC-2026-0372", reason = "zvariant_derive via accesskit_unix > zbus, a11y feature only; unmaintained notice; revisit by 2027-01-31" },
+    # A vulnerability, in the `a11y` feature only: another program of the same login session can end
+    # zbus 5's connection with one message, and a screen reader then hears nothing more from the
+    # window until it is started again. It reads and changes nothing. Fixed only in zbus 6.9.0;
+    # accesskit_unix 0.24.2, the newest on 2026-12-27, still needs zbus 5. The default build has no
+    # zbus. Remove when accesskit moves to zbus 6; revisit by 2027-01-31.
+    { id = "RUSTSEC-2026-0724", reason = "zbus 5 via accesskit_unix, a11y feature only; a program of the same session can silence the screen reader support; no accesskit release with the fixed zbus 6.9 yet; revisit by 2027-01-31" },
 ]
 
 [licenses]
