@@ -45,7 +45,8 @@ reserved, not built. Security reviews: `reviews/2026-12-18-control-transport.md`
   time, so no spelling of the path, symlink, `..` or depth hides one. A directory on the way
   that cannot be opened or looked at is refused too: it could be one of them. The store is
   made before this check if it is not there yet.
-- The node's state directory (`--state`, or `<store>/.nutflixd`) is its user's alone. With
+- The node's state directory (`--state`, or `<store>/.nutflixd`, or `<store>/.nfxd` on a
+  store that 0.1.5 made) is its user's alone. With
   `--control` the node makes it mode 0700 if it is not there, and refuses to start when it
   is a symlink, belongs to another user, or grants anything to group or other: `chmod 700`
   it. It writes `node-settings.json`, `kept.json` and `published.json` there mode 0600
