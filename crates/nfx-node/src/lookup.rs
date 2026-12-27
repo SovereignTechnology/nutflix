@@ -20,7 +20,7 @@ use nfx_proto::event::Event;
 use nfx_proto::lookup::{self, KIND_LOOKUP, Parsed, Type};
 use nostr_sdk::prelude as ns;
 
-use crate::nostr::{BEACON_TTL, from_nostr, to_nostr};
+use crate::nostr::{BEACON_TTL, RESUBSCRIBE_EVERY, from_nostr, to_nostr};
 use crate::relay_share::RelayShare;
 
 /// Asks verified per second per relay; the rest are dropped unverified.
@@ -389,14 +389,12 @@ async fn run(client: ns::Client, book: Arc<Mutex<Book>>, secret: [u8; 32], share
     let mut notes = client.notifications();
     let mut check = tokio::time::interval(SUBSCRIPTION_CHECK);
     check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut held: Vec<Held> = Vec::new();
-    // The list each relay was last sent: one that was away when the list changed gets it on return.
-    let mut applied: HashMap<String, Vec<Held>> = HashMap::new();
+    let mut held = Subscriptions::default();
     loop {
         tokio::select! {
             _ = check.tick() => {
                 let wanted = book.lock().unwrap_or_else(PoisonError::into_inner).wanted();
-                keep_subscribed(&client, &wanted, &mut held, &mut applied).await;
+                held.keep(&client, &wanted).await;
             }
             note = notes.next() => match note {
                 Some(ns::ClientNotification::Event { relay_url, event, .. }) => {
@@ -426,8 +424,12 @@ async fn run(client: ns::Client, book: Arc<Mutex<Book>>, secret: [u8; 32], share
                         });
                     }
                 }
+                Some(ns::ClientNotification::Message { relay_url, message }) => {
+                    if let ns::RelayMessage::Closed { subscription_id, .. } = *message {
+                        held.closed(&client, relay_url, &subscription_id).await;
+                    }
+                }
                 Some(ns::ClientNotification::Shutdown) | None => return,
-                Some(_) => {}
             },
         }
     }
@@ -444,54 +446,93 @@ fn ask_filter(namespace: &str, videos: &[String]) -> ns::Filter {
         ))
 }
 
-/// Every connected relay holds one subscription per chunk of videos. A changed list replaces
-/// them; a relay that lacks one (it connected late, reconnected or closed it) gets it again.
-async fn keep_subscribed(
-    client: &ns::Client,
-    wanted: &BTreeMap<String, Vec<String>>,
-    held: &mut Vec<Held>,
-    applied: &mut HashMap<String, Vec<Held>>,
-) {
-    let mut next = Vec::new();
-    for (namespace, videos) in wanted {
-        for (i, chunk) in videos.chunks(VIDEOS_PER_FILTER).enumerate() {
-            let id = ns::SubscriptionId::new(format!("nfx-lookup-{namespace}-{i}"));
-            next.push((id, namespace.clone(), chunk.to_vec()));
-        }
-    }
-    let changed = next != *held;
-    if changed {
-        for (id, ..) in held.iter() {
-            if !next.iter().any(|(n, ..)| n == id) {
-                let _ = client.unsubscribe(id).await;
+/// The subscriptions every connected relay holds, one per chunk of videos.
+#[derive(Default)]
+struct Subscriptions {
+    held: Vec<Held>,
+    /// The ids of those they replaced, while a relay still has one.
+    replaced: Vec<ns::SubscriptionId>,
+    /// The last id given out.
+    seq: u64,
+    /// The relays that closed one, and when each may get it again.
+    closed: HashMap<ns::RelayUrl, tokio::time::Instant>,
+}
+
+impl Subscriptions {
+    /// Make them ask for the videos `wanted`. A chunk that changed gets a new one, under an id
+    /// of its own: nostr-sdk refuses an id a relay holds, and the new list with it. A relay that
+    /// lacks one (it connected late, or closed it) gets it. Each relay keeps those it had until
+    /// it was sent all that replace them: one that is left alone for now (it closed another, or
+    /// it is not connected) loses none. One that then closes a new one has neither until it gets
+    /// that again: it may have had no room for both.
+    async fn keep(&mut self, client: &ns::Client, wanted: &BTreeMap<String, Vec<String>>) {
+        let mut next: Vec<Held> = Vec::new();
+        for (namespace, videos) in wanted {
+            for chunk in videos.chunks(VIDEOS_PER_FILTER) {
+                let same = |(_, n, v): &&Held| n == namespace && v == chunk;
+                next.push(self.held.iter().find(same).cloned().unwrap_or_else(|| {
+                    self.seq += 1;
+                    let id = ns::SubscriptionId::new(format!("nfx-lookup-{}", self.seq));
+                    (id, namespace.clone(), chunk.to_vec())
+                }));
             }
         }
-    }
-    for (url, relay) in client.relays().await {
-        if !relay.status().is_connected() {
-            continue;
-        }
-        // A relay not sent this list yet (it was away when the list changed, or is new) gets
-        // every chunk again: its old subscription under the same id still has the old filter.
-        let stale = applied.get(url.as_str()) != Some(&next);
-        let mut all_sent = true;
-        for (id, namespace, videos) in &next {
-            if changed || stale || relay.subscription(id).await.is_none() {
-                let filter = ask_filter(namespace, videos);
-                let sent = client
-                    .subscribe(ns::ReqTarget::single(url.clone(), [filter]))
-                    .with_id(id.clone())
-                    .await;
-                all_sent &= sent.is_ok();
+        let was = std::mem::replace(&mut self.held, next);
+        let gone = was
+            .into_iter()
+            .map(|(id, ..)| id)
+            .filter(|id| !self.held.iter().any(|(held, ..)| held == id));
+        self.replaced.extend(gone);
+        let now = tokio::time::Instant::now();
+        self.closed.retain(|_, again| now < *again);
+        let mut still = Vec::new();
+        for (url, relay) in client.relays().await {
+            let mut sent = relay.status().is_connected() && !self.closed.contains_key(&url);
+            if sent {
+                for (id, namespace, videos) in &self.held {
+                    if relay.subscription(id).await.is_none() {
+                        // Best effort: the next check tries again.
+                        sent &= relay
+                            .subscribe(vec![ask_filter(namespace, videos)])
+                            .with_id(id.clone())
+                            .await
+                            .is_ok();
+                    }
+                }
+            }
+            // Only now those they replace, so that no ask falls between the two.
+            for id in &self.replaced {
+                if relay.subscription(id).await.is_none() {
+                    continue;
+                }
+                if sent {
+                    let _ = relay.unsubscribe(id).await;
+                } else {
+                    still.push(id.clone());
+                }
             }
         }
-        // Only a relay that took every chunk counts as up to date: after a refused one, the
-        // relay may still hold the old filter under that id, and the next round sends it again.
-        if all_sent {
-            applied.insert(url.to_string(), next.clone());
-        }
+        self.replaced.retain(|id| still.contains(id));
     }
-    *held = next;
+
+    /// The relay at `url` closed the subscription `id`: it gets it again, but not at once.
+    /// nostr-sdk keeps one closed with `rate-limited:` without ever sending it again, so it is
+    /// dropped there first.
+    async fn closed(&mut self, client: &ns::Client, url: ns::RelayUrl, id: &ns::SubscriptionId) {
+        let mut ids = self
+            .held
+            .iter()
+            .map(|(held, ..)| held)
+            .chain(&self.replaced);
+        if !ids.any(|held| held == id) {
+            return;
+        }
+        if let Some(relay) = client.relays().await.get(&url) {
+            let _ = relay.unsubscribe(id).await;
+        }
+        let again = tokio::time::Instant::now() + RESUBSCRIBE_EVERY;
+        self.closed.insert(url, again);
+    }
 }
 
 #[cfg(test)]
@@ -730,5 +771,49 @@ mod tests {
         let (other, ev, content) = other_video(&f, 1);
         b.serve(&f.a, ev, content, f.now * 1000);
         assert!(b.wanted().is_empty(), "{other} was not asked for");
+    }
+
+    /// A relay that closed one subscription is left alone for a while. What changes meanwhile
+    /// must not cost it the others: it keeps the old one until it is sent the new one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_relay_left_alone_keeps_what_it_has_until_it_gets_the_new_one() {
+        let relay = ns::LocalRelay::builder().build();
+        relay.run().await.unwrap();
+        let client = ns::Client::default();
+        let added = relay.url().await.to_string();
+        client.add_relay(added.as_str()).await.unwrap();
+        client.connect().and_wait(Duration::from_secs(10)).await;
+        let (url, at) = client.relays().await.into_iter().next().unwrap();
+        assert!(at.status().is_connected());
+        let wanted = |one: &[&str]| {
+            let list = |of: &[&str]| of.iter().map(ToString::to_string).collect::<Vec<_>>();
+            BTreeMap::from([
+                ("nfx:mainnet:1".to_owned(), list(one)),
+                ("nfx:testnet:1".to_owned(), list(&["c"])),
+            ])
+        };
+        let mut subs = Subscriptions::default();
+        subs.keep(&client, &wanted(&["a"])).await;
+        let [first, other] = [0, 1].map(|i| subs.held[i].0.clone());
+        assert!(at.subscription(&first).await.is_some());
+
+        subs.closed(&client, url, &other).await;
+        subs.keep(&client, &wanted(&["a", "b"])).await;
+        let second = subs.held[0].0.clone();
+        assert_ne!(second, first);
+        assert!(
+            at.subscription(&first).await.is_some(),
+            "it still asks for a"
+        );
+        assert!(at.subscription(&second).await.is_none(), "left alone");
+
+        subs.closed.clear();
+        subs.keep(&client, &wanted(&["a", "b"])).await;
+        for id in [&second, &other] {
+            assert!(at.subscription(id).await.is_some());
+        }
+        assert!(at.subscription(&first).await.is_none(), "replaced now");
+        assert!(subs.replaced.is_empty());
+        client.shutdown().await;
     }
 }

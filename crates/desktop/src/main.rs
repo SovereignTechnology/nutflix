@@ -2185,6 +2185,10 @@ fn main() {
 }
 
 #[cfg(test)]
+#[path = "../../nutflixd/tests/common/ports.rs"]
+mod ports;
+
+#[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
     use std::path::{Path, PathBuf};
@@ -3742,6 +3746,75 @@ mod tests {
     async fn stop(viewer: super::AppState) {
         let daemon = viewer.daemon.write().await.take();
         daemon.unwrap().shutdown().await;
+    }
+
+    /// The viewer opens while none of its relays can be reached (without a network, say), takes
+    /// new settings then, and shares what it keeps once one can.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_viewer_opens_while_no_relay_can_be_reached() {
+        let dir = tmp("offline");
+        let (root, _) = two_renditions(&own_store(&dir));
+        let meta =
+            serde_json::json!({ "root": root, "video": "nfx:testnet:1:video-two", "segs": 8 });
+        std::fs::write(dir.join("nfx.json"), meta.to_string()).unwrap();
+        let package = nutflixd::package::Package::open(&dir).unwrap();
+        let creator = nutflixd::key::create(&dir.join("creator.key")).unwrap();
+        let about = nutflixd::publish::About {
+            title: "kept",
+            ..Default::default()
+        };
+        let (event, manifest) = nutflixd::publish::sign_package(&creator, &package, about)
+            .await
+            .unwrap();
+        let a = manifest.a_tag();
+        nutflixd::key::create(&dir.join("node.key")).unwrap();
+        let at = std::net::SocketAddr::from(([127, 0, 0, 1], super::ports::free_port()));
+        let settings = Settings {
+            relays: vec![format!("ws://{at}")],
+            ..sharing()
+        };
+        let viewer = viewer(&dir, &settings);
+        let keep = |k: &mut Kept| {
+            k.insert(kept_video(&a, &root));
+        };
+        let mut library = viewer.library.lock().await;
+        library.commit_kept(&dir, keep).await.unwrap();
+        drop(library);
+
+        viewer.boot(&settings).await.unwrap();
+        assert!(viewer.daemon().await.is_some());
+        let cap_gib = settings.cap_gib + 1;
+        let saved = Settings {
+            cap_gib,
+            ..settings
+        };
+        viewer.apply(saved).await.unwrap();
+        assert_eq!(viewer.settings.read().await.cap_gib, cap_gib);
+        let node = viewer.daemon().await.unwrap();
+        assert_eq!(node.relays().connected().await, 0);
+
+        let relay = Daemon::start(Config {
+            store: dir.join("relay-store"),
+            embed_relay: Some(at),
+            namespaces: vec![nfx_proto::namespace::Namespace::parse("nfx:testnet:1").unwrap()],
+            no_portmapper: true,
+            ..Config::default()
+        })
+        .await
+        .unwrap();
+        relay.relays().publish(&event).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            while node.state().get(&a) != Some(&VideoState::Seeding) {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("never seeded: {:?}", node.state()));
+
+        drop(node);
+        stop(viewer).await;
+        relay.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A nutflixd seeds a video that only its command line names, from the viewer's store and

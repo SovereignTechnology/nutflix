@@ -45,7 +45,8 @@ reserved, not built. Security reviews: `reviews/2026-12-18-control-transport.md`
   time, so no spelling of the path, symlink, `..` or depth hides one. A directory on the way
   that cannot be opened or looked at is refused too: it could be one of them. The store is
   made before this check if it is not there yet.
-- The node's state directory (`--state`, or `<store>/.nutflixd`) is its user's alone. With
+- The node's state directory (`--state`, or `<store>/.nutflixd`, or `<store>/.nfxd` on a
+  store that 0.1.5 made) is its user's alone. With
   `--control` the node makes it mode 0700 if it is not there, and refuses to start when it
   is a symlink, belongs to another user, or grants anything to group or other: `chmod 700`
   it. It writes `node-settings.json`, `kept.json` and `published.json` there mode 0600
@@ -343,6 +344,9 @@ stops, with an error. Until the restart is done other methods answer `unavailabl
   start runs on the old settings. A kill leaves at most a temporary file beside it
   (`.node-settings.json.tmp-…`) that no start reads. A node that started on the new settings but cannot put the file in place
   goes back to the old ones, as when they do not start.
+- A relay that cannot be reached is no failed start, here or when the program starts: the
+  node keeps trying it, and finds, fetches and announces its videos once it can. The reply is
+  `{"restarted": true}` all the same.
 - A stop is final (§4.10). From the moment the node stops, a restart under way starts no
   node and puts no file in place: it answers `unavailable` and removes its temporary file.
   One that is already putting its file in place finishes that first, and the node then
