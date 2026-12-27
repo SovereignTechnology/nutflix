@@ -146,24 +146,28 @@ user asks to see them, and never logs, stores or sends them. The test page shows
 a "Show addresses" switch that is off each time the panel opens.
 
 A seeder may hold only some renditions of a video (NFX-03 §4), so a session offers only
-levels some source it uses can deliver (NFX-10 §1, `src/levels.ts`, `src/probe.ts`). When
-peers come first (Nostr signaling and `manifestJson`, under `peers-then-https` or
-`peers-only`), those are the levels connected peers hold, and an origin is asked only when
-no peer confirms one, never under `peers-only`. Otherwise it **asks an origin** what it
-holds (nfx #85), starting with the one that delivered the hash list: once the hash list
-verifies, `open()` fetches each allowed rendition's media playlist (verified) and sends a
-`GET` for the init it names, reading at most 64 KiB; in parallel (6 at a time, at most 32
-renditions) and within 8 s per origin in all. A rendition is held when its init answers
-`200` (or `206`). The first origin that holds an allowed rendition sets the levels, which
-are the allowed renditions (`renditions`, or all) it holds; an origin that holds none is
-skipped, with an `origin` event giving each rendition's answer. Every file, the hash list
-included, comes from any source the session knows, one source's bytes per file, and a
-source that stalls, runs slow or sends bytes that do not verify is left for another
-(NFX-17 §4.3, `src/sources.ts`, `src/fetcher.ts`); `session.addSources()` adds sources
-while it plays. In a session that asked an origin, the mesh adds no level, since a segment
-peers do not deliver comes over HTTPS from the session's sources. hls.js reads a master
-playlist cut to those variants, matched by playlist content name, so it never learns of
-another level, and ABR picks freely among the rest, starting on the first of `renditions`.
+levels some source it uses can deliver (NFX-10 §1, `src/levels.ts`, `src/probe.ts`).
+When peers come first (Nostr signaling and `manifestJson`, under `peers-then-https` or
+`peers-only`), those are the levels connected peers hold. The origins are asked which
+levels they hold only when no peer confirms one, and never under `peers-only`; under
+`peers-then-https` one can have sent the hash list or another start-up file before that.
+Otherwise it **asks an origin** what it holds (nfx #85), starting with the one that
+delivered the hash list: once the hash list verifies, `open()` fetches each allowed
+rendition's media playlist (verified) and sends a `GET` for the init it names, reading
+at most 64 KiB; in parallel (6 at a time, at most 32 renditions) and within 8 s per
+origin in all. A rendition is held when its init answers `200` (or `206`). The first
+origin that holds an allowed rendition sets the levels, which are the allowed renditions
+(`renditions`, or all) it holds; an origin that holds none is skipped, with an `origin`
+event giving each rendition's answer. Every file, the hash list included, comes from any
+source the session knows, one source's bytes per file, and a source that stalls, runs
+slow or sends bytes that do not verify is left for another (NFX-17 §4.3,
+`src/sources.ts`, `src/fetcher.ts`); `session.addSources()` adds sources while it plays.
+hls.js reads a master playlist cut to those variants, matched by playlist content name,
+so it learns of no other level, and ABR picks freely among them, starting on the first
+of `renditions`. While HTTPS delivers what peers do not, the levels stay as they are.
+Under `peers-only`, in a session that was opened with peers first, a wait that lasts
+picks them again from what peers hold (NFX-10 §6.10): that can add a level, and a
+`levels` event tells.
 
 What beacons say an origin serves (an `OriginSource`'s `renditions`, from its beacon's
 `https` endpoint) is **a hint, not a constraint**: beacons come from any key, so a stranger
