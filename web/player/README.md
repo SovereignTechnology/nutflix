@@ -167,7 +167,9 @@ so it learns of no other level, and ABR picks freely among them, starting on the
 of `renditions`. While HTTPS delivers what peers do not, the levels stay as they are.
 Under `peers-only`, in a session that was opened with peers first, a wait that lasts
 picks them again from what peers hold (NFX-10 §6.10): that can add a level, and a
-`levels` event tells.
+`levels` event tells. That is so while the session chooses its level itself, as it does
+unless told otherwise: one pinned with `setLevel(index)` is waited for, until
+`setLevel(-1)`.
 
 What beacons say an origin serves (an `OriginSource`'s `renditions`, from its beacon's
 `https` endpoint) is **a hint, not a constraint**: beacons come from any key, so a stranger
