@@ -13,8 +13,8 @@ address (`38504:<creator>:<namespace>:<video-id>`). It then:
      in the renditions that played, and seeded while the app runs, and again after a
      restart (`kept.json`). It stays the revision that played: a new one by its creator is
      neither fetched nor seeded in its place until it too plays for a minute. One left
-     before the minute keeps nothing: its files are deleted when the next play starts, or
-     at the next start;
+     before the minute keeps nothing: the files the app fetched for it are deleted when the
+     next play starts, or at the next start;
    - seeding announces each kept video publicly, signed with this node's key, with this
      computer's public address. No address that is not public is announced
      (`public_addrs_only`), and the router is never asked to open a port, sharing or not.
@@ -34,8 +34,9 @@ address (`38504:<creator>:<namespace>:<video-id>`). It then:
    this computer only, with each video's kept and seeding state; a kept video the history
    no longer lists is shown after it. "Remove" takes a video off the kept list (saved
    first), has the node let go of each revision of it, deletes this computer's copy (but
-   files another kept video uses) and then takes it off the history. When a step fails the
-   page says so and the video stays in the history: removing it again finishes;
+   files another kept video uses) and then takes it off the history. Files the app did not
+   fetch itself, or that this node published, stay, and the page says so. When a step fails
+   the page says so and the video stays in the history: removing it again finishes;
 5. orders the seeders it pulls from by seeder ratings (NFX-16) only if they are set up:
    the user's npub and at least one general relay. The node then reads the user's follow
    and mute lists and the ratings of those they follow, and tries well-rated seeders
@@ -80,10 +81,43 @@ The data directory is the app's data dir, or `NUTFLIX_VIEWER_DATA`:
 | `settings.json` | `version` (1; a file without it is from before keeping, and sharing turns on when it is read), `relays` (Nostr scoped relays), `iroh_relays` (the network's own iroh relays; none disables relaying, so direct connections only), `share` (keep and seed what is watched; `true` unless turned off), `keep_notice_seen` (the user answered the notice; nothing is kept before), `cap_gib` (disk space for kept videos), and for seeder ratings `rating_root` (the user's key, hex; unset = off), `rating_trusted` (more keys, hex) and `general_relays`. Written whole and atomically. |
 | `kept.json` | The kept videos: `a`, `root` (the revision kept), `title`, `size` (bytes, once whole), `kept_at`, `last_watched`, `renditions` (those that played; absent: every one) and `partial` (kept as far as it played; absent: false). An entry that is not `partial` is seeded again at start while sharing is on, bound to that revision and those renditions: from the store when whole, its missing files fetched first otherwise (a keep the app closed during finishes then), a file that does not match its sha256 fetched again. A `partial` entry stays on this computer as it is: at start it is neither fetched further nor seeded. A file that cannot be read is never taken for an empty one: nothing is kept, let go or deleted (no start-up sweep, and no seeded video's tags dropped, either) until it can be read, and it is never written over meanwhile. |
 | `history.json` | What was watched: `a`, `title`, `position` (seconds), `watched_at`. Never published. |
-| `store/` | Content by sha256: the kept videos and the one playing. Files no kept video uses are deleted at start. `store/.nutflixd/` holds iroh-blobs' index. A data directory made before the rename has `store/.nfxd/` instead: it is kept and used as long as there is no `store/.nutflixd/` (with both, `.nutflixd` is used). |
+| `fetched.txt` | The files in `store/` that the app put there itself, a line each: the sha256 and the file's modification time. They are the only files the app ever deletes, but for one that no longer matches its sha256, which it drops to fetch it again. When this file is missing or cannot be read as the app starts, everything that is in the store by then stays; what the app fetches after that is its own to delete as ever. |
+| `store/` | Content by sha256: the kept videos, the one playing, and whatever another program put there. At start the app deletes what it fetched itself for videos that are not kept, and nothing else ("Clearing old files" below). `store/.nutflixd/` holds iroh-blobs' index. A data directory made before the rename has `store/.nfxd/` instead: it is kept and used as long as there is no `store/.nutflixd/` (with both, `.nutflixd` is used). |
 
 `NFX_DESKTOP_DATA`, the variable's name while nutflix-viewer was nfx-desktop, is read when
 `NUTFLIX_VIEWER_DATA` is not set, so a setup made before the rename keeps its key and settings.
+
+### Clearing old files
+
+A `nutflixd` may seed videos from this store that only its command line names, so the app
+deletes a file only when `fetched.txt` says that the app put it there, as the file is now. It
+looks at the video as a whole first: when another program put its hash list there, no file of
+it goes. Everything else stays, and takes space, until you clear the store yourself:
+- what the app fetched before it kept `fetched.txt` (0.1.5's viewer deleted nothing, so every
+  video ever played in it is still there);
+- a video a `nutflixd` fetched, also after you remove it from the History;
+- what the app fetched of a video whose hash list was found damaged, for as long as no good one
+  can be fetched: without it the app cannot tell which video a file is of (one that another
+  video's list names too can still go with that video);
+- what the app fetched while it could not write `fetched.txt`, or before that file was lost, or
+  before the store was copied with a tool that does not keep modification times exactly;
+- `.tmp-…` files that a program left when it was stopped in the middle of a write.
+
+**Known limit:** the app cannot know that a `nutflixd` came to use a file after the app fetched
+it. When a video you name on a `nutflixd` command line is one that this app put in the store, or
+shares files with one, the app still deletes the files it fetched when its own play of that video
+ends, when it makes room or when you remove it. At its next start a node tries to fetch them
+again if it names the video with `--fetch`, never if it names it with `--seed`. Give such a node
+a store of its own.
+
+To clear the store by hand, close the app and delete the whole `store/` directory. Kept videos
+are fetched again at the next start, from whoever seeds them then; one kept in part, when you
+play it. Do not do it
+- if a video was published from it: the copy there may be the only one. A `published.json` beside
+  `store/` says that one was; `nutflixd publish` on a terminal leaves no such record;
+- if a `nutflixd` uses this store: it needs its files, and nothing here says which they are.
+
+There is no safe way to clear only a part of it by hand.
 
 ## Security
 

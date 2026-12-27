@@ -7,15 +7,17 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-/// The store a viewer's videos are in (`Config::store`).
-pub use nfx_node::store::FsStore;
-use nfx_node::store::{ContentStore as _, is_sha256_name};
+use nfx_node::store::is_sha256_name;
+/// The store a viewer's videos are in (`Config::store`), and what reads and writes it.
+pub use nfx_node::store::{ContentStore, FsStore};
 use nfx_node::video::held_files;
+/// The list of the files a viewer put in its store itself (`Config::written`).
+pub use nfx_node::written::Written;
 use nfx_proto::hashlist::{HashList, RESERVED_RENDITION_ID, Role};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -739,14 +741,21 @@ pub fn delete_video_until(
     };
     let mut kept = files_of(store, keep)?;
     kept.extend(spare.iter().cloned());
-    let members: Vec<&str> = files
-        .difference(&kept)
-        .map(String::as_str)
-        .filter(|f| *f != root)
-        .collect();
+    delete_members(store, root, &files, |f| !kept.contains(f), until)
+}
+
+/// Delete each of `files`, the files of the video `root`, that `may_go`, its hash list last, as
+/// [`delete_video_until`] says.
+fn delete_members(
+    store: &FsStore,
+    root: &str,
+    files: &BTreeSet<String>,
+    may_go: impl Fn(&str) -> bool,
+    until: Option<Instant>,
+) -> io::Result<(Deleted, bool)> {
     let mut deleted = Deleted::default();
     let mut failed = None;
-    for f in members {
+    for f in files.iter().filter(|f| *f != root && may_go(f)) {
         if deleted.files > 0 && until.is_some_and(|by| Instant::now() >= by) {
             return Ok((deleted, false));
         }
@@ -761,10 +770,51 @@ pub fn delete_video_until(
             format!("deleting a file of {root}: {e}"),
         ));
     }
-    if !kept.contains(root) {
+    if may_go(root) {
         deleted.went(remove_file_of(store, root)?);
     }
     Ok((deleted, true))
+}
+
+/// Delete the files of the video `root` that this program put in the store itself
+/// ([`FsStore::wrote`]) and that neither a video in `keep` (roots) nor `spare` names, in
+/// steps as [`delete_video_until`]: what went, which of its files are still here though no video
+/// in `keep` uses them (once nothing is left to do, those that stay), and whether nothing is
+/// left to do.
+///
+/// A video whose hash list another program put there is that program's, and all its files
+/// stay, those this one fetched for it too: a node fetches a video's hash list first, and one
+/// that seeds this video may count on them by now. For a program that shares the store with
+/// others, which may keep videos in it that no list it reads names (the desktop viewer, beside
+/// a nutflixd whose command line names them).
+pub fn delete_own_until(
+    store: &FsStore,
+    root: &str,
+    keep: &[&str],
+    spare: &BTreeSet<String>,
+    until: Option<Instant>,
+) -> io::Result<(Deleted, BTreeSet<String>, bool)> {
+    let here = |mut files: BTreeSet<String>, used: &BTreeSet<String>| {
+        files.retain(|f| !used.contains(f) && store.has(f));
+        files
+    };
+    if !store.wrote(root) {
+        if !store.has(root) {
+            return Ok((Deleted::default(), BTreeSet::new(), true));
+        }
+        // Nothing of it goes, whatever its hash list says, or if it cannot be read.
+        let files = owned_files(store, root).ok().flatten();
+        let files = files.unwrap_or_else(|| BTreeSet::from([root.to_owned()]));
+        let used = files_of(store, keep).unwrap_or_default();
+        return Ok((Deleted::default(), here(files, &used), true));
+    }
+    let Some(files) = owned_files(store, root)? else {
+        return Ok((Deleted::default(), BTreeSet::new(), true));
+    };
+    let used = files_of(store, keep)?;
+    let may_go = |f: &str| !used.contains(f) && !spare.contains(f) && store.wrote(f);
+    let (deleted, done) = delete_members(store, root, &files, may_go, until)?;
+    Ok((deleted, here(files, &used), done))
 }
 
 /// Delete the store's file `sha`: the bytes it took, or `None` when it was not there. One
@@ -783,31 +833,19 @@ fn remove_file_of(store: &FsStore, sha: &str) -> io::Result<Option<u64>> {
     }
 }
 
-/// Delete every file in the store that no video in `keep` (roots) uses: what plays left
-/// behind when the app stopped before they ended. Only files named by a sha256 are touched,
-/// and temporary files another process left; directories (iroh-blobs' index) are not.
-/// Returns how many went; an error, once every other file was tried, when one could not be
-/// deleted (one already gone is no failure). An error, with nothing deleted, when the hash
-/// list of a video in `keep` is here but cannot be read ([`delete_video`]). Run it only while
-/// nothing else plays from the store.
-pub fn sweep(store: &FsStore, keep: &[&str]) -> io::Result<usize> {
-    sweep_sparing(store, keep, &BTreeSet::new())
-}
-
-/// [`sweep`], sparing the files named in `spare` as well, whatever video they are of: what a
-/// node published (docs/nfx/control.md §4.8), which no kept video may name any more.
-pub fn sweep_sparing(
-    store: &FsStore,
-    keep: &[&str],
-    spare: &BTreeSet<String>,
-) -> io::Result<usize> {
-    sweep_until(store, keep, spare, None).map(|(deleted, _)| deleted)
-}
-
-/// [`sweep_sparing`], ended early once a file is gone and `until` has passed: how many went,
-/// and whether nothing is left to do. Calling again goes on with what is left, and with
-/// whatever is to be spared by then.
-pub fn sweep_until(
+/// Delete what plays left behind when the app stopped before they ended: the files of each
+/// video this program put in the store itself ([`delete_own_until`]) that no video in `keep`
+/// (roots) uses, but those named in `spare`. Ended early once a file is gone and `until` has
+/// passed: how many went, and whether nothing is left to do; calling again goes on with what
+/// is left, and with whatever is to be spared by then.
+///
+/// Every other file stays: a video another program put there, whether or not that program
+/// runs, a file no hash list here names, and every temporary file, which may be a write of
+/// another program's in flight. An error, once every other video was tried, when a file could
+/// not be deleted (one already gone is no failure). An error, with nothing deleted, when the
+/// hash list of a video in `keep` is here but cannot be read ([`delete_video`]). Run it only
+/// while this program plays nothing from the store.
+pub fn sweep_own_until(
     store: &FsStore,
     keep: &[&str],
     spare: &BTreeSet<String>,
@@ -815,42 +853,44 @@ pub fn sweep_until(
 ) -> io::Result<(usize, bool)> {
     let mut kept = files_of(store, keep)?;
     kept.extend(spare.iter().cloned());
-    let ours = format!("-{}-", std::process::id());
+    let may_go = |f: &str| !kept.contains(f) && store.wrote(f);
     let mut deleted = 0;
     let mut failed = None;
-    for entry in fs::read_dir(store.dir())? {
-        let entry = entry?;
-        if !entry.file_type()?.is_file() {
+    let names = store.written().map(|w| w.names()).unwrap_or_default();
+    for root in names.iter().filter(|name| may_go(name)) {
+        if !may_be_hash_list(store, root) {
             continue;
         }
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
+        let Ok(Some(files)) = owned_files(store, root) else {
             continue;
         };
-        // A store write's temporary file is `.tmp-<sha256>-<pid>-<n>`; this process's own
-        // may be in flight.
-        let leftover = name
-            .strip_prefix(".tmp-")
-            .is_some_and(|rest| !rest.get(64..).is_some_and(|t| t.starts_with(&ours)));
-        let unused = is_sha256_name(name) && !kept.contains(name);
-        if leftover || unused {
-            if deleted > 0 && until.is_some_and(|by| Instant::now() >= by) {
-                return Ok((deleted, false));
-            }
-            match fs::remove_file(entry.path()) {
-                Ok(()) => deleted += 1,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    failed =
-                        failed.or_else(|| Some(io::Error::new(e.kind(), format!("{name}: {e}"))));
+        if deleted > 0 && until.is_some_and(|by| Instant::now() >= by) {
+            return Ok((deleted, false));
+        }
+        match delete_members(store, root, &files, may_go, until) {
+            Ok((went, done)) => {
+                deleted += went.files;
+                if !done {
+                    return Ok((deleted, false));
                 }
             }
+            Err(e) => failed = failed.or(Some(e)),
         }
     }
     match failed {
         Some(e) => Err(e),
         None => Ok((deleted, true)),
     }
+}
+
+/// Whether the store's file `sha` begins as a hash list may, a JSON object: segments and
+/// playlists, which do not, are told apart without reading them whole.
+fn may_be_hash_list(store: &FsStore, sha: &str) -> bool {
+    let mut first = [0];
+    File::open(store.dir().join(sha))
+        .and_then(|mut f| f.read_exact(&mut first))
+        .is_ok()
+        && (first[0] == b'{' || first[0].is_ascii_whitespace())
 }
 
 /// Distinguishes the temporary files of writes one process makes at once.
@@ -1001,6 +1041,14 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// The store `dir/store` as a program opens it that lists what it puts there.
+    fn recording(dir: &Path) -> FsStore {
+        let written = Written::open(dir.join("written")).unwrap();
+        FsStore::open(dir.join("store"))
+            .unwrap()
+            .recording(std::sync::Arc::new(written))
     }
 
     fn kept(a: &str, size: u64, last_watched: u64) -> KeptVideo {
@@ -1500,7 +1548,8 @@ mod tests {
     #[test]
     fn an_unreadable_hash_list_deletes_nothing() {
         let dir = tmp("unreadable-list");
-        let store = FsStore::open(dir.join("store")).unwrap();
+        let store = recording(&dir);
+        let none = BTreeSet::new();
         let shared: &[u8] = b"a file both videos have";
         let x = put_video(&store, "x", &[shared, b"x only"], true);
         let y = put_video(&store, "y", &[shared, b"y only"], true);
@@ -1513,7 +1562,8 @@ mod tests {
 
         // y kept, its list unreadable: x's shared file may be y's, so nothing goes.
         assert!(delete_video(&store, &x, &[&y]).is_err());
-        assert!(sweep(&store, &[&y]).is_err());
+        assert!(delete_own_until(&store, &x, &[&y], &none, None).is_err());
+        assert!(sweep_own_until(&store, &[&y], &none, None).is_err());
         assert!(is_whole(&store, &x), "nothing deleted");
         // y itself: its files are not known, so it stays, and saying so.
         assert!(delete_video(&store, &y, &[&x]).is_err());
@@ -1533,48 +1583,95 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A sweep takes the videos this program put in the store that nothing keeps, and no other
+    /// file: not another program's video, nor a file of one that it fetched for it, nor what no
+    /// hash list here names, nor a temporary file, whoever's.
     #[test]
-    fn a_sweep_leaves_only_what_is_kept() {
+    fn a_sweep_takes_only_the_videos_this_program_put_there() {
         let dir = tmp("sweep");
-        let store = FsStore::open(dir.join("store")).unwrap();
+        let other = FsStore::open(dir.join("store")).unwrap();
+        let none = BTreeSet::new();
+        let shared: &[u8] = b"in the other's video and in one of ours";
+        let theirs = put_video(&other, "theirs", &[shared, b"theirs alone"], true);
+        let half = put_video(&other, "half", &[b"fetched here"], false);
+        let stray = other.put(b"a file no hash list names").unwrap();
+        let store = recording(&dir);
+        store.put(b"fetched here").unwrap();
         let x = put_video(&store, "x", &[b"x one", b"x two"], true);
-        let y = put_video(&store, "y", &[b"y one"], true);
-        let stray = store.put(b"a file no kept video names").unwrap();
+        let y = put_video(&store, "y", &[b"y one", shared], true);
+        let loose = store.put(b"ours, but no hash list names it").unwrap();
         fs::create_dir_all(store.dir().join(".nfxd")).unwrap();
         fs::write(store.dir().join(".nfxd").join("blobs.db"), b"index").unwrap();
-        fs::write(
-            store.dir().join(format!(".tmp-{}-1-0", "a".repeat(64))),
-            b"",
-        )
-        .unwrap();
-        let mine = format!(".tmp-{}-{}-0", "b".repeat(64), std::process::id());
-        fs::write(store.dir().join(&mine), b"").unwrap();
-        fs::write(store.dir().join("notes.txt"), b"not the store's").unwrap();
+        let temporary = [1, std::process::id()]
+            .map(|pid| store.dir().join(format!(".tmp-{}-{pid}-0", "a".repeat(64))));
+        for t in &temporary {
+            fs::write(t, b"").unwrap();
+        }
 
-        // y, its hash list and the other process's temporary file go.
-        assert_eq!(sweep(&store, &[&x]).unwrap(), 4);
-        assert!(is_whole(&store, &x));
-        assert!(!store.has(&y) && !store.has(&stray));
+        // A store that keeps no list of what it put there has nothing of its own.
+        assert_eq!(
+            sweep_own_until(&other, &[], &none, None).unwrap(),
+            (0, true)
+        );
+        // y's own file and its hash list go.
+        assert_eq!(
+            sweep_own_until(&store, &[&x], &none, None).unwrap(),
+            (2, true)
+        );
+        assert!(!store.has(&y) && is_whole(&store, &x));
+        assert!(is_whole(&store, &theirs) && is_whole(&store, &half));
+        assert!(store.has(&stray) && store.has(&loose));
         assert!(store.dir().join(".nfxd").join("blobs.db").exists());
-        assert!(store.dir().join(&mine).exists(), "a write in flight");
-        assert!(store.dir().join("notes.txt").exists());
+        assert!(temporary.iter().all(|t| t.exists()));
+        // A file named in `spare` stays though no kept video uses it: a published video's,
+        // whose entry left the list.
+        let (spare, _) = video_files(&store, &x).unwrap();
+        assert_eq!(
+            sweep_own_until(&store, &[], &spare, None).unwrap(),
+            (0, true)
+        );
+        assert!(is_whole(&store, &x));
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// A file named in `spare` stays though no kept video uses it: a published video's, whose
-    /// entry left the list.
+    /// A video another program put in the store loses nothing, a file this one fetched for it
+    /// included; one this program put there loses only the files it put there. Each says how
+    /// many went, and which stay that no kept video uses.
     #[test]
-    fn a_sweep_spares_what_it_is_told_to() {
-        let dir = tmp("sweep-sparing");
-        let store = FsStore::open(dir.join("store")).unwrap();
-        let x = put_video(&store, "x", &[b"x one"], true);
-        let y = put_video(&store, "y", &[b"y one", b"y two"], true);
-        let stray = store.put(b"a file nobody names").unwrap();
-        let (spare, _) = video_files(&store, &y).unwrap();
+    fn a_deletion_of_our_own_leaves_what_another_program_put_there() {
+        let dir = tmp("own");
+        let other = FsStore::open(dir.join("store")).unwrap();
+        let none = BTreeSet::new();
+        let shared: &[u8] = b"there before ours";
+        let theirs = put_video(&other, "theirs", &[shared, b"fetched here"], false);
+        other.put(shared).unwrap();
+        let store = recording(&dir);
+        store.put(b"fetched here").unwrap();
+        let ours = put_video(&store, "ours", &[shared, b"ours alone"], true);
+        let own = |root: &str, keep: &[&str], spare: &BTreeSet<String>| {
+            let (went, stay, done) = delete_own_until(&store, root, keep, spare, None).unwrap();
+            assert!(done && stay.iter().all(|f| store.has(f)));
+            (went.files, stay.len())
+        };
 
-        assert_eq!(sweep_sparing(&store, &[&x], &spare).unwrap(), 1);
-        assert!(is_whole(&store, &x) && is_whole(&store, &y));
-        assert!(!store.has(&stray));
+        assert_eq!(own(&theirs, &[], &none), (0, 3), "all of it stays");
+        assert!(is_whole(&store, &theirs));
+        // Its hash list damaged, it is no less the other's.
+        let path = store.dir().join(&theirs);
+        let good = fs::read(&path).unwrap();
+        fs::write(&path, b"{").unwrap();
+        assert_eq!(own(&theirs, &[], &none), (0, 1));
+        assert!(store.has(&theirs));
+        fs::write(&path, &good).unwrap();
+
+        // Kept, all of it is used; to be spared, all of it stays and is counted.
+        assert_eq!(own(&ours, &[&ours], &none), (0, 0));
+        let (spare, _) = video_files(&store, &ours).unwrap();
+        assert_eq!(own(&ours, &[], &spare), (0, 3));
+        assert!(is_whole(&store, &ours));
+        assert_eq!(own(&ours, &[], &none), (2, 1), "the one there before it");
+        assert!(!store.has(&ours) && is_whole(&store, &theirs));
+        assert_eq!(own(&ours, &[], &none), (0, 0), "nothing left to find");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1584,7 +1681,7 @@ mod tests {
     #[test]
     fn a_deletion_in_steps_goes_on_and_spares_what_it_is_told_meanwhile() {
         let dir = tmp("steps");
-        let store = FsStore::open(dir.join("store")).unwrap();
+        let store = recording(&dir);
         let x = put_video(&store, "x", &[b"one", b"two", b"three"], true);
         let (files, _) = video_files(&store, &x).unwrap();
         let there = || files.iter().filter(|f| store.has(f)).count();
@@ -1611,9 +1708,27 @@ mod tests {
         assert!(!store.has(&x));
         assert_eq!(there(), 1, "the one spared");
 
-        let (first, done) = sweep_until(&store, &[], &none, Some(now)).unwrap();
-        assert_eq!((first, there()), (1, 0));
-        assert!(done || sweep_until(&store, &[], &none, Some(now)).unwrap() == (0, true));
+        // The same of this program's own, one video at a time, and of a sweep over two of them.
+        let y = put_video(&store, "y", &[b"four", b"five"], true);
+        let z = put_video(&store, "z", &[b"six", b"seven"], true);
+        let own = || {
+            let (went, here, done) = delete_own_until(&store, &y, &[], &none, Some(now)).unwrap();
+            (went.files, here.len(), done)
+        };
+        assert_eq!(own(), (1, 2, false));
+        assert_eq!(own(), (2, 0, true));
+        let w = put_video(&store, "w", &[b"eight", b"nine"], true);
+        let mut went = 0;
+        for step in 1.. {
+            let (files, done) = sweep_own_until(&store, &[], &none, Some(now)).unwrap();
+            went += files;
+            if done {
+                break;
+            }
+            assert!(files > 0 && step <= 6, "each step takes a file");
+        }
+        assert_eq!(went, 6);
+        assert!(!store.has(&z) && !store.has(&w));
         let _ = fs::remove_dir_all(&dir);
     }
 
