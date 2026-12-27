@@ -124,8 +124,9 @@ adds about 60 crates and a D-Bus connection (zbus), whose split-off crates carry
 another program of the same login session can cut the window off from the screen reader until
 the window is started again. AccessKit has no release with the fixed zbus yet.
 
-`--features tray` builds `nutflix-tray` as well, with zbus and the same notices. The window
-itself is the same with it.
+`--features tray` builds `nutflix-tray` as well, with zbus, the same notices and the same fault:
+an icon that is cut off ends, and the next window starts it again. The window itself is the same
+with it.
 
 ## Not yet
 
