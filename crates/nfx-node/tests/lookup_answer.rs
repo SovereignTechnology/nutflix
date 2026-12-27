@@ -17,6 +17,7 @@ use nfx_proto::beacon::{BeaconContent, Chunks, Endpoint};
 use nfx_proto::event::Event;
 use nfx_proto::lookup::{self, KIND_LOOKUP, Parsed};
 use nfx_proto::manifest::Manifest;
+use nfx_proto::namespace::VideoAddr;
 use nostr_sdk::prelude as ns;
 use serde_json::Value;
 
@@ -152,6 +153,71 @@ async fn a_seeder_answers_an_ask_at_once_and_only_for_what_it_announces() {
     })
     .await;
     assert!(answered.is_err(), "no answer for a video it dropped");
+
+    answerer.shutdown().await;
+    viewer.shutdown().await;
+    relay.shutdown();
+    server.abort();
+}
+
+/// A seeder answers for a video it begins to announce later too: each change of its videos
+/// reaches the relays it is subscribed on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_video_announced_later_is_answered_for_too() {
+    let v: Value =
+        serde_json::from_str(include_str!("../../../spec/test-vectors/manifest.json")).unwrap();
+    let event: Event = serde_json::from_value(v["event"].clone()).unwrap();
+    let manifest = Manifest::from_event(&event).unwrap();
+    let seeder = ns::Keys::parse(v["secret_keys_DO_NOT_USE"]["seeder"].as_str().unwrap()).unwrap();
+    let net = manifest.addr.namespace().clone();
+    let may = MayAdmit {
+        seeder_lookup: true,
+        ..MayAdmit::default()
+    };
+    let relay = Arc::new(ScopedRelay::admitting(std::slice::from_ref(&net), None, may).unwrap());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(relay.clone().serve(listener));
+    let answerer = Answerer::start(
+        std::slice::from_ref(&url),
+        seeder.secret_key().to_secret_bytes(),
+        Arc::new(RelayShare::new(Duration::from_secs(30), [])),
+    )
+    .await
+    .unwrap();
+    let viewer = ns::Client::default();
+    viewer.add_relay(url.as_str()).await.unwrap();
+    viewer.connect().and_wait(WAIT).await;
+
+    let mut announced = Vec::new();
+    for name in ["video-first", "video-second", "video-third"] {
+        let video = VideoAddr::new(net.clone(), name).unwrap();
+        let a = format!("38504:{}:{video}", manifest.author);
+        let content = BeaconContent {
+            v: 1,
+            video,
+            endpoints: vec![Endpoint::Https {
+                url: "https://seed.example/nfx".into(),
+                renditions: vec![],
+            }],
+            skipped: vec![],
+            chunks: Chunks::All,
+            price_hint: 0,
+            accepts_mints: vec![],
+            free: true,
+        };
+        let beacon = sign_beacon(&seeder, &a, &content, unix_now(), 60)
+            .await
+            .unwrap();
+        answerer.serve(&a, beacon, content);
+        assert!(heard(&viewer, &a, WAIT).await, "{name}");
+        announced.push(a);
+    }
+    // One it stops announcing takes nothing from the others.
+    answerer.forget(&announced[1]);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(heard(&viewer, &announced[0], WAIT).await, "still the first");
+    assert!(heard(&viewer, &announced[2], WAIT).await, "still the third");
 
     answerer.shutdown().await;
     viewer.shutdown().await;

@@ -2235,6 +2235,15 @@ impl Daemon {
                 (Some(relay), Some(url))
             }
         };
+        // Refused before anything is opened: with no relay, no video would ever be found. (One
+        // that is only seeded waits for its manifest instead, as it always did.)
+        if relays.is_empty()
+            && by_namespace
+                .values()
+                .any(|(_, watched)| !watched.is_empty())
+        {
+            return Err(nfx_node::NodeError::Relay("no relay is given".into()).into());
+        }
 
         let state = cfg
             .state
@@ -2312,7 +2321,14 @@ impl Daemon {
         {
             classes.pin_public(url);
         }
+        let given = relays.len();
         let relays = Arc::new(Relays::connect_with(&relays, CONNECT_TIMEOUT, classes).await?);
+        if given > 0 && relays.connected().await == 0 {
+            crate::status!(
+                "nutflixd: warning: none of its {given} relays reached in {} s; it keeps trying",
+                CONNECT_TIMEOUT.as_secs()
+            );
+        }
         let mut store = FsStore::open(&cfg.store)?;
         if let Some(written) = &cfg.written {
             store = store.recording(written.clone());
@@ -2426,7 +2442,9 @@ impl Daemon {
             if watched.is_empty() {
                 continue;
             }
-            let mut watch = relays.watch_beacons(&namespace, &watched).await?;
+            // A relay that cannot be reached now is heard once it can be, as the jobs below find
+            // their videos there once they can ([`Shared::resolve`]).
+            let mut watch = relays.follow_beacons(&namespace, &watched)?;
             let (pull, own, watching) = (pull.clone(), own.clone(), watching.clone());
             tasks.push(tokio::spawn(async move {
                 while let Some(beacon) = watch.next().await {
@@ -2605,7 +2623,8 @@ impl Daemon {
 
     /// [`Daemon::watch`] of the revision `manifest`, resolving nothing: a video a player plays
     /// goes on at the revision it plays after a restart, though its creator published another
-    /// since. That revision is what a later [`Daemon::keep`] keeps.
+    /// since. That revision is what a later [`Daemon::keep`] keeps. No relay need be connected:
+    /// its seeders are learned once one is.
     pub async fn resume(
         &self,
         manifest: &Verified<Manifest>,
@@ -2635,7 +2654,8 @@ impl Daemon {
         // Why the life this watch began has ended: shutdown, or a release.
         let gone = |closed: bool| if closed { shutting_down() } else { released() };
         let (generation, under_way) = self.enter(a).ok_or_else(shutting_down)?;
-        if !self.learn_sources(a, &video, generation).await? {
+        let resumed = given.is_some();
+        if !self.learn_sources(a, &video, generation, resumed).await? {
             return Err(gone(self.closed()));
         }
         let shared = self.shared.clone();
@@ -2851,10 +2871,17 @@ impl Daemon {
     /// Learn the seeders of the video `a` (at `video`) for its life `generation`: from its
     /// beacons, on a subscription of its own, and from its gossip swarm, as long as that life
     /// lasts. Nothing more when they are learned already (a start's `fetch` or `pull` item, or
-    /// an earlier watch). Recorded only once the beacon watch runs: a relay that is down now
-    /// leaves nothing behind (the error), and the next call tries again. `false` when that life
-    /// has ended meanwhile.
-    async fn learn_sources(&self, a: &str, video: &VideoAddr, generation: u64) -> Result<bool> {
+    /// an earlier watch). Recorded only once the beacon watch runs: with no relay connected it
+    /// leaves nothing behind (the error), and the next call tries again; but a video `resumed`
+    /// has its manifest, so its watch runs and hears each relay once it is connected. `false`
+    /// when that life has ended meanwhile.
+    async fn learn_sources(
+        &self,
+        a: &str,
+        video: &VideoAddr,
+        generation: u64,
+        resumed: bool,
+    ) -> Result<bool> {
         let watching = |a: &str| {
             self.watching
                 .lock()
@@ -2864,10 +2891,12 @@ impl Daemon {
         if watching(a) {
             return Ok(true);
         }
-        let mut beacons = self
-            .relays
-            .watch_beacons(video.namespace(), &[a.to_owned()])
-            .await?;
+        let (relays, of) = (&self.relays, [a.to_owned()]);
+        let mut beacons = if resumed {
+            relays.follow_beacons(video.namespace(), &of)?
+        } else {
+            relays.watch_beacons(video.namespace(), &of).await?
+        };
         let first = {
             let mut lives = self.lives.lock().unwrap_or_else(PoisonError::into_inner);
             if lives.current(a, generation).is_none() {
@@ -3177,9 +3206,10 @@ impl Daemon {
         admit: impl FnOnce(Verified<Manifest>, u64) -> F,
     ) -> core::result::Result<Added, StartError> {
         let late = || StartError::Unavailable("the add's time ran out".into());
-        let learning = tokio::time::timeout_at(deadline, self.learn_sources(a, video, generation))
-            .await
-            .map_err(|_| late())?;
+        let learning =
+            tokio::time::timeout_at(deadline, self.learn_sources(a, video, generation, false))
+                .await
+                .map_err(|_| late())?;
         if !learning.map_err(|e| StartError::Unavailable(e.to_string()))? {
             return Err(self.why_ended());
         }
@@ -3349,7 +3379,7 @@ impl Daemon {
         renditions: Option<&[String]>,
         generation: u64,
     ) -> core::result::Result<bool, StartError> {
-        let learning = self.learn_sources(a, video, generation).await;
+        let learning = self.learn_sources(a, video, generation, false).await;
         if !learning.map_err(|e| StartError::Unavailable(e.to_string()))? {
             return Err(self.why_ended());
         }
@@ -4550,7 +4580,7 @@ mod tests {
         let library = Library::open(&path, u64::MAX).unwrap();
         // The viewer keeps it whole; then the node publishes it.
         let wrote = entry(false, unix_now() + 100);
-        let held = Held::try_take(&s.dir).unwrap().expect("no one holds it");
+        let held = Held::take_blocking(&s.dir);
         change_kept("viewer", &held, |k| k.insert(wrote.clone())).unwrap();
         drop(held);
         library.keep_published(&s.daemon, &m).await.unwrap();
@@ -4585,7 +4615,7 @@ mod tests {
         let library = Library::open(&path, u64::MAX).unwrap();
         let kept = || Kept::load(&path).unwrap().get(&a).cloned();
         let published = || {
-            let held = Held::try_take(&s.dir).unwrap().expect("no one holds it");
+            let held = Held::take_blocking(&s.dir);
             protected(&held, &Kept::default(), &s.store)
         };
 
@@ -5271,7 +5301,12 @@ mod tests {
         // A release ends that life, and a watch begins the next, which learns the seeders.
         end_life(&s.daemon, &a);
         let (next, watching) = s.daemon.enter(&a).unwrap();
-        assert!(s.daemon.learn_sources(&a, &video, next).await.unwrap());
+        assert!(
+            s.daemon
+                .learn_sources(&a, &video, next, false)
+                .await
+                .unwrap()
+        );
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         let added = s
             .daemon

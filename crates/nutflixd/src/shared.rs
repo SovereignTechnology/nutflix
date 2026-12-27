@@ -118,6 +118,21 @@ impl Held {
         }
     }
 
+    /// The lock on `dir`, which nothing in a test holds. Waited for all the same: a child that a
+    /// test beside it starts has this process's files open until its own program runs, and so a
+    /// lock just let go of.
+    #[cfg(test)]
+    pub(crate) fn take_blocking(dir: &Path) -> Self {
+        let by = Instant::now() + LOCK_WAIT;
+        loop {
+            if let Some(held) = Self::try_take(dir).unwrap() {
+                return held;
+            }
+            assert!(Instant::now() < by, "another holds it");
+            std::thread::sleep(POLL);
+        }
+    }
+
     /// The directory it locks.
     #[must_use]
     pub fn dir(&self) -> &Path {
