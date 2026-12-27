@@ -162,6 +162,9 @@ pub enum Published {
     Refused(String),
     /// The node no longer holds how it went.
     Unknown,
+    /// Another node answers now than the one that was sent it, which may still be at it: how it
+    /// went is asked once that one answers again.
+    Elsewhere(Publish),
 }
 
 /// A line at the foot of the window about something that happened.
@@ -203,6 +206,8 @@ pub struct State {
     pub at_publish: bool,
     /// How the last publish went, until the next is sent.
     pub published: Option<Published>,
+    /// The last publish sent, by its attempt, and the node it was sent to.
+    last_publish: Option<(String, Option<String>)>,
     pub notices: VecDeque<Notice>,
     /// Requests sent and not yet answered, as `"<method> <address>"`.
     pending: BTreeSet<String>,
@@ -259,6 +264,8 @@ impl State {
                 self.publishing = Some(p.clone());
                 self.at_publish = false;
                 self.published = None;
+                let node = self.hello.as_ref().and_then(|h| h.node.clone());
+                self.last_publish = Some((p.attempt.clone(), node));
             }
             Call::Lookup(l) if l.cursor.is_none() => self.creator = None,
             Call::Keys => self.keys_refused = None,
@@ -356,6 +363,13 @@ impl State {
                     self.moved = true;
                     self.creator = None;
                 }
+                // What another node is at is not under way here.
+                let sent_to = self.last_publish.as_ref().map(|(_, node)| node);
+                if sent_to.is_some_and(|node| *node != hello.node)
+                    && let Some(p) = self.publishing.take()
+                {
+                    self.published = Some(Published::Elsewhere(p));
+                }
                 self.conn = Some(Conn::Up);
                 self.hello = Some(hello);
                 self.stopped = false;
@@ -384,6 +398,13 @@ impl State {
                 }
             }
             Msg::Running(attempt) => {
+                // The node that was sent it is back, and still at it.
+                if let Some(Published::Elsewhere(p)) = &self.published
+                    && p.attempt == attempt
+                {
+                    self.publishing = Some(p.clone());
+                    self.published = None;
+                }
                 self.at_publish = self
                     .publishing
                     .as_ref()
@@ -413,7 +434,7 @@ impl State {
             Msg::Unknown(call) => {
                 self.ended(&call);
                 match &call {
-                    Call::Publish(_) => self.published = Some(Published::Unknown),
+                    Call::Publish(p) => self.went(p, Published::Unknown),
                     Call::Add(v) => {
                         if let Some(o) = self.offer(&v.a) {
                             o.refused =
@@ -427,7 +448,7 @@ impl State {
                     // §4.9).
                     _ if matches!(call, Call::Publish(_)) => format!(
                         "{}: whether it was done is not known; the node's log has the cause, if there was one",
-                        action(&call)
+                        what(&call)
                     ),
                     Class::Read => format!("{} failed: the connection was lost", what(&call)),
                     Class::Change | Class::Destructive => format!(
@@ -453,6 +474,14 @@ impl State {
         {
             self.publishing = None;
             self.at_publish = false;
+        }
+    }
+
+    /// How `p` went. It may be known only after another was sent, once the node that was sent
+    /// it answers again: the form shows the last one's, and a notice names any other.
+    fn went(&mut self, p: &Publish, how: Published) {
+        if matches!(&self.last_publish, Some((last, _)) if *last == p.attempt) {
+            self.published = Some(how);
         }
     }
 
@@ -560,7 +589,7 @@ impl State {
                     None => unreadable(self),
                 }
             }
-            Call::Publish(_) => match read::<PublishOk>(value) {
+            Call::Publish(p) => match read::<PublishOk>(value) {
                 Some(ok) => {
                     self.notice(
                         format!(
@@ -570,13 +599,11 @@ impl State {
                         ),
                         false,
                     );
-                    self.published = Some(Published::Out {
-                        a: ok.a,
-                        relays: ok.relays,
-                    });
+                    let (a, relays) = (ok.a, ok.relays);
+                    self.went(p, Published::Out { a, relays });
                 }
                 None => {
-                    self.published = Some(Published::Unknown);
+                    self.went(p, Published::Unknown);
                     unreadable(self);
                 }
             },
@@ -662,7 +689,7 @@ impl State {
     fn refused(&mut self, call: &Call, r: &Refusal) {
         let why = self.why(call, r);
         match call {
-            Call::Publish(_) => self.published = Some(Published::Refused(why.clone())),
+            Call::Publish(p) => self.went(p, Published::Refused(why.clone())),
             Call::Add(v) => {
                 if let Some(o) = self.offer(&v.a) {
                     o.refused = Some(why.clone());
@@ -782,9 +809,10 @@ pub fn action(call: &Call) -> &'static str {
     }
 }
 
-/// What a request does, and an `add`, one of several perhaps, to which video.
+/// What a request does, and to which video: of `add`s and publishes there may be several.
 fn what(call: &Call) -> String {
     match call {
+        Call::Publish(p) => format!("{} “{}”", action(call), text::title(&p.title)),
         Call::Add(v) => format!("{} {}", action(call), short_a(&v.a)),
         _ => action(call).to_owned(),
     }
@@ -1361,7 +1389,7 @@ mod tests {
         // Nor is a publish said to have failed while the next one runs.
         s.begin(&Call::Publish(publish(1)));
         refuse(&mut s, Call::Publish(publish(1)));
-        assert!(said(&s)[2].starts_with("Publishing failed"));
+        assert!(said(&s)[2].starts_with("Publishing “t” failed"));
         s.begin(&Call::Publish(publish(2)));
         assert_eq!(said(&s), ["Adding “two” failed: ", "Something else"]);
     }
@@ -1486,7 +1514,7 @@ mod tests {
         assert!(!s.at_publish);
         // The answer to another is not the answer to this one.
         s.reduce(Msg::Unknown(Call::Publish(publish(2))));
-        assert_eq!(s.publishing.as_ref(), Some(&sent));
+        assert_eq!((s.publishing.as_ref(), &s.published), (Some(&sent), &None));
         s.reduce(Msg::Running(sent.attempt.clone()));
         s.reduce(answer(&mut fake, Call::Publish(sent)));
         assert_eq!(s.publishing, None);
@@ -1512,6 +1540,59 @@ mod tests {
         };
         assert!(why.contains("a folder nutflix-package made"), "{why}");
         assert_eq!(s.publishing, None);
+    }
+
+    #[test]
+    fn a_publish_left_at_another_node_is_told_apart_and_taken_up_again() {
+        let mut fake = Fake::new();
+        let mut s = listed(&mut fake);
+        let one = s.hello.clone().unwrap();
+        let other = HelloOk {
+            node: Some("ab".repeat(32)),
+            ..one.clone()
+        };
+        let (first, second) = (publish(1), publish(2));
+        s.begin(&Call::Publish(first.clone()));
+        s.reduce(Msg::Running(first.attempt.clone()));
+        // The same node on a new connection: still under way there.
+        s.reduce(Msg::Up(one.clone()));
+        assert_eq!((s.publishing.as_ref(), &s.published), (Some(&first), &None));
+        // Another: nothing is under way at that one, and nothing is said to be lost.
+        s.reduce(Msg::Up(other.clone()));
+        let elsewhere = |p: &Publish| Some(Published::Elsewhere(p.clone()));
+        assert_eq!((&s.publishing, &s.published), (&None, &elsewhere(&first)));
+        // The first again, and still at it.
+        s.reduce(Msg::Up(one.clone()));
+        assert_eq!(s.published, elsewhere(&first));
+        s.reduce(Msg::Running(first.attempt.clone()));
+        assert_eq!((s.publishing.as_ref(), &s.published), (Some(&first), &None));
+        assert!(s.at_publish);
+        // Another publish at the other: how the first went is told once it is known, and is not
+        // taken for the outcome of that one.
+        s.reduce(Msg::Up(other));
+        s.begin(&Call::Publish(second.clone()));
+        s.reduce(Msg::Up(one));
+        assert_eq!((&s.publishing, &s.published), (&None, &elsewhere(&second)));
+        s.reduce(Msg::Running(first.attempt.clone()));
+        assert_eq!((&s.publishing, &s.published), (&None, &elsewhere(&second)));
+        let ended = |p: &Publish, result| Msg::Answer {
+            call: Call::Publish(p.clone()),
+            result,
+            polled: false,
+        };
+        s.reduce(ended(&first, Err(Refusal::default())));
+        assert_eq!(s.published, elsewhere(&second));
+        let said = &s.notices.back().unwrap().text;
+        assert!(said.starts_with("Publishing “t” failed"), "{said}");
+        // Its own outcome is.
+        s.reduce(ended(
+            &second,
+            Ok(serde_json::json!({"a": theirs("late"), "relays": 2})),
+        ));
+        assert!(matches!(
+            s.published,
+            Some(Published::Out { relays: 2, .. })
+        ));
     }
 
     #[test]
@@ -1604,7 +1685,7 @@ mod tests {
         assert!(n.bad);
         assert_eq!(
             n.text,
-            "Publishing: whether it was done is not known; the node's log has the cause, if there was one"
+            "Publishing “t”: whether it was done is not known; the node's log has the cause, if there was one"
         );
     }
 

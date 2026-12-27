@@ -10,8 +10,12 @@
 //! after it. A `publish` can take the node minutes, and it answers nothing else on that
 //! connection meanwhile: one not answered at once is left to the node, and the worker goes
 //! on over a new connection. That one, and one whose answer was lost, is never sent again:
-//! how it went is read by its attempt with `publish.status`.
+//! how it went is read by its attempt with `publish.status`, from the node that was sent it.
+//!
+//! Another node may answer the next time it connects. A change goes only to the node the
+//! window showed when it was asked for: to any other it is not sent, and the window is told.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::JoinHandle;
@@ -67,8 +71,9 @@ pub type Connect = Box<dyn FnMut() -> Result<Box<dyn Link>, Error> + Send>;
 /// From the window to the worker.
 #[derive(Debug)]
 pub enum Cmd {
-    /// Send this request.
-    Do(Call),
+    /// Send this request; a change only to the node with this key (`hello`'s `node`), the one
+    /// the window showed when it was asked for.
+    Do { call: Call, node: Option<String> },
     /// Ask for the library now, not at the next tick.
     Refresh,
 }
@@ -129,6 +134,8 @@ pub enum Msg {
 pub struct Worker {
     tx: Sender<Cmd>,
     rx: Receiver<Msg>,
+    /// The node the window shows: the one of the last [`Msg::Up`] it took.
+    node: RefCell<Option<String>>,
     _thread: JoinHandle<()>,
 }
 
@@ -150,13 +157,16 @@ impl Worker {
         Self {
             tx,
             rx,
+            node: RefCell::default(),
             _thread: thread,
         }
     }
 
-    /// Send `call` to the node.
+    /// Send `call` to the node the window shows. Should another answer by the time it goes
+    /// out, a change is not sent to that one: its answer is a [`Refusal`] that says so.
     pub fn send(&self, call: Call) {
-        let _ = self.tx.send(Cmd::Do(call));
+        let node = self.node.borrow().clone();
+        let _ = self.tx.send(Cmd::Do { call, node });
     }
 
     /// Ask for the library now.
@@ -166,7 +176,13 @@ impl Worker {
 
     /// The messages that arrived since the last call.
     pub fn drain(&self) -> Vec<Msg> {
-        self.rx.try_iter().collect()
+        let msgs: Vec<Msg> = self.rx.try_iter().collect();
+        for msg in &msgs {
+            if let Msg::Up(hello) = msg {
+                self.node.replace(hello.node.clone());
+            }
+        }
+        msgs
     }
 }
 
@@ -227,6 +243,12 @@ enum Asked {
     Quit,
 }
 
+/// A `publish` whose answer has not come, and the node that was sent it, by its key.
+struct Unread {
+    publish: Publish,
+    node: Option<String>,
+}
+
 /// How a connection ended.
 enum Gone {
     /// It was lost, and why.
@@ -249,8 +271,9 @@ fn run(
     };
     let mut down: Option<String> = None;
     // Publishes the window sent whose answer has not come: left to the node, or lost with its
-    // connection. How each went is read by its attempt, at most every PUBLISH_STATUS_EVERY.
-    let mut unread: Vec<Publish> = Vec::new();
+    // connection. How each went is read by its attempt, at most every PUBLISH_STATUS_EVERY,
+    // while the node that was sent it answers.
+    let mut unread: Vec<Unread> = Vec::new();
     let mut next_recover = Instant::now();
     // Requests from the window taken while a pass of `list` was read: they go first.
     let mut queued: VecDeque<Cmd> = VecDeque::new();
@@ -279,6 +302,7 @@ fn run(
         // Whatever ends this connection is news, in the words of the last loss too.
         down = None;
         let offers = |call: &Call| call.cap().is_none_or(|cap| hello.has(cap));
+        let holds = |unread: &[Unread]| unread.iter().any(|u| u.node == hello.node);
         let mut rev: Option<u64> = None;
         let mut next_list = Instant::now();
         // When the last pass was answered: the node had its first page by then, so a pass
@@ -296,7 +320,7 @@ fn run(
         };
         let gone = 'connected: loop {
             let now = Instant::now();
-            if !unread.is_empty() && now >= next_recover {
+            if holds(&unread) && now >= next_recover {
                 let offered = hello.has(cap::PUBLISH);
                 let asked = recover(&mut *link, &mut budget, offered, &mut unread, &send);
                 next_recover = Instant::now() + PUBLISH_STATUS_EVERY;
@@ -362,7 +386,7 @@ fn run(
                     Asked::Quit => return,
                 }
             }
-            let recovering = (!unread.is_empty()).then_some(next_recover);
+            let recovering = holds(&unread).then_some(next_recover);
             let wait = [
                 Some(next_list),
                 Some(next_status),
@@ -379,7 +403,7 @@ fn run(
                 None => cmds.recv_timeout(wait),
             };
             match next {
-                Ok(Cmd::Do(call)) => {
+                Ok(Cmd::Do { call, node }) => {
                     // A pass the window asks for keeps the interval the worker's own keep; a
                     // page after a cursor is part of a pass already started, and goes at once.
                     let pass = matches!(&call, Call::List(l) if l.cursor.is_none());
@@ -403,8 +427,27 @@ fn run(
                         next_settings = Some(Instant::now());
                         settings_wait = SETTINGS_RETRY;
                     }
+                    // Asked for while another node was shown: this one was never meant. What
+                    // only reads is told of the node that answers, whichever that is.
+                    if changes && node != hello.node {
+                        let told = send(Msg::Answer {
+                            call,
+                            result: Err(Refusal {
+                                text: "another node answers here now, so it was not sent".into(),
+                                ..Refusal::default()
+                            }),
+                            polled: false,
+                        });
+                        if !told {
+                            return;
+                        }
+                        continue;
+                    }
                     let publish = match &call {
-                        Call::Publish(p) => Some(p.clone()),
+                        Call::Publish(p) => Some(Unread {
+                            publish: p.clone(),
+                            node: hello.node.clone(),
+                        }),
                         _ => None,
                     };
                     let mut window = || waiting(cmds, &mut queued);
@@ -425,7 +468,7 @@ fn run(
                     match asked {
                         Asked::Answered | Asked::Refused => {}
                         // Asked again after what the window sent since.
-                        Asked::Interrupted(call) => queued.push_back(Cmd::Do(call)),
+                        Asked::Interrupted(call) => queued.push_back(Cmd::Do { call, node }),
                         Asked::Lost(why) => {
                             unread.extend(publish);
                             break 'connected Gone::Lost(why);
@@ -472,7 +515,7 @@ fn run(
 /// in order, to be done before anything else.
 fn waiting(cmds: &Receiver<Cmd>, queued: &mut VecDeque<Cmd>) -> bool {
     queued.extend(cmds.try_iter());
-    queued.iter().any(|c| matches!(c, Cmd::Do(_)))
+    queued.iter().any(|c| matches!(c, Cmd::Do { .. }))
 }
 
 /// Wait `time` with no connection, answering each request at once with "not connected"
@@ -491,7 +534,7 @@ fn idle(
             None => cmds.recv_timeout(until.saturating_duration_since(Instant::now())),
         };
         match next {
-            Ok(Cmd::Do(call)) => {
+            Ok(Cmd::Do { call, .. }) => {
                 let msg = match call {
                     Call::Add(_) => Msg::Unsent(call),
                     _ => Msg::Answer {
@@ -644,8 +687,9 @@ fn fetch(
     Ok(Some((serde_json::to_value(&list).map_err(bad)?, whole)))
 }
 
-/// Ask how each publish in `unread` went, once each, of a node that offers `publish`
-/// (`offered`). One that ended reaches the window as that publish's own answer, and is
+/// Ask how each publish in `unread` that this node was sent went, once each, if it offers
+/// `publish` (`offered`). What another node was sent stays as it is: this one knows nothing
+/// of it, and `not_found` from it would say nothing. One that ended reaches the window as that publish's own answer, and is
 /// forgotten. Only `not_found` (or a node without `publish`) says the node no longer holds
 /// it: that one reaches the window as [`Msg::Unknown`], and is forgotten too. Any other is
 /// asked about again: one still running ([`Msg::Running`]), one the node will not speak of
@@ -655,14 +699,19 @@ fn recover(
     link: &mut dyn Link,
     budget: &mut Budget,
     offered: bool,
-    unread: &mut Vec<Publish>,
+    unread: &mut Vec<Unread>,
     send: &dyn Fn(Msg) -> bool,
 ) -> Asked {
+    let here = link.hello().node.clone();
     let mut i = 0;
     while i < unread.len() {
+        if unread[i].node != here {
+            i += 1;
+            continue;
+        }
         let outcome = if offered {
             let status = Call::PublishStatus(PublishStatus {
-                attempt: unread[i].attempt.clone(),
+                attempt: unread[i].publish.attempt.clone(),
             });
             match budget.call(link, &status) {
                 Ok(value) => match serde_json::from_value::<PublishStatusOk>(value) {
@@ -683,7 +732,7 @@ fn recover(
                         Some(Err(Refusal::from(&Error::Node(body))))
                     }
                     Ok(PublishStatusOk { running: true, .. }) => {
-                        if !send(Msg::Running(unread[i].attempt.clone())) {
+                        if !send(Msg::Running(unread[i].publish.attempt.clone())) {
                             return Asked::Quit;
                         }
                         i += 1;
@@ -705,7 +754,7 @@ fn recover(
         } else {
             None
         };
-        let call = Call::Publish(unread.remove(i));
+        let call = Call::Publish(unread.remove(i).publish);
         let msg = match outcome {
             Some(result) => Msg::Answer {
                 call,
@@ -882,10 +931,16 @@ mod tests {
     }
 
     fn watch(fake: &Arc<Mutex<Fake>>, opts: Opts) -> (Worker, Log) {
+        watch_in_turn(&[fake], opts)
+    }
+
+    /// As [`watch`], another node at each connection: those of `fakes` in turn, then the last.
+    fn watch_in_turn(fakes: &[&Arc<Mutex<Fake>>], opts: Opts) -> (Worker, Log) {
         let log: Log = Arc::default();
         let refusals = Arc::new(Mutex::new(opts.refuse_settings));
         let blanks = Arc::new(Mutex::new(opts.blank_settings));
-        let (shared, noted) = (fake.clone(), log.clone());
+        let noted = log.clone();
+        let shared: Vec<_> = fakes.iter().map(|f| Arc::clone(f)).collect();
         let mut tries = 0;
         let worker = Worker::spawn(
             Box::new(move || {
@@ -894,7 +949,7 @@ mod tests {
                     return Err(Error::Place("no way in".into()));
                 }
                 Ok(Box::new(Watched {
-                    link: Fake::connect(&shared)?,
+                    link: Fake::connect(&shared[tries.min(shared.len()) - 1])?,
                     log: noted.clone(),
                     refuse_settings: refusals.clone(),
                     blank_settings: blanks.clone(),
@@ -1668,8 +1723,11 @@ mod tests {
         // The window asks for something while the next pass's first page is read: it is
         // waiting before any page after it, however fast or slow the machine.
         let a = fake.lock().unwrap().videos()[1].a.clone();
-        *during_pass.lock().unwrap() =
-            Some((worker.tx.clone(), Cmd::Do(Call::Pause(VideoRef { a }))));
+        let pause = Cmd::Do {
+            call: Call::Pause(VideoRef { a }),
+            node: worker.node.borrow().clone(),
+        };
+        *during_pass.lock().unwrap() = Some((worker.tx.clone(), pause));
         let seen = inbox.wait_for(|m| {
             matches!(
                 m,
@@ -1972,11 +2030,15 @@ mod tests {
             sent.lock().unwrap().push(m);
             true
         };
-        let mut lost = vec![publish.clone()];
+        let unread = || Unread {
+            publish: publish.clone(),
+            node: None,
+        };
+        let mut lost = vec![unread()];
         for runs in [false, false, true] {
             let asked = recover(&mut node, &mut Budget::new(), true, &mut lost, &send);
             assert!(matches!(asked, Asked::Answered));
-            assert_eq!(lost, std::slice::from_ref(&publish));
+            assert!(matches!(lost.as_slice(), [u] if u.publish == publish));
             // The window hears of it only when the node says that it is at it.
             let told = std::mem::take(&mut *sent.lock().unwrap());
             assert_eq!(
@@ -2002,7 +2064,7 @@ mod tests {
         let done: PublishOk = serde_json::from_value(v.clone()).unwrap();
         assert_eq!((done.a.as_str(), done.relays), (a, 2));
         // `not_found`: not known, and forgotten.
-        lost.push(publish.clone());
+        lost.push(unread());
         recover(&mut node, &mut Budget::new(), true, &mut lost, &send);
         assert!(lost.is_empty());
         let unknown = std::mem::take(&mut *sent.lock().unwrap());
@@ -2011,13 +2073,169 @@ mod tests {
             "{unknown:?}"
         );
         // A node without `publish` is asked nothing: not known at once.
-        lost.push(publish.clone());
+        lost.push(unread());
         recover(&mut node, &mut Budget::new(), false, &mut lost, &send);
         assert!(lost.is_empty() && node.1.is_empty());
         assert!(matches!(
             sent.lock().unwrap().as_slice(),
             [Msg::Unknown(Call::Publish(_))]
         ));
+    }
+
+    /// A made-up node that holds the creator key it names, and is at a publish for the first
+    /// `asks` it is asked how that went.
+    fn with_key(asks: usize) -> (Arc<Mutex<Fake>>, String) {
+        let mut fake = Fake::new().publishing_for(asks);
+        let made = fake.answer(&Call::KeyCreate).unwrap();
+        let made: crate::proto::KeyCreateOk = serde_json::from_value(made).unwrap();
+        (Arc::new(Mutex::new(fake)), made.npub)
+    }
+
+    /// How often `fake` was asked for `method`.
+    fn asked(fake: &Arc<Mutex<Fake>>, method: &str) -> usize {
+        let fake = fake.lock().unwrap();
+        fake.methods().iter().filter(|m| **m == method).count()
+    }
+
+    #[test]
+    fn a_change_meant_for_one_node_is_not_sent_to_another_that_answers_next() {
+        let (one, npub) = with_key(9);
+        let other = Arc::new(Mutex::new(Fake::new()));
+        let (worker, _) = watch_in_turn(
+            &[&one, &other],
+            Opts {
+                leave: Some("publish"),
+                ..Opts::default()
+            },
+        );
+        let mut inbox = Inbox::new(&worker);
+        inbox.wait_for(is_list);
+        // Asked for while the first is shown. It is at the publish, so the worker connects
+        // again before it sends the rest, and the other answers.
+        worker.send(Call::Publish(publish_under(&npub)));
+        let a = other.lock().unwrap().videos()[1].a.clone();
+        let v = || VideoRef { a: a.clone() };
+        let changes = [
+            Call::Pause(v()),
+            Call::Resume(v()),
+            Call::Add(v()),
+            Call::Remove(Remove {
+                a: a.clone(),
+                delete_files: true,
+            }),
+            Call::KeyCreate,
+            Call::Publish(Publish {
+                attempt: "6".repeat(crate::proto::ATTEMPT_HEX),
+                ..publish_under(&npub)
+            }),
+            Call::Shutdown,
+            Call::SettingsSet(Default::default()),
+        ];
+        for call in &changes {
+            worker.send(call.clone());
+        }
+        // The last is a save: the options are read again after it, as after any.
+        let is_save = |m: &Msg| {
+            matches!(
+                m,
+                Msg::Answer {
+                    call: Call::SettingsSet(_),
+                    ..
+                }
+            )
+        };
+        let seen = inbox.wait_for(is_save);
+        inbox.wait_for(|m| {
+            matches!(
+                m,
+                Msg::Answer {
+                    call: Call::SettingsGet,
+                    ..
+                }
+            )
+        });
+        let told: Vec<&Call> = seen
+            .iter()
+            .filter_map(|m| match m {
+                Msg::Answer {
+                    call,
+                    result: Err(why),
+                    polled: false,
+                } if why.code.is_none() && why.text.starts_with("another node answers") => {
+                    Some(call)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(told, changes.iter().collect::<Vec<_>>(), "{seen:?}");
+        for call in &changes {
+            assert_eq!(asked(&other, call.method()), 0, "{}", call.method());
+        }
+        // What only reads is asked of the one that answers, and so is a change asked for once
+        // the window shows that one.
+        worker.send(Call::Keys);
+        worker.send(Call::Pause(v()));
+        inbox.wait_for(|m| {
+            matches!(
+                m,
+                Msg::Answer {
+                    call: Call::Pause(_),
+                    result: Ok(_),
+                    ..
+                }
+            )
+        });
+        assert_eq!((asked(&other, "keys"), asked(&other, "pause")), (1, 1));
+        assert_eq!((asked(&one, "publish"), asked(&one, "pause")), (1, 0));
+    }
+
+    #[test]
+    fn how_a_publish_went_is_asked_only_of_the_node_that_was_sent_it() {
+        let (one, npub) = with_key(1);
+        let other = Arc::new(Mutex::new(Fake::new()));
+        let (worker, _) = watch_in_turn(
+            &[&one, &other, &one],
+            Opts {
+                leave: Some("publish"),
+                ..Opts::default()
+            },
+        );
+        let mut inbox = Inbox::new(&worker);
+        inbox.wait_for(is_list);
+        let publish = Call::Publish(publish_under(&npub));
+        worker.send(publish.clone());
+        // Two passes of the other's library are further apart than two asks for an outcome.
+        const { assert!(LIST_EVERY.as_millis() > PUBLISH_STATUS_EVERY.as_millis()) };
+        inbox.wait_for(|m| matches!(m, Msg::Up(_)));
+        let mut seen = inbox.wait_for(is_list);
+        seen.extend(inbox.wait_for(is_list));
+        assert_eq!(asked(&other, "publish.status"), 0);
+        // The first again: it is still at it, then done.
+        other.lock().unwrap().go_away();
+        seen.extend(inbox.wait_for(|m| {
+            matches!(
+                m,
+                Msg::Answer {
+                    call: Call::Publish(_),
+                    ..
+                }
+            )
+        }));
+        assert!(
+            !seen.iter().any(|m| matches!(m, Msg::Unknown(_))),
+            "{seen:?}"
+        );
+        assert_eq!(running(&seen).len(), 1, "{seen:?}");
+        let Some(Msg::Answer {
+            call,
+            result: Ok(_),
+            ..
+        }) = seen.last()
+        else {
+            panic!("{seen:?}");
+        };
+        assert_eq!(*call, publish);
+        assert_eq!((asked(&one, "publish"), asked(&other, "publish")), (1, 0));
     }
 
     #[test]

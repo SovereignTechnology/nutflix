@@ -131,11 +131,11 @@ impl Form {
                 return Err(over("a tag", limit::TAG));
             }
             if !tag.is_empty() && !tags.contains(&tag) {
+                if tags.len() == limit::TAGS {
+                    return Err(format!("there are more than {} tags", limit::TAGS));
+                }
                 tags.push(tag);
             }
-        }
-        if tags.len() > limit::TAGS {
-            return Err(format!("there are more than {} tags", limit::TAGS));
         }
         let publish = Publish {
             attempt: attempt()?,
@@ -364,7 +364,7 @@ fn submit(app: &mut App) {
 /// while it is at it, and while there is no node to ask.
 fn under_way(state: &State) -> &'static str {
     if state.at_publish {
-        "The node copies and checks the whole package first, which can take minutes. You can close this window meanwhile: the node goes on, and the video is in its library once it is out."
+        "The node copies and checks the whole package first, which can take minutes. You can close this window meanwhile: the node goes on. Look for the video in the library afterwards. If it is not there, the node failed at it, and may have published it all the same: the node's log says which."
     } else if state.up() {
         "Keep this window open until the node has it: what was asked for before it, such as a video being added, comes first."
     } else if state.stopped {
@@ -407,6 +407,18 @@ fn outcome(app: &mut App, ui: &mut egui::Ui) {
             "Whether it was published is not known. The node's log has the cause, if there was one."
                 .into(),
         ),
+        Some(Published::Elsewhere(p)) => {
+            ui.label(format!(
+                "Another node answers here now than the one that was to publish “{}”.",
+                text::title(&p.title)
+            ));
+            ui.label(
+                RichText::new(
+                    "That one may still be at it. This window asks how it went once that one answers here again.",
+                )
+                .weak(),
+            );
+        }
     }
 }
 
@@ -595,7 +607,8 @@ mod tests {
         let most = Form {
             title: "é".repeat(limit::TITLE),
             description: "\u{1f469}".repeat(limit::DESCRIPTION),
-            tags: many[1..].join(","),
+            // Each named twice is still one.
+            tags: [&many[1..], &many[1..]].concat().join(","),
             ..good()
         };
         most.request(&[KEY.to_owned()]).unwrap();

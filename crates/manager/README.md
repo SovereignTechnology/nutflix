@@ -89,6 +89,9 @@ key back.
   in it, behind a video being added. After that the node goes on without the window.
 - A node takes 4 connections at once, and a publish the window left to it holds one until it
   is done.
+- Should another node answer at the socket meanwhile, the window says so, and asks the one it
+  sent the publish to how it went once that one answers again. That holds for every change you
+  ask for: it goes to the node the window showed then, or to none.
 - Withdrawing a video is not in the window: `nutflixd delete` on a terminal.
 
 ## Build and check
