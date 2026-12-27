@@ -2235,7 +2235,8 @@ impl Daemon {
                 (Some(relay), Some(url))
             }
         };
-        // Refused before anything is opened: with no relay, no video would ever be found.
+        // Refused before anything is opened: with no relay, no video would ever be found. (One
+        // that is only seeded waits for its manifest instead, as it always did.)
         if relays.is_empty()
             && by_namespace
                 .values()
@@ -2622,7 +2623,8 @@ impl Daemon {
 
     /// [`Daemon::watch`] of the revision `manifest`, resolving nothing: a video a player plays
     /// goes on at the revision it plays after a restart, though its creator published another
-    /// since. That revision is what a later [`Daemon::keep`] keeps.
+    /// since. That revision is what a later [`Daemon::keep`] keeps. No relay need be connected:
+    /// its seeders are learned once one is.
     pub async fn resume(
         &self,
         manifest: &Verified<Manifest>,
@@ -2652,7 +2654,8 @@ impl Daemon {
         // Why the life this watch began has ended: shutdown, or a release.
         let gone = |closed: bool| if closed { shutting_down() } else { released() };
         let (generation, under_way) = self.enter(a).ok_or_else(shutting_down)?;
-        if !self.learn_sources(a, &video, generation).await? {
+        let resumed = given.is_some();
+        if !self.learn_sources(a, &video, generation, resumed).await? {
             return Err(gone(self.closed()));
         }
         let shared = self.shared.clone();
@@ -2868,10 +2871,17 @@ impl Daemon {
     /// Learn the seeders of the video `a` (at `video`) for its life `generation`: from its
     /// beacons, on a subscription of its own, and from its gossip swarm, as long as that life
     /// lasts. Nothing more when they are learned already (a start's `fetch` or `pull` item, or
-    /// an earlier watch). Recorded only once the beacon watch runs: a relay that is down now
-    /// leaves nothing behind (the error), and the next call tries again. `false` when that life
-    /// has ended meanwhile.
-    async fn learn_sources(&self, a: &str, video: &VideoAddr, generation: u64) -> Result<bool> {
+    /// an earlier watch). Recorded only once the beacon watch runs: with no relay connected it
+    /// leaves nothing behind (the error), and the next call tries again; but a video `resumed`
+    /// has its manifest, so its watch runs and hears each relay once it is connected. `false`
+    /// when that life has ended meanwhile.
+    async fn learn_sources(
+        &self,
+        a: &str,
+        video: &VideoAddr,
+        generation: u64,
+        resumed: bool,
+    ) -> Result<bool> {
         let watching = |a: &str| {
             self.watching
                 .lock()
@@ -2881,10 +2891,12 @@ impl Daemon {
         if watching(a) {
             return Ok(true);
         }
-        let mut beacons = self
-            .relays
-            .watch_beacons(video.namespace(), &[a.to_owned()])
-            .await?;
+        let (relays, of) = (&self.relays, [a.to_owned()]);
+        let mut beacons = if resumed {
+            relays.follow_beacons(video.namespace(), &of)?
+        } else {
+            relays.watch_beacons(video.namespace(), &of).await?
+        };
         let first = {
             let mut lives = self.lives.lock().unwrap_or_else(PoisonError::into_inner);
             if lives.current(a, generation).is_none() {
@@ -3194,9 +3206,10 @@ impl Daemon {
         admit: impl FnOnce(Verified<Manifest>, u64) -> F,
     ) -> core::result::Result<Added, StartError> {
         let late = || StartError::Unavailable("the add's time ran out".into());
-        let learning = tokio::time::timeout_at(deadline, self.learn_sources(a, video, generation))
-            .await
-            .map_err(|_| late())?;
+        let learning =
+            tokio::time::timeout_at(deadline, self.learn_sources(a, video, generation, false))
+                .await
+                .map_err(|_| late())?;
         if !learning.map_err(|e| StartError::Unavailable(e.to_string()))? {
             return Err(self.why_ended());
         }
@@ -3366,7 +3379,7 @@ impl Daemon {
         renditions: Option<&[String]>,
         generation: u64,
     ) -> core::result::Result<bool, StartError> {
-        let learning = self.learn_sources(a, video, generation).await;
+        let learning = self.learn_sources(a, video, generation, false).await;
         if !learning.map_err(|e| StartError::Unavailable(e.to_string()))? {
             return Err(self.why_ended());
         }
@@ -5288,7 +5301,12 @@ mod tests {
         // A release ends that life, and a watch begins the next, which learns the seeders.
         end_life(&s.daemon, &a);
         let (next, watching) = s.daemon.enter(&a).unwrap();
-        assert!(s.daemon.learn_sources(&a, &video, next).await.unwrap());
+        assert!(
+            s.daemon
+                .learn_sources(&a, &video, next, false)
+                .await
+                .unwrap()
+        );
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         let added = s
             .daemon

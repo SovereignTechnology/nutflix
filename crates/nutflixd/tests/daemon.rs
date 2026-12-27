@@ -762,6 +762,61 @@ async fn a_node_started_while_its_relay_is_down_fetches_and_seeds_once_it_is_up(
     seeder.shutdown().await;
 }
 
+/// The viewer restarts its node on new settings while a video plays. The play goes on from the
+/// new node though none of its relays can be reached yet: from what is stored at once, and from
+/// the seeders once a relay is up.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_play_goes_on_from_a_node_whose_relay_is_down() {
+    let (_iroh, iroh_url) = iroh_relay().await;
+    let seed_dir = scratch("resume-down-seed");
+    let (event, manifest, list) = vector_package(&seed_dir);
+    let a = manifest.a_tag();
+    let relay: SocketAddr = (Ipv4Addr::LOCALHOST, ports::free_port()).into();
+    // What the play had fetched before the restart: the hash list.
+    let dir = scratch("resume-down");
+    let store = FsStore::open(dir.join("store")).unwrap();
+    store.put(&list.render()).unwrap();
+    let node = Daemon::start(Config {
+        keys: Some(Keys::generate()),
+        store: dir.join("store"),
+        relays: vec![format!("ws://{relay}")],
+        iroh_relays: vec![iroh_url.clone()],
+        internal_origin: true,
+        ..Config::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(node.relays().connected().await, 0);
+    // A new play needs a relay to find the video; one that goes on has its manifest.
+    assert!(node.watch(&a, Duration::from_secs(1)).await.is_err());
+    let resumed = node.resume(&manifest, WAIT).await.unwrap();
+    assert_eq!(resumed.root, manifest.root);
+
+    let seeder = Daemon::start(Config {
+        keys: Some(Keys::generate()),
+        store: seed_dir.join("store"),
+        embed_relay: Some(relay),
+        iroh_relays: vec![iroh_url.clone()],
+        seed: vec![a.clone()],
+        ..Config::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(seeder.relays().publish(&event).await.unwrap(), 1);
+    until_state(&seeder, &a, &VideoState::Seeding).await;
+    let seg = list.files.iter().find(|f| f.role == Role::Segment).unwrap();
+    let path = format!("/{}/{}.m4s", manifest.root_hex(), seg.sha256);
+    let origin = node.origin().unwrap();
+    let played = tokio::time::timeout(2 * WAIT, async {
+        while origin.respond(&hyper::Method::GET, &path).await.status() != StatusCode::OK {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    });
+    assert!(played.await.is_ok(), "a segment from the seeder");
+    node.shutdown().await;
+    seeder.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_viewer_watches_plays_through_its_origin_and_then_seeds() {
     let (_iroh, iroh_url) = iroh_relay().await;
