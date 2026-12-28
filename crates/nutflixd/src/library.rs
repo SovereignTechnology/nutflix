@@ -100,13 +100,13 @@ use nfx_proto::namespace::Namespace;
 use nostr_sdk::prelude::{FromBech32 as _, PublicKey};
 use serde::{Deserialize, Serialize};
 
-use crate::control::proto::{ErrorCode, LOOKUP_PAGE};
+use crate::control::proto::{ADD_SECS, ErrorCode, LOOKUP_PAGE};
 use crate::daemon::{Config, Daemon, StartError, VideoState};
 use crate::keep::{self, FsStore, Kept, KeptVideo, MAX_KEPT, MAX_TITLE, Reason, Reasons};
 use crate::shared::{self, Held};
 
 /// How long an add waits for a video's manifest and hash list.
-pub const ADD_WAIT: Duration = Duration::from_secs(60);
+pub const ADD_WAIT: Duration = Duration::from_secs(ADD_SECS);
 /// How long a lookup waits for the relays.
 pub const LOOKUP_WAIT: Duration = Duration::from_secs(10);
 /// Most of one creator's videos a lookup reads from the relays: ten pages.

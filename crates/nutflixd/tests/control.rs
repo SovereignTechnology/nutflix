@@ -524,6 +524,12 @@ async fn a_package_is_published_over_the_socket_once_per_attempt() {
     std::fs::copy(package.join("nfx.json"), linked.join("nfx.json")).unwrap();
     std::os::unix::fs::symlink(package.join("store"), linked.join("store")).unwrap();
     assert_eq!(c.refused(&publish(5, &linked)).await, invalid);
+    // The package itself by a symlink, however its path is written.
+    std::os::unix::fs::symlink(&package, dir.join("by-link")).unwrap();
+    for (n, path) in [(12, "by-link"), (13, "by-link/"), (14, "by-link/.")] {
+        let refused = c.refused(&publish(n, &dir.join(path))).await;
+        assert_eq!(refused, invalid, "{path}");
+    }
     std::fs::set_permissions(&package, std::fs::Permissions::from_mode(0o775)).unwrap();
     assert_eq!(c.refused(&publish(6, &package)).await, invalid);
     std::fs::set_permissions(&package, std::fs::Permissions::from_mode(0o755)).unwrap();

@@ -10,7 +10,7 @@ use std::fs::File;
 use std::io::Read as _;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use nfx_node::NodeError;
@@ -223,9 +223,12 @@ pub fn inspect(dir: &Path) -> core::result::Result<Inspected, ImportError> {
     if !dir.is_absolute() {
         return Err(Refused("not an absolute path"));
     }
+    // Named by its last component, whatever the path's spelling: NOFOLLOW alone would follow
+    // a symlink written as `link/` or `link/.`.
+    let dir: PathBuf = dir.components().collect();
     let own = rustix::process::geteuid().as_raw();
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let pkg = rustix::fs::openat(rustix::fs::CWD, dir, flags, Mode::empty())
+    let pkg = rustix::fs::openat(rustix::fs::CWD, &dir, flags, Mode::empty())
         .map_err(|_| Refused("not a directory that can be opened (a symlink is refused)"))?;
     let st = rustix::fs::fstat(&pkg).map_err(|_| Refused("cannot be read"))?;
     if st.st_uid != own {

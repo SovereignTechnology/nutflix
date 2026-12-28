@@ -94,7 +94,7 @@ reserved, not built. Security reviews: `reviews/2026-12-18-control-transport.md`
   and `<name>` the socket file's name. When the directory's own path is shorter than
   `/proc/self/fd/<fd>`, the second is the longer, and the file name may have to be
   shorter than the first alone allows.
-- At most 2 connections at once. A third is closed without a reply.
+- At most 4 connections at once. A fifth is closed without a reply.
 - Root is not let in unless the node runs as root or `--control-allow-uid 0` says so.
 
 A node on another machine is reached by forwarding the socket, for example
@@ -113,10 +113,15 @@ OpenSSH sets the socket's mode, not the directory's.
   sends a request and reads its reply before it sends the next.
 - A connection with no request for 30 s is closed; the 30 s do not run while the node
   answers a request. A frame that takes more than 10 s to arrive whole ends the connection.
-- The node finishes a request it has started even if the connection ends first. A
-  `publish` copies and hashes the whole package and can take minutes: a client gives it
-  as long as it needs, and one that stopped waiting or lost the connection reads the
-  outcome with `publish.status`, naming the `attempt` it sent (§4.9).
+- The node finishes a request it has started even if the connection ends first; until it
+  has, that connection counts against the 4. A `publish` copies and hashes the whole
+  package and can take minutes: a client gives it as long as it needs, and one that stopped
+  waiting or lost the connection reads the outcome with `publish.status`, naming the
+  `attempt` it sent (§4.9).
+- An `add` looks for the video for up to 60 s before it answers that nobody seeds it, and
+  may take 10 s more to record one it found (§4.7). The library makes one change at a time,
+  so a change may first wait for an `add` of each other client: a client waits 5 minutes
+  for the reply to a change before it takes the connection for lost.
 - More than 20 requests in one second on a connection: `rate_limited`.
 
 ## 3. Requests and replies
@@ -200,7 +205,11 @@ holds a key out of the log (§4).
 ```
 
 - `node` is the node's public key, the one its beacons are signed with. A node started
-  without a key leaves it out, and has no `library`, `lookup` or `publish`.
+  without a key leaves it out, and has no `library`, `lookup` or `publish`. Another `node`
+  on a new connection is another node: a client sends it no change that was asked for while
+  the one before was shown, nor a `lookup`, which its relays would see (§4.6), and does not
+  ask it how that one's `publish` went (§4.9). A node that leaves it out cannot be told from
+  another: a client takes it for another one on each new connection.
 - `caps` names what this node offers. A client uses a method only when its capability is
   listed: `library` (`status`, `list`, `sources`, `routes`, `add`, `pause`, `resume`,
   `remove`), `lookup`, `publish` (`keys`, `key.create`, `publish`,
@@ -259,7 +268,7 @@ reports changes. When a request without `cursor` carries the current `rev`, the 
   is read again on its next pass.
 - A `rev` holds only on the connection that got it. A node that restarts counts again from
   the start, so a client forgets its `rev` when the connection ends and reads the whole
-  list on its first pass over a new one. The node keeps the `rev` of the 8 connections
+  list on its first pass over a new one. The node keeps the `rev` of the 16 connections
   that listed most recently; another's next `list` is answered in full.
 
 - `state` is one of `resolving`, `fetching`, `seeding`, `unannounced`, `awaiting_relay`,
@@ -447,7 +456,7 @@ All take `{"a": "<address>"}`.
   is ever left without a record the library can act on. Already held with that reason:
   `conflict`; held for another reason, it gains this one. Over the cap, or 100 videos held
   already: `over_cap`; nothing is evicted to make room. No relay has its manifest:
-  `not_found`. No seeder served its hash list within the node's wait: `unavailable`.
+  `not_found`. No seeder served its hash list within the node's wait (60 s): `unavailable`.
   With `seeding` off: `unavailable`.
 - `pause` stops fetching, announcing and seeding one video at once, and the node stops
   serving it from its origin and to browsers. Its iroh-blobs tags are dropped too, but its
@@ -550,10 +559,13 @@ file there just as the viewer deletes its own of the same name. Or the viewer dr
 hash list of the node's and ends before it has a good one: the one that its next start fetches
 counts as the viewer's. Or, on a filesystem without hard links, both put the same file there at
 the same moment, and it counts as the viewer's. What is lost comes back only if the node fetches
-the video again. At its start it tries that for a video named with `--fetch` and for those its
-library starts then (§4.5), never for one named with `--seed`. Give a node that seeds from its
-command line a store of its own. And a viewer built before this deletes, at its start, every
-file its two lists do not name.
+it again or another program puts it back: files that are in the store again count once the node
+is started again. At its start the node tries to fetch each video named with `--fetch` and, with
+a key and `seeding` on (§4.5), each one its library keeps whole and has not paused, at the
+revision it keeps and only while that is its creator's current one. Of one named with `--pull`
+it fetches a file when it is asked for it, and it never fetches one named with `--seed`. Give a
+node that seeds from its command line a store of its own. And a viewer built before this
+deletes, at its start, every file its two lists do not name.
 
 ### 4.8 `remove` (destructive)
 
@@ -625,8 +637,9 @@ neither loses what the other recorded.
   `attempt` is 16 bytes the client draws at random for this publish, in hex; one the node
   already holds an outcome for: `conflict`. `package` is the absolute path of a directory
   made by `nutflix-package`. The node refuses a path that is not absolute, is not a
-  directory, is reached through a symlink at its last component, is not owned by the
-  node's user, or is writable by group or other, and the same of its `store` directory.
+  directory, is reached through a symlink at its last component (however the path is
+  written: `link/` is `link`), is not owned by the node's user, or is writable by group or
+  other, and the same of its `store` directory.
   Inside it the node follows no symbolic link: it opens every entry without following
   one, and refuses the package when any entry is a symbolic link, is not a regular file or
   a directory, or is not owned by the node's user. It checks each file's sha256 against
@@ -645,7 +658,8 @@ neither loses what the other recorded.
   says, a manifest that cannot be made, no relay) leaves the address recorded. It then
   copies the files, signs the manifest with the named key, publishes it to its relays, and
   seeds the video with the reason `published`. Reply: `{"a": "38504:…", "relays": 3}`. No
-  relay took it: `unavailable`. A `publish` that fails once it began to copy (no relay, a
+  relay said that it took it: `unavailable`, and one whose answer was lost may have it all
+  the same. A `publish` that fails once it began to copy (no relay, a
   file that is not what the hash list says, a manifest that cannot be made) takes the
   files it copied out again, but those a video the library keeps names, or a revision the
   node holds: another fetch may have stored one of them since the copy found it missing.
