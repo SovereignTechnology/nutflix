@@ -19,7 +19,7 @@ ADR 0113) and nothing else.
 - **The fonts are compiled in** (Go Regular and Go Mono, BSD-3-Clause, `fonts/LICENSE`).
   They cover Latin, Greek and Cyrillic; other scripts in a title show as boxes for now.
 - **It hardens itself first**: non-dumpable (no ptrace or `/proc/<pid>/mem` from other
-  processes of the same user) and `no_new_privs`. A Landlock sandbox comes later; the
+  processes of the same user) and `no_new_privs`. Then it goes into a sandbox (below). The
   Overview says which of these took effect.
 
 ## Which node
@@ -115,6 +115,41 @@ It asks the node when it appears and when its menu is opened, and not in between
 the node has been gone for 30 s, and at once on a desktop that shows no tray icons: GNOME does
 not without its AppIndicator extension. The node goes on either way.
 
+## The sandbox
+
+Before it connects to the node or to the display, the window gives up what it does not need, by
+Landlock and by a filter on its system calls (`src/sandbox.rs`). It cannot get it back:
+
+| It cannot | From kernel |
+|---|---|
+| read any file but the system's (`/usr`, a few places in `/etc`, what `/sys` says of the devices), its own entry in `/proc` and, on X11, `~/.Xauthority` or the file `XAUTHORITY` names | 5.13 |
+| write, make, move or delete a file | 5.13 |
+| start a program, or make a network socket of any kind | any |
+| empty a file | 6.2 |
+| signal another program or, on Wayland, reach a socket by an abstract name | 6.12 |
+| reach a socket by its file, but for the node's and the display's | 7.1 |
+
+The Overview says what the kernel here leaves open. What follows from it:
+
+- **A window that offers to start your node shows no node.** It is outside the sandbox, since it
+  starts a program, and it reads nothing from any node or network. Once your node is up the
+  window closes and opens again, inside.
+- **A window that shows a node starts none.** If yours stops, close the window and open it again.
+  From kernel 7.1 that is also so when the node, or `ssh -L`, has made its socket anew: the
+  window may reach only the one there was when it opened.
+- **It holds less on X11.** Every program on an X11 display can type into the others' windows, a
+  terminal's too, and no sandbox changes that. Sockets with an abstract name stay open there as
+  well: the library that connects to the display gives up when it is refused one. The Overview
+  says so.
+- **It opens no display over the network**, such as `ssh -X` gives. Run the window where the
+  display is, and forward the node's socket.
+- Your own mouse pointers, key compositions (`~/.XCompose`) and drawing settings (`~/.drirc`)
+  are not read. The graphics driver keeps no cache on disk.
+- The `a11y` build can reach every socket, since a screen reader needs the session bus. Over
+  that any program of yours can be started, so there the sandbox stops a mistake more than an
+  attacker.
+- The tray icon's program is not in a sandbox: it starts the window.
+
 ## Build and check
 
 Its own Cargo workspace and lock, apart from `crates/`:
@@ -125,6 +160,8 @@ cargo build --release --manifest-path crates/manager/Cargo.toml --features tray 
 crates/manager/check.sh          # fmt, clippy, tests, cargo-deny, with each feature; in Kata
 crates/manager/e2e.sh            # the window over real nodes, headless: publish, look up,
                                  # download, remove; needs ffmpeg, in Kata too
+crates/manager/window.sh         # the program itself on X11 and Wayland, in its sandbox;
+                                 # needs xvfb, weston, strace, imagemagick, in Kata too
 ```
 
 `--features a11y` builds in screen-reader support (AccessKit). It is off by default: it
@@ -139,4 +176,4 @@ with it.
 
 ## Not yet
 
-The Landlock sandbox, and the wallet (after M2.1).
+The wallet (after M2.1).

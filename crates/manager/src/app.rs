@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use eframe::egui::{self, Id, RichText, Sense, ViewportCommand, text_edit::TextEditState};
@@ -15,6 +16,7 @@ use eframe::egui::{self, Id, RichText, Sense, ViewportCommand, text_edit::TextEd
 use crate::fake::Fake;
 use crate::harden::Hardened;
 use crate::proto::{self, Call, VideoRef, cap};
+use crate::sandbox::Sandbox;
 use crate::state::{Conn, State};
 use crate::worker::{Connect, Link, Worker};
 use crate::{lookup, node, publish, screens, socket, text};
@@ -147,8 +149,8 @@ pub struct StartForm {
     pub store: String,
     pub relays: String,
     pub error: Option<String>,
-    /// Started from this window and not up yet; the worker attaches once its socket is.
-    /// Through it the window learns if the node ended before that.
+    /// Started from this window and not up yet. Through it the window learns if the node ended
+    /// before that.
     pub launched: Option<node::Launched>,
 }
 
@@ -174,6 +176,9 @@ pub struct App {
     pub form: Form,
     pub publish: publish::Form,
     pub start: StartForm,
+    /// Set once the own node is up that this window offered to start: the program is then to
+    /// close this window and start itself again, to show that node from inside its sandbox.
+    pub again: Arc<AtomicBool>,
     /// A secret key was typed or pasted, and a part of it may still be in a field: until none
     /// is, no field keeps what undo would bring back.
     key_typed: bool,
@@ -184,11 +189,31 @@ pub struct App {
 }
 
 impl App {
-    /// The window for `target`, its worker started.
-    pub fn new(cc: &eframe::CreationContext<'_>, target: Target, hardened: Hardened) -> Self {
+    /// The window for `target`, its worker started, but where it only offers to start a node.
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        target: Target,
+        hardened: Hardened,
+        again: Arc<AtomicBool>,
+    ) -> Self {
         crate::theme::install(&cc.egui_ctx);
         let ctx = cc.egui_ctx.clone();
-        Self::attached(target, hardened, move || ctx.request_repaint())
+        let mut app = Self::detached(target, hardened);
+        if app.only_offers().is_none() {
+            let wake = move || ctx.request_repaint();
+            app.worker = Some(Worker::spawn(app.target.connect(), wake));
+        }
+        app.again = again;
+        app
+    }
+
+    /// The own node's directory, when this window only offers to start that node: outside a
+    /// sandbox it shows none, and inside one it can start none (ADR 0113, decision 10).
+    pub fn only_offers(&self) -> Option<&Path> {
+        match &self.target {
+            Target::Own(dir) if self.hardened.sandbox == Sandbox::Off => Some(dir),
+            _ => None,
+        }
     }
 
     /// The window over `target`, its worker started: `wake` is called when that has news.
@@ -203,7 +228,9 @@ impl App {
     /// are given to [`State::reduce`] by hand. For tests.
     pub fn detached(target: Target, hardened: Hardened) -> Self {
         let mut start = StartForm::default();
-        if let Target::Own(app) = &target {
+        if let Target::Own(app) = &target
+            && hardened.sandbox == Sandbox::Off
+        {
             match node::load(app) {
                 Some(setup) => {
                     start.store = setup.store.display().to_string();
@@ -229,6 +256,7 @@ impl App {
             form: Form::default(),
             publish: publish::Form::default(),
             start,
+            again: Arc::default(),
             key_typed: false,
             worker: None,
             outbox: Vec::new(),
@@ -366,12 +394,17 @@ impl App {
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
-                .show(ui, |ui| match self.tab {
-                    Tab::Overview => screens::overview(self, ui),
-                    Tab::Library => screens::library(self, ui),
-                    Tab::Publish => publish::screen(self, ui),
-                    Tab::Options => screens::options(self, ui),
-                    Tab::Wallet => screens::wallet(self, ui),
+                .show(ui, |ui| {
+                    if let Some(dir) = self.only_offers().map(Path::to_owned) {
+                        return screens::offer(self, ui, &dir);
+                    }
+                    match self.tab {
+                        Tab::Overview => screens::overview(self, ui),
+                        Tab::Library => screens::library(self, ui),
+                        Tab::Publish => publish::screen(self, ui),
+                        Tab::Options => screens::options(self, ui),
+                        Tab::Wallet => screens::wallet(self, ui),
+                    }
                 });
         });
         screens::dialogs(self, ui.ctx());
@@ -396,15 +429,18 @@ impl App {
         }
         ui.horizontal(|ui| {
             ui.label(RichText::new("Nutflix Manager").strong());
-            ui.separator();
-            for (tab, name) in [
-                (Tab::Overview, "Overview"),
-                (Tab::Library, "Library"),
-                (Tab::Publish, "Publish"),
-                (Tab::Options, "Options"),
-                (Tab::Wallet, "Wallet"),
-            ] {
-                ui.selectable_value(&mut self.tab, tab, name);
+            let shows_a_node = self.only_offers().is_none();
+            if shows_a_node {
+                ui.separator();
+                for (tab, name) in [
+                    (Tab::Overview, "Overview"),
+                    (Tab::Library, "Library"),
+                    (Tab::Publish, "Publish"),
+                    (Tab::Options, "Options"),
+                    (Tab::Wallet, "Wallet"),
+                ] {
+                    ui.selectable_value(&mut self.tab, tab, name);
+                }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("×").on_hover_text("Close the window").clicked() {
@@ -412,6 +448,9 @@ impl App {
                 }
                 if ui.button("–").on_hover_text("Minimize").clicked() {
                     ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true));
+                }
+                if !shows_a_node {
+                    return;
                 }
                 let (dot, text) = match self.state.conn() {
                     Conn::Up => (egui::Color32::from_rgb(60, 170, 90), "connected"),

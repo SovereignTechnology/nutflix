@@ -1,11 +1,15 @@
-//! `nutflix-manager`: which node to show, then the window.
+//! `nutflix-manager`: which node to show, then the sandbox, then the window.
 
+use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use eframe::egui;
 use nutflix_manager::app::{App, Target};
-use nutflix_manager::{harden, node, tray};
+use nutflix_manager::sandbox::{self, Display};
+use nutflix_manager::{harden, node, socket, tray};
 
 const USAGE: &str = "\
 usage: nutflix-manager [--socket PATH | --demo]
@@ -20,7 +24,9 @@ $XDG_RUNTIME_DIR/nutflixd/control.sock if there is one, else offers to start you
 
 fn main() -> ExitCode {
     // Before anything else, and before any thread.
-    let hardened = harden::early();
+    let mut hardened = harden::early();
+    // What lists of processes show: once it has started itself again that would be `exe`.
+    let _ = rustix::thread::set_name(c"nutflix-manager");
     let target = match target(std::env::args_os().skip(1).collect()) {
         Ok(Some(t)) => t,
         Ok(None) => {
@@ -32,14 +38,37 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let display = match Display::from_env(|name| std::env::var_os(name)) {
+        Ok(display) => display,
+        Err(e) => {
+            eprintln!("nutflix-manager: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let socket = target.socket();
+    // The own node, where it is not running, is offered to be started, which no sandboxed
+    // program could do. So that window shows no node, and starts anew once there is one.
+    let shows_a_node = match &target {
+        Target::Own(_) => socket.as_deref().is_some_and(socket::listens),
+        Target::Socket(_) | Target::Service(_) | Target::Demo => true,
+    };
     // The icon opens a window with no option, so only such a one starts it and counts for it.
     let _open = match &target {
         Target::Own(_) | Target::Service(_) => {
-            tray::start_icon();
+            if shows_a_node {
+                tray::start_icon();
+            }
             runtime().and_then(|run| tray::window_opens(&run))
         }
         Target::Socket(_) | Target::Demo => None,
     };
+    if shows_a_node {
+        // Still the only thread: what this gives up, all that come after it give up too.
+        hardened.sandbox = sandbox::confine(&display, socket.as_deref());
+        tray::see_out();
+    }
+    let again = Arc::new(AtomicBool::new(false));
+    let asked = again.clone();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Nutflix Manager")
@@ -53,9 +82,17 @@ fn main() -> ExitCode {
     let run = eframe::run_native(
         "nutflix-manager",
         options,
-        Box::new(move |cc| Ok(Box::new(App::new(cc, target, hardened)))),
+        Box::new(move |cc| Ok(Box::new(App::new(cc, target, hardened, asked)))),
     );
     match run {
+        Ok(()) if again.load(Ordering::Relaxed) => {
+            // This very program, wherever its file is by now, in the same process.
+            let e = Command::new("/proc/self/exe")
+                .arg0("nutflix-manager")
+                .exec();
+            eprintln!("nutflix-manager: your node is up, and the window did not open again: {e}");
+            ExitCode::FAILURE
+        }
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("nutflix-manager: the window could not open: {e}");

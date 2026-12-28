@@ -3,9 +3,11 @@
 //! when it arrived ([`crate::state`]); nothing typed into a field is ever echoed back in a
 //! notice.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
-use eframe::egui::{self, Grid, Id, Modal, ProgressBar, RichText, TextEdit};
+use eframe::egui::{self, Grid, Id, Modal, ProgressBar, RichText, TextEdit, ViewportCommand};
 
 use crate::app::{App, Confirm, Filter, Form, Target};
 use crate::node::{self, Setup};
@@ -14,7 +16,7 @@ use crate::proto::{
     setting,
 };
 use crate::state::{Conn, Row, plain};
-use crate::{lookup, text, tray};
+use crate::{lookup, socket, text};
 
 const GIB: f64 = (1u64 << 30) as f64;
 
@@ -24,8 +26,11 @@ address and the list of videos it seeds are public. Turn seeding off in Options.
 
 pub fn overview(app: &mut App, ui: &mut egui::Ui) {
     ui.heading("Node");
+    // With a limit its text is wrapped: what the sandbox does not hold ends the longest line.
+    let width = ui.available_width();
     Grid::new("overview")
         .num_columns(2)
+        .max_col_width(width)
         .spacing([24.0, 6.0])
         .show(ui, |ui| {
             ui.label("Node");
@@ -81,12 +86,16 @@ pub fn overview(app: &mut App, ui: &mut egui::Ui) {
         });
     ui.add_space(12.0);
 
-    if let Target::Own(dir) = app.target.clone() {
-        if app.state.up() {
-            app.start.launched = None;
-            ui.label("Your node keeps seeding after you close this window. Opening the window again attaches to it.");
-        } else {
-            start_form(app, ui, &dir);
+    if let Target::Own(_) = app.target {
+        match app.state.conn() {
+            Conn::Up => {
+                ui.label("Your node keeps seeding after you close this window. Opening the window again attaches to it.");
+            }
+            Conn::Connecting => {}
+            // From inside its sandbox this window starts nothing.
+            Conn::Down(_) => {
+                ui.label("Close this window and open it again to start your node, or to reach it if it has started since.");
+            }
         }
     }
     if app.state.waiting("shutdown", "") {
@@ -100,14 +109,32 @@ pub fn overview(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
-fn start_form(app: &mut App, ui: &mut egui::Ui, dir: &std::path::Path) {
+/// All that a window outside its sandbox shows: the offer to start the own node, kept in `dir`.
+/// Once that node is up, whoever started it, the program starts itself again to show it.
+pub fn offer(app: &mut App, ui: &mut egui::Ui, dir: &Path) {
+    if socket::listens(&node::socket(dir)) {
+        // Once: the window is drawn again each time it is asked.
+        if !app.again.swap(true, Ordering::Relaxed) {
+            ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+        }
+        ui.label("Your node is up: the window opens again to show it.");
+        return;
+    }
+    // Nothing tells this window when that is so.
+    ui.ctx().request_repaint_after(Duration::from_millis(500));
+    start_form(app, ui, dir);
+    ui.add_space(12.0);
+    ui.label(RichText::new(format!("This window: {}", app.hardened.describe())).weak());
+}
+
+fn start_form(app: &mut App, ui: &mut egui::Ui, dir: &Path) {
     if let Some(launched) = &app.start.launched {
         let Some(how) = launched.ended() else {
-            ui.label("Starting your node… The window attaches once it is up.");
+            ui.label("Starting your node… The window opens again once it is up.");
             ui.label(RichText::new(format!("Its log: {}", node::log(dir).display())).weak());
             return;
         };
-        // It ended before the window could attach: say how, and offer the form again.
+        // It ended before it was up: say how, and offer the form again.
         app.start.error = Some(format!(
             "Your node stopped before it was up ({how}). Its log: {}",
             node::log(dir).display()
@@ -170,10 +197,7 @@ fn start_form(app: &mut App, ui: &mut egui::Ui, dir: &std::path::Path) {
             .and_then(|()| node::save(dir, &setup))
             .and_then(|()| node::start(dir, &setup, move || ctx.request_repaint()));
         match started {
-            Ok(launched) => {
-                app.start.launched = Some(launched);
-                tray::start_icon();
-            }
+            Ok(launched) => app.start.launched = Some(launched),
             Err(e) => app.start.error = Some(text::line(&e, 300)),
         }
     }
