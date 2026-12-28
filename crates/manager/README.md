@@ -98,13 +98,31 @@ key back.
   change not sent by then is not sent.
 - Withdrawing a video is not in the window: `nutflixd delete` on a terminal.
 
+## The tray icon
+
+`nutflix-tray` is a program of its own, and the only one here that speaks D-Bus. Put it in the
+same directory as `nutflix-manager` and the window starts it, for the own node and for the
+service node. Closing the window ends the window; the icon stays:
+
+- a click, or **Open** in its menu, opens the window again;
+- its menu says how many videos are downloading and seeding, never which, and whose node that
+  is: your own while it runs, else the service node (an open window stays with the one it was
+  opened for);
+- **Stop node** takes a second click, and is there only for a node that allows it (your own
+  does). It says so when the node did not confirm the last try.
+
+It asks the node when it appears and when its menu is opened, and not in between. It ends when
+the node has been gone for 30 s, and at once on a desktop that shows no tray icons: GNOME does
+not without its AppIndicator extension. The node goes on either way.
+
 ## Build and check
 
 Its own Cargo workspace and lock, apart from `crates/`:
 
 ```
-cargo build --release --manifest-path crates/manager/Cargo.toml
-crates/manager/check.sh          # fmt, clippy (also with a11y), tests, cargo-deny; in Kata
+cargo build --release --manifest-path crates/manager/Cargo.toml                  # the window
+cargo build --release --manifest-path crates/manager/Cargo.toml --features tray  # and the icon
+crates/manager/check.sh          # fmt, clippy, tests, cargo-deny, with each feature; in Kata
 crates/manager/e2e.sh            # the window over real nodes, headless: publish, look up,
                                  # download, remove; needs ffmpeg, in Kata too
 ```
@@ -115,7 +133,10 @@ adds about 60 crates and a D-Bus connection (zbus), whose split-off crates carry
 another program of the same login session can cut the window off from the screen reader until
 the window is started again. AccessKit has no release with the fixed zbus yet.
 
+`--features tray` builds `nutflix-tray` as well, with zbus, the same notices and the same fault:
+an icon that is cut off ends, and the next window starts it again. The window itself is the same
+with it.
+
 ## Not yet
 
-The tray icon (`nutflix-tray`), the Landlock sandbox, bytes sent per video, and the wallet
-(after M2.1).
+The Landlock sandbox, bytes sent per video, and the wallet (after M2.1).

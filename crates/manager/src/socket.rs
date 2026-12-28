@@ -11,10 +11,12 @@ use std::fmt;
 use std::io::{ErrorKind, Read as _, Write as _};
 use std::net::Shutdown;
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use rustix::io::Errno;
+use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, sockopt};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
@@ -108,30 +110,62 @@ pub struct Client {
     change: Duration,
     publish: Duration,
     frame: Duration,
+    /// When all of it must be over, whatever the waits above leave a reply.
+    by: Option<Instant>,
 }
 
 impl Client {
     /// Connect to the socket at `path` and say `hello`.
     pub fn connect(path: &Path) -> Result<Self, Error> {
+        Self::reach(path, &client_name(), REPLY, CHANGE_REPLY, None)
+    }
+
+    /// [`Client::connect`] by the name `client`, for what is asked at once: the connection is
+    /// good for `all`, from here to the end of its last reply.
+    pub fn connect_as(path: &Path, client: &str, all: Duration) -> Result<Self, Error> {
+        Self::reach(path, client, all, all, Some(Instant::now() + all))
+    }
+
+    fn reach(
+        path: &Path,
+        client: &str,
+        reply: Duration,
+        change: Duration,
+        by: Option<Instant>,
+    ) -> Result<Self, Error> {
         check_place(path)?;
-        let stream = UnixStream::connect(path)?;
-        let peer = rustix::net::sockopt::socket_peercred(&stream).map_err(std::io::Error::from)?;
+        let wait = by.map_or(reply, |by| by.saturating_duration_since(Instant::now()));
+        if wait.is_zero() {
+            return Err(Error::Unanswered);
+        }
+        let stream = dial(path, wait)?;
+        let peer = sockopt::socket_peercred(&stream).map_err(std::io::Error::from)?;
         if peer.uid != rustix::process::geteuid() {
             return Err(Error::Peer);
         }
-        stream.set_write_timeout(Some(REPLY))?;
-        Self::over(stream)
+        Self::greet(stream, client, reply, change, by)
     }
 
     /// Say `hello` over a stream that is already connected (the checks are the caller's).
     pub fn over(stream: UnixStream) -> Result<Self, Error> {
+        Self::greet(stream, &client_name(), REPLY, CHANGE_REPLY, None)
+    }
+
+    fn greet(
+        stream: UnixStream,
+        client: &str,
+        reply: Duration,
+        change: Duration,
+        by: Option<Instant>,
+    ) -> Result<Self, Error> {
         let mut c = Self {
             stream,
             next: 1,
-            reply: REPLY,
-            change: CHANGE_REPLY,
+            reply,
+            change,
             publish: PUBLISH_REPLY,
             frame: FRAME,
+            by,
             hello: HelloOk {
                 proto: 0,
                 version: String::new(),
@@ -143,7 +177,7 @@ impl Client {
         };
         let hello = Call::Hello(Hello {
             proto: proto::PROTO,
-            client: client_name(),
+            client: client.to_owned(),
         });
         let hello: HelloOk = c.call_as(&hello)?;
         if hello.proto != proto::PROTO {
@@ -166,6 +200,14 @@ impl Client {
         self.next = self.next.checked_add(1).unwrap_or(1);
         let frame = proto::encode(&Request::new(id, call))
             .map_err(|_| Error::Protocol("a request too large to send"))?;
+        if let Some(by) = self.by {
+            let left = by.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                let _ = self.stream.shutdown(Shutdown::Both);
+                return Err(Error::Unanswered);
+            }
+            self.stream.set_write_timeout(Some(left))?;
+        }
         if let Err(e) = self.stream.write_all(&frame) {
             // Part of a request may have gone: nothing more can be said on this stream.
             let _ = self.stream.shutdown(Shutdown::Both);
@@ -190,17 +232,23 @@ impl Client {
     }
 
     /// One reply frame's body. Its first byte may take up to `reply`; from then on the rest
-    /// of it, header and body, must arrive within `frame` all told, however it trickles in.
+    /// of it, header and body, must arrive within `frame` all told, however it trickles in, and
+    /// neither goes on past `by`.
     /// A reply that does not, or never starts, ends the connection: a late one would
     /// otherwise be read as the answer to the next request.
     fn read_frame(&mut self, reply: Duration) -> Result<Vec<u8>, Error> {
-        let frame = self.frame;
+        let (frame, all) = (self.frame, self.by);
+        let within = |wait: Duration| {
+            let by = Instant::now() + wait;
+            all.map_or(by, |all| all.min(by))
+        };
         let stream = &mut self.stream;
         let whole = (|| {
             let mut header = [0u8; 4];
-            let by = Instant::now() + reply;
-            read_by(stream, &mut header[..1], by, || Error::Unanswered)?;
-            let deadline = Instant::now() + frame;
+            read_by(stream, &mut header[..1], within(reply), || {
+                Error::Unanswered
+            })?;
+            let deadline = within(frame);
             let late = || {
                 let why = "the node's reply did not arrive whole in time";
                 Error::Io(std::io::Error::new(ErrorKind::TimedOut, why))
@@ -223,6 +271,25 @@ impl Client {
         let value = self.call(call)?;
         serde_json::from_value(value).map_err(|_| Error::Protocol("a reply of another shape"))
     }
+}
+
+/// Connect to the socket at `path`. Neither that nor a request sent on it later waits longer than
+/// `wait` for a node that takes nothing in.
+fn dial(path: &Path, wait: Duration) -> std::io::Result<UnixStream> {
+    let (unix, stream) = (AddressFamily::UNIX, SocketType::STREAM);
+    let socket = rustix::net::socket_with(unix, stream, SocketFlags::CLOEXEC, None)?;
+    sockopt::set_socket_timeout(&socket, sockopt::Timeout::Send, Some(wait))?;
+    rustix::net::connect(&socket, &SocketAddrUnix::new(path)?)?;
+    Ok(socket.into())
+}
+
+/// Whether a node listens on `socket`, and did not leave the file behind as it died. A datagram
+/// socket cannot be connected to it, so the kernel answers this and the node notices nothing.
+/// A socket that this user may not write to counts as one: connecting to it then says why.
+pub fn listens(socket: &Path) -> bool {
+    let connected = UnixDatagram::unbound().and_then(|probe| probe.connect(socket));
+    let why = connected.err().and_then(|e| Errno::from_io_error(&e));
+    matches!(why, Some(Errno::PROTOTYPE | Errno::ACCESS))
 }
 
 /// Fill `buf` from `stream` by `deadline`, each read waiting no longer than what is left.
@@ -559,6 +626,98 @@ mod tests {
             Err(Error::Io(e)) => assert_eq!(e.kind(), ErrorKind::BrokenPipe, "{e}"),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// How long a connection good for 400 ms takes to say `hello` to the node at `path` and get its
+    /// status, or to give up on either.
+    fn asked_at_once(path: &Path) -> (Duration, Result<Value, Error>) {
+        let began = Instant::now();
+        let status = Client::connect_as(path, "test", Duration::from_millis(400))
+            .and_then(|mut c| c.call(&Call::Status));
+        (began.elapsed(), status)
+    }
+
+    #[test]
+    fn what_is_asked_at_once_is_over_in_time_however_the_node_stalls() {
+        type Stalls = fn(&Request, &mut UnixStream) -> std::io::Result<()>;
+        let cases: [(&str, Stalls); 3] = [
+            // The reply starts at once, and then stops.
+            ("hello-stalls", |request, s| {
+                s.write_all(&honest(request)[..6])
+            }),
+            ("status-stalls", |request, s| {
+                let reply = honest(request);
+                let sent = if request.method == "hello" {
+                    reply.len()
+                } else {
+                    6
+                };
+                s.write_all(&reply[..sent])
+            }),
+            // Each reply in time, the two of them not.
+            ("both-slow", |request, s| {
+                std::thread::sleep(Duration::from_millis(300));
+                s.write_all(&honest(request))
+            }),
+        ];
+        for (name, answer) in cases {
+            let (took, status) = asked_at_once(&node_with(&scratch(name), answer));
+            assert!(status.is_err(), "{name}");
+            assert!(took < Duration::from_millis(1500), "{name}: {took:?}");
+        }
+        let (_, status) = asked_at_once(&node(&scratch("at-once"), honest));
+        status.unwrap();
+    }
+
+    #[test]
+    fn a_node_that_takes_no_connection_is_not_waited_for() {
+        let path = scratch("full").join("control.sock");
+        let (unix, stream) = (AddressFamily::UNIX, SocketType::STREAM);
+        let full = rustix::net::socket_with(unix, stream, SocketFlags::CLOEXEC, None).unwrap();
+        rustix::net::bind(&full, &SocketAddrUnix::new(&path).unwrap()).unwrap();
+        rustix::net::listen(&full, 0).unwrap();
+        // The one connection it has room for.
+        let _first = UnixStream::connect(&path).unwrap();
+        // What is left counts, not the wait each reply has, and nothing left is not no limit.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for left in [400, 0].map(Duration::from_millis) {
+                let began = Instant::now();
+                let by = Some(began + left);
+                let reached = Client::reach(&path, "test", REPLY, REPLY, by);
+                let _ = tx.send((began.elapsed(), reached.is_ok()));
+            }
+        });
+        for _ in 0..2 {
+            let (took, reached) = rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("it waits on");
+            assert!(!reached);
+            assert!(took < Duration::from_millis(1500), "{took:?}");
+        }
+    }
+
+    /// It tells a node that listens from the socket file of one that died, and the node hears
+    /// nothing of it.
+    #[test]
+    fn a_node_listens_until_it_ends_and_is_not_told_who_looks() {
+        let path = scratch("listens").join("control.sock");
+        assert!(!listens(&path), "no file");
+        let node = UnixListener::bind(&path).unwrap();
+        node.set_nonblocking(true).unwrap();
+        assert!(listens(&path));
+        let heard = node.accept().unwrap_err().kind();
+        assert_eq!(heard, ErrorKind::WouldBlock);
+        drop(node);
+        // A test beside this one that starts a program gives it a copy of the socket until that
+        // program runs.
+        for _ in 0..1000 {
+            if !listens(&path) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(path.exists() && !listens(&path), "left behind");
     }
 
     #[test]

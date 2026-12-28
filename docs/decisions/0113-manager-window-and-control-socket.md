@@ -76,7 +76,10 @@ local to one machine and is not an NFX protocol document. Tracking issue: #135.
    Nothing is installed to start at login.
 9. **The tray icon is a third program.** `nutflix-tray` owns the icon and is the only one of
    the three that talks to D-Bus. Closing the window ends the window's process; the icon
-   stays and starts the window again. Its menu shows numbers only, never a title.
+   stays and starts the window again. Its menu shows numbers only, never a title. The window
+   starts it, and one runs per login session. It asks the node when it appears and when its
+   menu is opened, not in between, and ends once the node has been gone for 30 s. It is a
+   build option (`tray`), so that the window's own build has no D-Bus crate in it.
 10. **The window sandboxes itself; the tray helper does not.** Before it connects to the
     display, while it is the only thread, the window makes itself not dumpable, sets
     `no_new_privs`, and applies a Landlock ruleset. It reads only places the user cannot
