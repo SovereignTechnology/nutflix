@@ -14,6 +14,7 @@
 //!
 //! Another node may answer the next time it connects. A change goes only to the node the
 //! window showed when it was asked for: to any other it is not sent, and the window is told.
+//! A node that does not say which it is counts as another at each connection.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -71,11 +72,32 @@ pub type Connect = Box<dyn FnMut() -> Result<Box<dyn Link>, Error> + Send>;
 /// From the window to the worker.
 #[derive(Debug)]
 pub enum Cmd {
-    /// Send this request; a change only to the node with this key (`hello`'s `node`), the one
-    /// the window showed when it was asked for.
-    Do { call: Call, node: Option<String> },
+    /// Send this request; a change only to this node, the one the window showed when it was
+    /// asked for.
+    Do { call: Call, node: Which },
     /// Ask for the library now, not at the next tick.
     Refresh,
+}
+
+/// Which node answers on a connection, as far as that can be told: by the key its `hello`
+/// gives. One that gives none is known by the connection alone, as whichever answers on the
+/// next may be another.
+#[derive(Debug, Clone, Default)]
+pub struct Which {
+    key: Option<String>,
+    /// The connections made up to this one, itself among them; 0 before the first.
+    connection: u64,
+}
+
+impl Which {
+    /// Sure to be the same node as `other`.
+    fn is(&self, other: &Self) -> bool {
+        match (&self.key, &other.key) {
+            (Some(one), Some(other)) => one == other,
+            (None, None) => self.connection == other.connection,
+            _ => false,
+        }
+    }
 }
 
 /// Why a request got no result, as the window shows it.
@@ -134,8 +156,9 @@ pub enum Msg {
 pub struct Worker {
     tx: Sender<Cmd>,
     rx: Receiver<Msg>,
-    /// The node the window shows: the one of the last [`Msg::Up`] it took.
-    node: RefCell<Option<String>>,
+    /// The node the window shows: the one of the last [`Msg::Up`] it took. There is one of
+    /// those for each connection, so counting them here gives the thread's number for it.
+    node: RefCell<Which>,
     _thread: JoinHandle<()>,
 }
 
@@ -163,7 +186,8 @@ impl Worker {
     }
 
     /// Send `call` to the node the window shows. Should another answer by the time it goes
-    /// out, a change is not sent to that one: its answer is a [`Refusal`] that says so.
+    /// out, or one that may be another ([`Which`]), a change is not sent to that one: its
+    /// answer is a [`Refusal`] that says so.
     pub fn send(&self, call: Call) {
         let node = self.node.borrow().clone();
         let _ = self.tx.send(Cmd::Do { call, node });
@@ -179,7 +203,9 @@ impl Worker {
         let msgs: Vec<Msg> = self.rx.try_iter().collect();
         for msg in &msgs {
             if let Msg::Up(hello) = msg {
-                self.node.replace(hello.node.clone());
+                let mut node = self.node.borrow_mut();
+                node.key.clone_from(&hello.node);
+                node.connection += 1;
             }
         }
         msgs
@@ -243,7 +269,8 @@ enum Asked {
     Quit,
 }
 
-/// A `publish` whose answer has not come, and the node that was sent it, by its key.
+/// A `publish` whose answer has not come, and the node that was sent it, by its key: a node
+/// without one takes no `publish`.
 struct Unread {
     publish: Publish,
     node: Option<String>,
@@ -277,6 +304,7 @@ fn run(
     let mut next_recover = Instant::now();
     // Requests from the window taken while a pass of `list` was read: they go first.
     let mut queued: VecDeque<Cmd> = VecDeque::new();
+    let mut connection = 0;
     loop {
         let mut link = match connect() {
             Ok(link) => link,
@@ -296,6 +324,11 @@ fn run(
         };
         let mut budget = Budget::new();
         let hello = link.hello().clone();
+        connection += 1;
+        let here = Which {
+            key: hello.node.clone(),
+            connection,
+        };
         if !send(Msg::Up(hello.clone())) {
             return;
         }
@@ -429,11 +462,16 @@ fn run(
                     }
                     // Asked for while another node was shown: this one was never meant. What
                     // only reads is told of the node that answers, whichever that is.
-                    if changes && node != hello.node {
+                    if changes && !node.is(&here) {
+                        let text = if node.key.is_none() && here.key.is_none() {
+                            "the node that answers here now does not say whether it is the same one, so it was not sent"
+                        } else {
+                            "another node answers here now, so it was not sent"
+                        };
                         let told = send(Msg::Answer {
                             call,
                             result: Err(Refusal {
-                                text: "another node answers here now, so it was not sent".into(),
+                                text: text.into(),
                                 ..Refusal::default()
                             }),
                             polled: false,
@@ -2187,6 +2225,83 @@ mod tests {
         });
         assert_eq!((asked(&other, "keys"), asked(&other, "pause")), (1, 1));
         assert_eq!((asked(&one, "publish"), asked(&one, "pause")), (1, 0));
+    }
+
+    #[test]
+    fn a_node_is_the_same_by_its_key_or_by_the_connection() {
+        let which = |key: Option<&str>, connection| Which {
+            key: key.map(str::to_owned),
+            connection,
+        };
+        assert!(which(Some("a"), 1).is(&which(Some("a"), 2)));
+        assert!(which(None, 2).is(&which(None, 2)));
+        for (one, other) in [
+            (which(Some("a"), 1), which(Some("b"), 1)),
+            (which(Some("a"), 1), which(None, 1)),
+            (which(None, 1), which(None, 2)),
+            // Asked for before any node was shown.
+            (Which::default(), which(None, 1)),
+            (Which::default(), which(Some("a"), 1)),
+        ] {
+            assert!(!one.is(&other) && !other.is(&one), "{one:?} {other:?}");
+        }
+    }
+
+    #[test]
+    fn a_change_for_a_node_without_a_key_goes_out_on_the_connection_it_was_asked_on_or_not_at_all()
+    {
+        let fake = Arc::new(Mutex::new(Fake::new().keyless()));
+        let shared = Arc::clone(&fake);
+        // The thread says each time that it connects, and waits until it may.
+        let (at, connecting) = mpsc::channel();
+        let (may, wait) = mpsc::channel::<()>();
+        let worker = Worker::keeping(
+            Box::new(move || {
+                let _ = at.send(());
+                let _ = wait.recv();
+                Fake::connect(&shared)
+            }),
+            || {},
+            // Soon enough to find the connection lost.
+            Duration::from_millis(150),
+        );
+        let mut inbox = Inbox::new(&worker);
+        let connects = || {
+            connecting.recv_timeout(Duration::from_secs(10)).unwrap();
+        };
+        let save = || worker.send(Call::SettingsSet(Default::default()));
+        let is_save = |m: &Msg| {
+            matches!(
+                m,
+                Msg::Answer {
+                    call: Call::SettingsSet(_),
+                    ..
+                }
+            )
+        };
+        let refused = |seen: &[Msg]| match seen.last() {
+            Some(Msg::Answer { result, .. }) => result.as_ref().err().map(|r| r.text.clone()),
+            other => panic!("{other:?}"),
+        };
+        connects();
+        may.send(()).unwrap();
+        inbox.wait_for(|m| matches!(m, Msg::Up(_)));
+        save();
+        assert_eq!(refused(&inbox.wait_for(is_save)), None);
+        // Lost, and asked for once the thread is on its way to whichever answers next.
+        fake.lock().unwrap().go_away();
+        inbox.wait_for(|m| matches!(m, Msg::Down(_)));
+        connects();
+        save();
+        fake.lock().unwrap().come_back();
+        may.send(()).unwrap();
+        let why = refused(&inbox.wait_for(is_save)).expect("not sent");
+        assert!(why.contains("does not say whether it is the same"), "{why}");
+        assert_eq!(asked(&fake, "settings.set"), 1);
+        // Asked for again, now that the window shows this one.
+        save();
+        assert_eq!(refused(&inbox.wait_for(is_save)), None);
+        assert_eq!(asked(&fake, "settings.set"), 2);
     }
 
     #[test]

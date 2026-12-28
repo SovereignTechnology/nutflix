@@ -92,6 +92,9 @@ key back.
 - Should another node answer at the socket meanwhile, the window says so, and asks the one it
   sent the publish to how it went once that one answers again. That holds for every change you
   ask for: it goes to the node the window showed then, or to none.
+- A node started without `--key` does not say which node it is. So the window takes it for
+  another one each time it connects: open questions close, unsaved options are dropped, and a
+  change not sent by then is not sent.
 - Withdrawing a video is not in the window: `nutflixd delete` on a terminal.
 
 ## The tray icon

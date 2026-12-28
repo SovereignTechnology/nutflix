@@ -211,15 +211,14 @@ pub struct State {
     pub notices: VecDeque<Notice>,
     /// Requests sent and not yet answered, as `"<method> <address>"`.
     pending: BTreeSet<String>,
-    /// The node last connected to that said which it is, by its key.
-    node: Option<String>,
     /// A `settings.set` was answered (or lost), and no `settings.get` since has said what
     /// the node has now.
     resync: bool,
     /// The node answered `shutdown`.
     pub stopped: bool,
-    /// Another node answers at the socket than before: what was asked of that one, and still
-    /// waits in the window, is not to be asked of this one. The window takes it.
+    /// Another node answers at the socket than before, or one that may be another: what was
+    /// asked of the one before, and still waits in the window, is not to be asked of this one.
+    /// The window takes it.
     pub moved: bool,
     /// A video whose `add` never went out, by address: the window takes it, to ask again.
     pub unsent: Option<String>,
@@ -357,8 +356,10 @@ impl State {
         match msg {
             Msg::Up(hello) => {
                 let hello = clean_hello(hello);
-                if let Some(node) = &hello.node
-                    && self.node.replace(node.clone()).is_some_and(|w| w != *node)
+                // The same node only if both give the same key: one that gives none may be
+                // any, at each new connection.
+                if let Some(before) = &self.hello
+                    && (before.node.is_none() || before.node != hello.node)
                 {
                     self.moved = true;
                     self.creator = None;
@@ -1399,25 +1400,29 @@ mod tests {
         let mut fake = Fake::new();
         let npub = fake.creator().to_owned();
         let mut s = listed(&mut fake);
+        // The first to answer is not another one.
+        assert!(!s.moved);
         s.reduce(answer(&mut fake, lookup(&npub, None)));
         let same = s.hello.clone().unwrap();
         s.reduce(Msg::Down("gone".into()));
         s.reduce(Msg::Up(same.clone()));
         assert!(!s.moved && s.creator.is_some());
-        // One that does not say which it is may be the same: what comes after it tells.
-        let silent = HelloOk {
-            node: None,
+        let named = |node: Option<String>| HelloOk {
+            node,
             ..same.clone()
         };
-        s.reduce(Msg::Up(silent.clone()));
+        let other = named(Some("ab".repeat(32)));
+        s.reduce(Msg::Up(other));
+        assert!(std::mem::take(&mut s.moved) && s.creator.is_none());
+        // One that does not say which it is may be any, each time; and so may the one before
+        // it have been, whatever answers next.
+        for next in [named(None), named(None), same.clone()] {
+            s.reduce(Msg::Down("gone".into()));
+            s.reduce(Msg::Up(next));
+            assert!(std::mem::take(&mut s.moved));
+        }
         s.reduce(Msg::Up(same));
-        assert!(!s.moved && s.creator.is_some());
-        s.reduce(Msg::Up(silent.clone()));
-        s.reduce(Msg::Up(HelloOk {
-            node: Some("ab".repeat(32)),
-            ..silent
-        }));
-        assert!(s.moved && s.creator.is_none());
+        assert!(!s.moved);
     }
 
     #[test]
