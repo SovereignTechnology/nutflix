@@ -71,6 +71,25 @@ pub fn filter_candidates(sdp: &str, local: SocketAddr) -> String {
     out
 }
 
+/// Whether `sdp` describes data channels alone: it has a media section, and each is
+/// `m=application`. No peer of this node has audio or video to negotiate, and str0m would work
+/// through every codec and header extension such a section names, so one is refused unread.
+#[must_use]
+pub fn data_only(sdp: &str) -> bool {
+    let mut sections = 0;
+    // Split at a lone CR too: this must see every section a more lenient reader would.
+    for media in sdp
+        .split(['\r', '\n'])
+        .filter_map(|line| line.trim_start().strip_prefix("m="))
+    {
+        if media.split_whitespace().next() != Some("application") {
+            return false;
+        }
+        sections += 1;
+    }
+    sections > 0
+}
+
 /// The distinct IP addresses of the candidates in `sdp`, as [`filter_candidates`] left it: the
 /// addresses this node's ICE agent will send checks to for that peer.
 #[must_use]
@@ -157,6 +176,27 @@ pub fn candidate_kinds(sdp: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_data_channels_are_described() {
+        let data = "m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=mid:0\r\n";
+        let video = "m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 VP8/90000\r\n";
+        assert!(data_only(&format!("v=0\r\n{data}")));
+        assert!(data_only(&format!("v=0\r\n{data}{data}")));
+        assert!(!data_only("v=0\r\ns=-\r\n"), "no section at all");
+        assert!(!data_only(&format!("v=0\r\n{video}")));
+        assert!(!data_only(&format!("v=0\r\n{data}{video}")));
+        assert!(!data_only(&format!("v=0\r\n{video}{data}")));
+        // However the lines end, and whatever the section is called.
+        assert!(!data_only(
+            &format!("v=0\n{data}{video}").replace("\r\n", "\n")
+        ));
+        assert!(!data_only(
+            &format!("v=0\r{data}{video}").replace("\r\n", "\r")
+        ));
+        assert!(!data_only(&format!("v=0\r\n{data}m=\r\n")));
+        assert!(!data_only(&format!("v=0\r\n{data}m=applications 9 x\r\n")));
+    }
 
     #[test]
     fn max_message_size_follows_rfc_8841() {

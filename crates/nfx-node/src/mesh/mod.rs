@@ -120,7 +120,9 @@ use self::book::{
 use crate::file_serve::{self, FileChan, VideoFiles};
 use crate::node::is_public;
 use crate::nostr::{from_nostr, to_nostr};
-use crate::rtc_serve::{Conn, IDLE_TIMEOUT, Swarm, Uploader, announceable, queue, received};
+use crate::rtc_serve::{
+    Conn, IDLE_TIMEOUT, Swarm, Uploader, announceable, queue, received, rtc_config,
+};
 use crate::store::ContentStore;
 use crate::{NodeError, Result, unix_now};
 
@@ -1417,7 +1419,7 @@ impl State {
     }
 
     fn new_rtc(&self, now: Instant) -> Rtc {
-        let mut rtc = Rtc::builder().build(now);
+        let mut rtc = rtc_config().build(now);
         for c in self.candidates() {
             rtc.add_local_candidate(c);
         }
@@ -2913,6 +2915,9 @@ impl State {
         let Ok(sdp) = self.session.open(r) else {
             return;
         };
+        if !sdp::data_only(&sdp) {
+            return;
+        }
         let filtered = sdp::filter_candidates(&sdp, self.base);
         let Ok(offer) = SdpOffer::from_sdp_string(&filtered) else {
             return;
@@ -2991,9 +2996,14 @@ impl State {
         self.note_signaled(key, &r.sender, &filtered);
         let l = &mut self.links[i];
         l.remote_kinds = sdp::candidate_kinds(&filtered);
-        let answer = SdpAnswer::from_sdp_string(&filtered);
-        let accepted = match (answer, l.pending.take()) {
-            (Ok(answer), Some(pending)) => {
+        let pending = l.pending.take();
+        let answer = if sdp::data_only(&sdp) {
+            SdpAnswer::from_sdp_string(&filtered).ok()
+        } else {
+            None
+        };
+        let accepted = match (answer, pending) {
+            (Some(answer), Some(pending)) => {
                 l.conn.rtc.sdp_api().accept_answer(pending, answer).is_ok()
             }
             _ => false,
