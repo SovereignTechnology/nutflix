@@ -82,6 +82,8 @@ shot() { [ -z "${WINDOW_SHOTS:-}" ] || import -display :77 -window root "$WINDOW
 
 # What the calls written down say, from the last start of the program on. One that another
 # thread's call came in between of is written on two lines, the first without its outcome.
+# Where the names in them are not seen, no connection at all may be made before the sandbox: what
+# the window does there is look whether a node listens, by a call that never connects.
 right_order() { # NAME DISPLAY'S-SOCKET
     awk -v socket="$2" '
         /execve(\(| resumed>).*= 0$/ {
@@ -93,8 +95,9 @@ right_order() { # NAME DISPLAY'S-SOCKET
         { confined = paths && calls }
         /connect\(/ {
             named = index($0, socket)
-            if (named && !confined) wrong = wrong "\nconnected before: " $0
-            if ((named || confined && /connect\([0-9]+, 0x/) && /= 0$|unfinished/) shown = 1
+            hidden = /connect\([0-9]+, 0x/ && /= 0$|unfinished/
+            if ((named || hidden) && !confined) wrong = wrong "\nconnected before: " $0
+            if (named && /= 0$|unfinished/ || hidden) shown = 1
         }
         END {
             if (!confined) wrong = wrong "\nnever confined"

@@ -682,7 +682,7 @@ fn a_window_starts_a_node_or_shows_one_and_never_both() {
     nutflix_manager::node::private_dir(&dir).unwrap();
     nutflix_manager::node::private_dir(&dir.join("run")).unwrap();
     let app = App::detached(Target::Own(dir.clone()), Hardened::default());
-    let again = app.again.clone();
+    let again = app.again.clone().unwrap();
     let up = || again.load(std::sync::atomic::Ordering::Relaxed);
     let mut h = harness(app);
     h.run();
@@ -693,6 +693,11 @@ fn a_window_starts_a_node_or_shows_one_and_never_both() {
     assert!(up());
     h.get_by_label_contains("Your node is up");
     assert!(h.query_by_label("Start my node").is_none());
+
+    // Where no other window could open, this one stays and says so.
+    let mut app = App::detached(Target::Own(dir.clone()), Hardened::default());
+    app.again = None;
+    harness(app).get_by_label_contains("Close this window and open another to see it");
     drop(node);
 
     let inside = Hardened {

@@ -113,8 +113,12 @@ pub fn overview(app: &mut App, ui: &mut egui::Ui) {
 /// Once that node is up, whoever started it, the program starts itself again to show it.
 pub fn offer(app: &mut App, ui: &mut egui::Ui, dir: &Path) {
     if socket::listens(&node::socket(dir)) {
+        let Some(again) = &app.again else {
+            ui.label("Your node is up. Close this window and open another to see it: this one cannot open again by itself on this display.");
+            return;
+        };
         // Once: the window is drawn again each time it is asked.
-        if !app.again.swap(true, Ordering::Relaxed) {
+        if !again.swap(true, Ordering::Relaxed) {
             ui.ctx().send_viewport_cmd(ViewportCommand::Close);
         }
         ui.label("Your node is up: the window opens again to show it.");
@@ -130,7 +134,11 @@ pub fn offer(app: &mut App, ui: &mut egui::Ui, dir: &Path) {
 fn start_form(app: &mut App, ui: &mut egui::Ui, dir: &Path) {
     if let Some(launched) = &app.start.launched {
         let Some(how) = launched.ended() else {
-            ui.label("Starting your node… The window opens again once it is up.");
+            ui.label(if app.again.is_some() {
+                "Starting your node… The window opens again once it is up."
+            } else {
+                "Starting your node…"
+            });
             ui.label(RichText::new(format!("Its log: {}", node::log(dir).display())).weak());
             return;
         };

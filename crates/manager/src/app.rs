@@ -175,7 +175,8 @@ pub struct App {
     pub start: StartForm,
     /// Set once the own node is up that this window offered to start: the program is then to
     /// close this window and start itself again, to show that node from inside its sandbox.
-    pub again: Arc<AtomicBool>,
+    /// `None` where no other window could open.
+    pub again: Option<Arc<AtomicBool>>,
     /// A secret key was typed or pasted, and a part of it may still be in a field: until none
     /// is, no field keeps what undo would bring back.
     key_typed: bool,
@@ -191,7 +192,7 @@ impl App {
         cc: &eframe::CreationContext<'_>,
         target: Target,
         hardened: Hardened,
-        again: Arc<AtomicBool>,
+        again: Option<Arc<AtomicBool>>,
     ) -> Self {
         crate::theme::install(&cc.egui_ctx);
         let ctx = cc.egui_ctx.clone();
@@ -253,7 +254,7 @@ impl App {
             form: Form::default(),
             publish: publish::Form::default(),
             start,
-            again: Arc::default(),
+            again: Some(Arc::default()),
             key_typed: false,
             worker: None,
             outbox: Vec::new(),

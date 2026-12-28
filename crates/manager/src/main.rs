@@ -74,7 +74,7 @@ fn main() -> ExitCode {
         tray::see_out();
     }
     let again = Arc::new(AtomicBool::new(false));
-    let asked = again.clone();
+    let asked = Display::opens_again(|name| std::env::var_os(name)).then(|| again.clone());
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Nutflix Manager")
