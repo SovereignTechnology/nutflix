@@ -297,6 +297,44 @@ async fn the_lower_key_offers_and_its_offer_stands() {
 }
 
 #[tokio::test]
+async fn an_offer_or_answer_with_audio_or_video_is_refused_and_the_endpoint_goes_on() {
+    let mut s = state(16).await;
+    let (hi, lo) = peers();
+    let now = unix_now();
+    let me = s.session.pubkey().to_owned();
+    let media = crate::rtc_serve::media_offers();
+
+    // As an offer: no answer and no link.
+    let sent = s.sent.len();
+    for (n, sdp) in (1u8..).zip(&media) {
+        let peer = &lo[usize::from(n) % lo.len()];
+        feed(
+            &mut s,
+            &peer.offer(&room(), &me, sdp, &[n; 32], now).unwrap(),
+        );
+    }
+    assert!(s.links.is_empty() && s.sent.len() == sent);
+    assert_eq!(s.counts.answers, 0);
+
+    // As the answer to this node's own offer: that link ends.
+    feed(&mut s, &hi[0].connect(&room(), now).unwrap());
+    let ours = s.sent.last().unwrap().clone();
+    assert_eq!(tag(&ours, "t"), Some("offer"));
+    let sdp = media[2].replace("a=setup:actpass", "a=setup:active");
+    feed(
+        &mut s,
+        &hi[0]
+            .answer(&room(), &me, &ours.id, &sdp, &[90; 32], now)
+            .unwrap(),
+    );
+    assert!(s.links[0].refused && s.links[0].conn.dead);
+
+    // Another peer's plain offer is answered as before.
+    feed(&mut s, &offer_from(&hi[1], now, 91));
+    assert_eq!(s.counts.answers, 1);
+}
+
+#[tokio::test]
 async fn offers_and_connections_stay_within_their_bounds() {
     let (hi, lo) = peers();
     let now = unix_now();
