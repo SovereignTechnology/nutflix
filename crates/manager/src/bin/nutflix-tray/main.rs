@@ -7,8 +7,8 @@
 
 mod icon;
 
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -170,6 +170,11 @@ fn node_there() -> Option<(&'static str, PathBuf)> {
     Some((which, node.socket().filter(|s| socket::listens(s))?))
 }
 
+/// Which node it is: its control socket, and the key it gave there. Two nodes may be given the
+/// same key, and one socket is one node's after another's. The same one started again is still
+/// the same.
+type Which = (PathBuf, String);
+
 /// What the node said when the menu was last opened or clicked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Node {
@@ -177,9 +182,9 @@ enum Node {
         which: &'static str,
         socket: PathBuf,
         status: StatusOk,
-        /// The node's key, if it may be stopped from here: by the time that is clicked,
-        /// another may answer. The same one started again is still the node to stop.
-        stoppable: Option<String>,
+        key: Option<String>,
+        /// Whether it may be stopped from here.
+        stoppable: bool,
     },
     /// It is there, but no answer came in time.
     Silent(&'static str),
@@ -194,28 +199,30 @@ impl Node {
         let asked = Client::connect_as(&socket, &client(), ANSWER).and_then(|mut c| {
             let status = c.call_as(&Call::Status)?;
             let hello = c.hello();
-            let stoppable = hello.node.clone().filter(|_| hello.has(cap::SHUTDOWN));
-            Ok((status, stoppable))
+            Ok((status, hello.node.clone(), hello.has(cap::SHUTDOWN)))
         });
         match asked {
-            Ok((status, stoppable)) => Self::Up {
+            Ok((status, key, stoppable)) => Self::Up {
                 which,
                 socket,
                 status,
+                key,
                 stoppable,
             },
             Err(_) => Self::Silent(which),
         }
     }
 
-    /// The socket and the key of the node, if it may be stopped from here.
-    fn to_stop(&self) -> Option<(&Path, &str)> {
+    /// The node, if it may be stopped from here. By the time that is clicked, another may
+    /// answer, so one without a key is not offered.
+    fn to_stop(&self) -> Option<Which> {
         match self {
             Self::Up {
                 socket,
-                stoppable: Some(key),
+                key: Some(key),
+                stoppable: true,
                 ..
-            } => Some((socket, key)),
+            } => Some((socket.clone(), key.clone())),
             _ => None,
         }
     }
@@ -255,12 +262,12 @@ struct Icon {
     window: Option<Launched>,
     /// Whether the last window it tried to open did not start.
     failed: bool,
-    /// The keys of the nodes that were told to stop and did not say that they do, each with its
-    /// socket: it may have refused, or still be at it.
-    unconfirmed: BTreeMap<String, PathBuf>,
-    /// The key of the node the menu offered to stop last, and whether the menu has its odd
-    /// entry: that one comes or goes with each other node ([`Icon::menu`]).
-    offered: Option<String>,
+    /// The nodes that were told to stop and did not say that they do: each may have refused, or
+    /// still be at it.
+    unconfirmed: BTreeSet<Which>,
+    /// The node the menu offered to stop last, and whether the menu has its odd entry: that one
+    /// comes or goes with each other node ([`Icon::menu`]).
+    offered: Option<Which>,
     odd: bool,
 }
 
@@ -272,7 +279,7 @@ impl Icon {
             window_open: window_is_open(None),
             window: None,
             failed: false,
-            unconfirmed: BTreeMap::new(),
+            unconfirmed: BTreeSet::new(),
             offered: None,
             odd: false,
         };
@@ -283,16 +290,19 @@ impl Icon {
     /// Ask the node for its numbers anew. One that is gone needs no other try to stop it, be it
     /// this one or the other.
     fn look(&mut self) {
-        self.unconfirmed.retain(|_, at| socket::listens(at));
+        self.unconfirmed.retain(|(at, _)| socket::listens(at));
         self.show(Node::ask());
     }
 
-    /// The menu is about `node` from now on. The one that was at its socket before is gone.
+    /// The menu is about `node` from now on. Any other that was at its socket before is gone.
     fn show(&mut self, node: Node) {
-        if let Some((socket, key)) = node.to_stop() {
-            self.unconfirmed.retain(|k, at| at != socket || k == key);
-            let before = self.offered.replace(key.to_owned());
-            self.odd ^= before.is_some_and(|before| before != key);
+        if let Node::Up { socket, key, .. } = &node {
+            self.unconfirmed
+                .retain(|(at, k)| at != socket || Some(k) == key.as_ref());
+        }
+        if let Some(which) = node.to_stop() {
+            let before = self.offered.replace(which.clone());
+            self.odd ^= before.is_some_and(|before| before != which);
         }
         self.node = node;
     }
@@ -308,16 +318,17 @@ impl Icon {
         self.window = window.ok();
     }
 
-    /// Stop the node with this key, which the menu that was clicked in was about, and no other
-    /// that is at its socket by now.
-    fn stop(&mut self, socket: &Path, key: &str) {
+    /// Stop the node that the menu which was clicked in was about, and no other that is at its
+    /// socket by now.
+    fn stop(&mut self, which: &Which) {
+        let (socket, key) = which;
         let stops = Client::connect_as(socket, &client(), ANSWER).is_ok_and(|mut c| {
-            c.hello().node.as_deref() == Some(key) && c.call(&Call::Shutdown).is_ok()
+            c.hello().node.as_ref() == Some(key) && c.call(&Call::Shutdown).is_ok()
         });
         if stops {
-            self.unconfirmed.remove(key);
+            self.unconfirmed.remove(which);
         } else {
-            self.unconfirmed.insert(key.to_owned(), socket.to_owned());
+            self.unconfirmed.insert(which.clone());
         }
         self.look();
     }
@@ -370,19 +381,19 @@ impl ksni::Tray for Icon {
             (false, true) => "Open (the last try failed)",
         };
         let to_stop = self.node.to_stop();
-        let stop = match to_stop {
-            Some((_, key)) if self.unconfirmed.contains_key(key) => {
+        let stop = match &to_stop {
+            Some(which) if self.unconfirmed.contains(which) => {
                 "Stop node (the last try was not confirmed)"
             }
             _ => "Stop node",
         };
+        let may_stop = to_stop.is_some();
         let mut stop_now = StandardItem {
             label: "Stop seeding, downloading and publishing now".into(),
             ..StandardItem::default()
         };
-        if let Some((socket, key)) = to_stop {
-            let (socket, key) = (socket.to_owned(), key.to_owned());
-            stop_now.activate = Box::new(move |icon: &mut Self| icon.stop(&socket, &key));
+        if let Some(which) = to_stop {
+            stop_now.activate = Box::new(move |icon: &mut Self| icon.stop(&which));
         }
         let mut submenu = vec![stop_now.into()];
         if self.odd {
@@ -414,7 +425,7 @@ impl ksni::Tray for Icon {
             // a program that could say so in its place can stop the node without the icon.
             SubMenu {
                 label: stop.into(),
-                visible: to_stop.is_some(),
+                visible: may_stop,
                 submenu,
                 ..SubMenu::default()
             }
@@ -444,13 +455,25 @@ impl ksni::Tray for Icon {
 mod tests {
     use super::*;
 
-    fn up(status: StatusOk, may_stop: bool) -> Node {
+    const SOCKET: &str = "/run/control.sock";
+
+    fn which(key: &str, socket: &str) -> Which {
+        (socket.into(), key.repeat(32))
+    }
+
+    /// A node with this key, at the same socket as any other.
+    fn of(key: &str, status: StatusOk, stoppable: bool) -> Node {
         Node::Up {
             which: "Your own node",
-            socket: PathBuf::from("/run/control.sock"),
+            socket: SOCKET.into(),
             status,
-            stoppable: may_stop.then(|| "ab".repeat(32)),
+            key: Some(key.repeat(32)),
+            stoppable,
         }
+    }
+
+    fn up(status: StatusOk, may_stop: bool) -> Node {
+        of("ab", status, may_stop)
     }
 
     fn icon(node: Node) -> Icon {
@@ -460,7 +483,7 @@ mod tests {
             window_open: false,
             window: None,
             failed: false,
-            unconfirmed: BTreeMap::new(),
+            unconfirmed: BTreeSet::new(),
             offered: None,
             odd: false,
         }
@@ -502,7 +525,7 @@ mod tests {
             ("ab", "Stop node (the last try was not confirmed)"),
             ("cd", "Stop node"),
         ] {
-            icon.unconfirmed = BTreeMap::from([(told.repeat(32), "/run/control.sock".into())]);
+            icon.unconfirmed = BTreeSet::from([which(told, SOCKET)]);
             assert_eq!(entries(&icon)[3], entry(label, true, true));
         }
         icon.unconfirmed.clear();
@@ -549,37 +572,32 @@ mod tests {
         }
     }
 
-    /// A node with this key, at the same socket as any other.
-    fn of(key: &str) -> Node {
-        Node::Up {
-            which: "Your own node",
-            socket: PathBuf::from("/run/control.sock"),
-            status: StatusOk::default(),
-            stoppable: Some(key.repeat(32)),
-        }
-    }
-
+    /// It makes no difference whether the other one may be stopped from here, nor to a node with
+    /// the same key at another socket.
     #[test]
     fn a_node_whose_socket_another_one_has_is_gone() {
-        let mut icon = icon(Node::Gone);
-        let told = |key: &str, at: &str| (key.repeat(32), PathBuf::from(at));
-        let there = told("ef", "/run/other.sock");
-        icon.unconfirmed = BTreeMap::from([told("ab", "/run/control.sock"), there.clone()]);
-        for (node, left) in [
-            (of("ab"), 2),
-            (Node::Silent("Your own node"), 2),
-            (of("cd"), 1),
-        ] {
-            icon.show(node);
-            assert_eq!(icon.unconfirmed.len(), left);
+        let status = StatusOk::default;
+        let (here, there) = (which("ab", SOCKET), which("ab", "/run/other.sock"));
+        for stoppable in [true, false] {
+            let mut icon = icon(Node::Gone);
+            icon.unconfirmed = BTreeSet::from([here.clone(), there.clone()]);
+            for (node, left) in [
+                (of("ab", status(), stoppable), 2),
+                (Node::Silent("Your own node"), 2),
+                (of("cd", status(), stoppable), 1),
+            ] {
+                icon.show(node);
+                assert_eq!(icon.unconfirmed.len(), left);
+            }
+            assert_eq!(icon.unconfirmed, BTreeSet::from([there.clone()]));
         }
-        assert_eq!(icon.unconfirmed, BTreeMap::from([there]));
     }
 
     /// The library gives the entries new numbers when there is one more or one less, not when
     /// they only say or do something else.
     #[test]
     fn the_menu_has_new_numbers_for_each_other_node_it_offers_to_stop() {
+        let of = |key| of(key, StatusOk::default(), true);
         let mut icon = icon(Node::Gone);
         for (node, more) in [
             (of("ab"), 0),
