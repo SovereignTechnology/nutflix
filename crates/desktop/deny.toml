@@ -39,18 +39,6 @@ ignore = [
     # iroh-blobs, iroh > netwatch > wmi (Windows only) and serde_with. Remove when those drop it; revisit
     # at every iroh bump.
     { id = "RUSTSEC-2026-0543", reason = "chrono 0.4.45 via iroh-blobs, iroh > netwatch > wmi (Windows) and serde_with; unmaintained notice only, no patched release; revisit by 2026-12-31" },
-    # Tauri's tree (desktop app only): the unic-* Unicode tables via tauri-utils >
-    # urlpattern are unmaintained, not vulnerable. Revisit at every tauri bump.
-    { id = "RUSTSEC-2025-0075", reason = "unic-char-range via tauri-utils > urlpattern; unmaintained notice" },
-    { id = "RUSTSEC-2025-0080", reason = "unic-common via tauri-utils > urlpattern; unmaintained notice" },
-    { id = "RUSTSEC-2025-0081", reason = "unic-char-property via tauri-utils > urlpattern; unmaintained notice" },
-    { id = "RUSTSEC-2025-0098", reason = "unic-ucd-version via tauri-utils > urlpattern; unmaintained notice" },
-    { id = "RUSTSEC-2025-0100", reason = "unic-ucd-ident via tauri-utils > urlpattern; unmaintained notice" },
-    # Unsound, not a vulnerability: glib 0.18.5's VariantStrIter iterator impls, in Tauri's
-    # Linux stack only (tauri 2.11.6 > wry 0.55 / tao 0.35 > gtk 0.18 and webkit2gtk 2.0). No nfx
-    # code calls glib. Fixed only in glib 0.20 (gtk-rs 0.20), which the locked Tauri does not use.
-    # Revisit at every tauri bump.
-    { id = "RUSTSEC-2024-0429", reason = "glib 0.18.5 VariantStrIter unsound, via tauri > wry/tao > gtk 0.18 (Linux only); nfx never calls glib; fixed only in gtk-rs 0.20, which the locked tauri 2.11.6 does not use; revisit at every tauri bump" },
     # Unsound, not vulnerabilities (2026-11-19): nine heapless advisories published together
     # (RUSTSEC-2026-0574 to -0582), every one fixed only in heapless >= 0.9.4. heapless enters only
     # through two crates, and no nfx crate names a heapless type:
@@ -97,7 +85,7 @@ allow = [
 # Copyleft stays out of the global list: each MPL crate is named. MPL-2.0 is file-level
 # and compatible with this repository's AGPL-3.0-or-later.
 exceptions = [
-    # Tauri's tree (desktop app only): Servo's CSS parser family via tauri-utils > kuchikiki,
+    # Tauri's tree (desktop app only): Servo's CSS parser family via tauri-utils > dom_query,
     # and option-ext via dirs > dirs-sys.
     { allow = ["MPL-2.0"], crate = "cssparser" },
     { allow = ["MPL-2.0"], crate = "cssparser-macros" },

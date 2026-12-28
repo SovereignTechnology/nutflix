@@ -89,6 +89,13 @@ key back.
   in it, behind a video being added. After that the node goes on without the window.
 - A node takes 4 connections at once, and a publish the window left to it holds one until it
   is done.
+- Should another node answer at the socket meanwhile, the window says so, and asks the one it
+  sent the publish to how it went once that one answers again. That holds for every change you
+  ask for, and for looking up a creator: each goes to the node the window showed then, or to
+  none.
+- A node started without `--key` does not say which node it is. So the window takes it for
+  another one each time it connects: open questions close, unsaved options are dropped, and a
+  change not sent by then is not sent.
 - Withdrawing a video is not in the window: `nutflixd delete` on a terminal.
 
 ## Build and check
@@ -104,7 +111,9 @@ crates/manager/e2e.sh            # the window over real nodes, headless: publish
 
 `--features a11y` builds in screen-reader support (AccessKit). It is off by default: it
 adds about 60 crates and a D-Bus connection (zbus), whose split-off crates carry
-"unmaintained" notices (`deny.toml`).
+"unmaintained" notices (`deny.toml`). This zbus also has a known fault (RUSTSEC-2026-0724):
+another program of the same login session can cut the window off from the screen reader until
+the window is started again. AccessKit has no release with the fixed zbus yet.
 
 ## Not yet
 

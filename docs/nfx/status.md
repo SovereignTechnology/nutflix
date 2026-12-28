@@ -25,7 +25,7 @@ the release notes and decision records have the detail. Releases 0.1.0 to 0.1.2 
 and published. 0.1.3 was not published on its own: its changes ship in 0.1.4. 0.1.4 was cut
 on 2026-12-01 at `78eb6a8` and tagged, but it was not published and not signed: its release draft and
 a rebuild of the same commit gave two different binaries. 0.1.5 is the 0.1.4 changes, built reproducibly, and the
-next release after it is 0.2.0.
+next release after it is [0.2.0](releases/v0.2.0.md).
 
 - **2026-11-06, [0.1.0](releases/v0.1.0.md)** (published): the first release, the headless
   node and the packager prebuilt for linux-x64, free video only.
@@ -100,7 +100,8 @@ Merged after the first 0.1.4 release commit (`226fd79`) and before the re-cut, s
   relay only within this key's share of it, at most 15 a minute, and a relay that answers
   `rate-limited:` or `blocked:` pauses tells and beacons to it, from 1 minute doubling to 30.
 
-Merged after the 0.1.4 cut (`78eb6a8`), so in no release's notes:
+Merged after the 0.1.4 cut (`78eb6a8`), so part of 0.2.0, whose [notes](releases/v0.2.0.md) have
+the full list:
 
 - **2026-12-01, new names** (#138): the node `nfxd` is `nutflixd`, the packager `nfx-package` is `nutflix-package`
   and the viewer `nfx-desktop` (`crates/desktop`) is `nutflix-viewer`; this repository is

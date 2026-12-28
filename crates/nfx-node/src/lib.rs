@@ -32,6 +32,7 @@ pub mod store;
 pub mod tracker;
 pub mod transfers;
 pub mod video;
+pub mod written;
 
 pub use error::{NodeError, Result};
 

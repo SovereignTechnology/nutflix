@@ -625,6 +625,8 @@ async fn run(args: &[String]) -> Result<()> {
             .map(|p| key::load(Path::new(&p)))
             .transpose()?,
         store: PathBuf::from(required(&f, "store")?),
+        // It deletes no file but on its user's word, so it keeps no list of its own.
+        written: None,
         state: one(&f, "state")?.map(PathBuf::from),
         relays: all(&f, "relay"),
         iroh_relays: all(&f, "iroh-relay")
