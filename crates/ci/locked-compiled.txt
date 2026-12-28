@@ -39,10 +39,12 @@ money-dep bytes 1.12.1 registry+https://github.com/rust-lang/crates.io-index fc6
 money-dep cast 0.3.0 registry+https://github.com/rust-lang/crates.io-index 37b2a672a2cb129a2e41c10b1224bb368f9f37a2b16b612598138befd7b37eb5 -
 money-dep cc 1.4.7 registry+https://github.com/rust-lang/crates.io-index 54413ede23c2daf518f35156dfde027feb2374004d63bd497f983c8db9c0e313 parallel
 money-dep cfg-if 1.0.5 registry+https://github.com/rust-lang/crates.io-index 4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600 -
-money-dep const-oid 0.10.2 registry+https://github.com/rust-lang/crates.io-index a6ef517f0926dd24a1582492c791b6a4818a4d94e789a334894aa15b0d12f55c -
+money-dep cmov 0.5.4 registry+https://github.com/rust-lang/crates.io-index 0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a -
+money-dep const-oid 0.10.2 registry+https://github.com/rust-lang/crates.io-index a6ef517f0926dd24a1582492c791b6a4818a4d94e789a334894aa15b0d12f55c db
 money-dep cpufeatures 0.3.1 registry+https://github.com/rust-lang/crates.io-index 5ca28b0ae3115b884660db4118d803791fd6756b6e88f39c0f3f7859060d7566 -
-money-dep crypto-common 0.2.2 registry+https://github.com/rust-lang/crates.io-index ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453 rand_core
-money-dep digest 0.11.3 registry+https://github.com/rust-lang/crates.io-index f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2 alloc,block-api,default,oid,rand_core
+money-dep crypto-common 0.2.2 registry+https://github.com/rust-lang/crates.io-index ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453 getrandom,rand_core
+money-dep ctutils 0.4.5 registry+https://github.com/rust-lang/crates.io-index 38d28fb6aa7dd680b3ffd1a3e64e115c177bdba63c0ae7f9cd48129ff05c4fa0 subtle
+money-dep digest 0.11.3 registry+https://github.com/rust-lang/crates.io-index f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2 alloc,block-api,default,mac,oid,rand_core
 money-dep errno 0.3.14 registry+https://github.com/rust-lang/crates.io-index 39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb default,std
 money-dep find-msvc-tools 0.1.13 registry+https://github.com/rust-lang/crates.io-index ef25905e51abafe4dcea6c15fec58c57b601cdbd0ee53d22ea1d3016c587d39b -
 money-dep futures-channel 0.3.34 registry+https://github.com/rust-lang/crates.io-index b1f9e3d69d39e4862ffed03ed071a76f9a13ba1d9109d355b0f0aa6b15e393c4 alloc,default,futures-sink,sink,std
@@ -54,7 +56,7 @@ money-dep futures-task 0.3.34 registry+https://github.com/rust-lang/crates.io-in
 money-dep futures-util 0.3.34 registry+https://github.com/rust-lang/crates.io-index 0d50a92467f8ba5dd6e3ee5d4bd04d73ab2e4e1c44474a0674821dfce14b79bc alloc,async-await,async-await-macro,channel,default,futures-channel,futures-io,futures-macro,futures-sink,io,memchr,sink,slab,std
 money-dep getrandom 0.4.3 registry+https://github.com/rust-lang/crates.io-index 300e883d756b2e4ec94e02791f39b04b522276138852cfc41d9fb7e904106099 std,sys_rng,wasm_js
 money-dep hex 0.4.3 registry+https://github.com/rust-lang/crates.io-index 7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70 alloc,default,std
-money-dep hybrid-array 0.4.15 registry+https://github.com/rust-lang/crates.io-index 27f864f10dfb56725ce5ce5472bc52252c8f93a4ab86327122cebf62c5f59a17 subtle,zeroize
+money-dep hybrid-array 0.4.15 registry+https://github.com/rust-lang/crates.io-index 27f864f10dfb56725ce5ce5472bc52252c8f93a4ab86327122cebf62c5f59a17 alloc,subtle,zeroize
 money-dep itoa 1.0.18 registry+https://github.com/rust-lang/crates.io-index 8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682 -
 money-dep jobserver 0.1.35 registry+https://github.com/rust-lang/crates.io-index 1c00acbd29eabad4a2392fa0e921c874934dbbf4194312ad20f04a0ed67a3cb3 -
 money-dep js-sys 0.3.105 registry+https://github.com/rust-lang/crates.io-index ce57d20d1ea864ce2ac172ab472d409214f4fd359f0b2a2775abdf522e2af99e default,std,unsafe-eval
@@ -79,7 +81,7 @@ money-dep serde_core 1.0.230 registry+https://github.com/rust-lang/crates.io-ind
 money-dep serde_derive 1.0.230 registry+https://github.com/rust-lang/crates.io-index b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e default
 money-dep serde_json 1.0.157 registry+https://github.com/rust-lang/crates.io-index debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc alloc,default,std
 money-dep sha1 0.11.0 registry+https://github.com/rust-lang/crates.io-index aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214 alloc,default,oid
-money-dep sha2 0.11.0 registry+https://github.com/rust-lang/crates.io-index 446ba717509524cb3f22f17ecc096f10f4822d76ab5c0b9822c5f9c284e825f4 -
+money-dep sha2 0.11.0 registry+https://github.com/rust-lang/crates.io-index 446ba717509524cb3f22f17ecc096f10f4822d76ab5c0b9822c5f9c284e825f4 alloc,default,oid
 money-dep shlex 2.0.1 registry+https://github.com/rust-lang/crates.io-index f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba default,std
 money-dep signal-hook-registry 1.4.8 registry+https://github.com/rust-lang/crates.io-index c4db69cba1110affc0e9f7bcd48bbf87b3f4fc7c61fc9155afd4c469eb3d6c1b -
 money-dep slab 0.4.12 registry+https://github.com/rust-lang/crates.io-index 0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5 default,std
