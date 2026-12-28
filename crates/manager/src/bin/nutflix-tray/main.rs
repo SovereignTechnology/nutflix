@@ -177,7 +177,9 @@ enum Node {
     Up {
         socket: PathBuf,
         status: StatusOk,
-        may_stop: bool,
+        /// The node's key, if it may be stopped from here: by the time that is clicked,
+        /// another may answer.
+        stoppable: Option<String>,
     },
     /// It is there, but no answer came in time.
     Silent,
@@ -191,14 +193,15 @@ impl Node {
         };
         let asked = Client::connect_as(&socket, &client(), ANSWER).and_then(|mut c| {
             let status = c.call_as(&Call::Status)?;
-            let may_stop = c.hello().caps.iter().any(|c| c == cap::SHUTDOWN);
-            Ok((status, may_stop))
+            let hello = c.hello();
+            let stoppable = hello.node.clone().filter(|_| hello.has(cap::SHUTDOWN));
+            Ok((status, stoppable))
         });
         match asked {
-            Ok((status, may_stop)) => Self::Up {
+            Ok((status, stoppable)) => Self::Up {
                 socket,
                 status,
-                may_stop,
+                stoppable,
             },
             Err(_) => Self::Silent,
         }
@@ -262,10 +265,11 @@ impl Icon {
     fn stop(&mut self) {
         if let Node::Up {
             socket,
-            may_stop: true,
+            stoppable: Some(key),
             ..
         } = &self.node
             && let Ok(mut c) = Client::connect_as(socket, &client(), ANSWER)
+            && c.hello().node.as_ref() == Some(key)
         {
             let _ = c.call(&Call::Shutdown);
         }
@@ -316,7 +320,7 @@ impl ksni::Tray for Icon {
             (false, false) => "Open",
             (false, true) => "Open (the last try failed)",
         };
-        let may_stop = matches!(self.node, Node::Up { may_stop: true, .. });
+        let may_stop = matches!(&self.node, Node::Up { stoppable, .. } if stoppable.is_some());
         vec![
             StandardItem {
                 label: open.into(),
@@ -379,7 +383,7 @@ mod tests {
         Node::Up {
             socket: PathBuf::from("/run/control.sock"),
             status,
-            may_stop,
+            stoppable: may_stop.then(|| "ab".repeat(32)),
         }
     }
 

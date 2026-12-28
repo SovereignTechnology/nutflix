@@ -272,11 +272,21 @@ impl Shown {
 
     /// Click the entry of the menu as it is now that says `label`.
     fn click(&self, label: &str) {
+        self.press(self.opened_at(label));
+    }
+
+    /// The number of the entry that says `label`, in the menu as it is opened now.
+    fn opened_at(&self, label: &str) -> i32 {
         let (id, ..) = self
             .entries()
             .into_iter()
             .find(|(_, l, ..)| l == label)
             .unwrap_or_else(|| panic!("no entry says {label:?}"));
+        id
+    }
+
+    /// Click entry `id` of the menu that was opened last.
+    fn press(&self, id: i32) {
         self.menu
             .call::<_, _, ()>("Event", &(id, "clicked", Value::from(0i32), 0u32))
             .unwrap();
@@ -431,6 +441,32 @@ fn cut_off(session: &Session, name: &str) -> UnixStream {
     bus.write_all(&message(2, 8, name, "/StatusNotifierItem", peer, "Ping"))
         .unwrap();
     bus
+}
+
+#[test]
+#[ignore = "needs dbus-daemon"]
+fn the_icon_stops_no_other_node_than_the_one_its_menu_showed() {
+    let session = Session::new("other");
+    let desktop = Desktop::on(&session);
+    let fake = Arc::new(Mutex::new(Fake::new()));
+    session.node(&fake);
+    let _program = session.icon();
+    let icon = desktop.icon(SOON).expect("the icon is shown");
+    let asked = |method: &str| {
+        let fake = fake.lock().unwrap();
+        fake.methods().iter().filter(|m| **m == method).count()
+    };
+    let now = "Stop seeding, downloading and publishing now";
+    let stop = icon.opened_at(now);
+    // With the menu open, another node starts at the same socket.
+    *fake.lock().unwrap() = Fake::new();
+    icon.press(stop);
+    // The click was dealt with once the icon has asked that one for its numbers.
+    assert!(until(SOON, || asked("status") > 0));
+    assert_eq!(asked("shutdown"), 0);
+    // Shown its numbers, the next click is meant for it.
+    icon.click(now);
+    assert!(until(SOON, || asked("shutdown") == 1));
 }
 
 /// An icon that another program cut off from the bus does not stay there, dead: it goes, and the
