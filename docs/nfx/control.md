@@ -205,7 +205,9 @@ holds a key out of the log (§4).
 ```
 
 - `node` is the node's public key, the one its beacons are signed with. A node started
-  without a key leaves it out, and has no `library`, `lookup` or `publish`.
+  without a key leaves it out, and has no `library`, `lookup` or `publish`. Another `node`
+  on a new connection is another node: a client sends it no change that was asked for while
+  the one before was shown, and does not ask it how that one's `publish` went (§4.9).
 - `caps` names what this node offers. A client uses a method only when its capability is
   listed: `library` (`status`, `list`, `sources`, `routes`, `add`, `pause`, `resume`,
   `remove`), `lookup`, `publish` (`keys`, `key.create`, `publish`,
