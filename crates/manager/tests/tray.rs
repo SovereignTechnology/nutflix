@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant};
@@ -81,7 +81,7 @@ impl Session {
         let _ = std::fs::remove_dir_all(&dir);
         let mut private = std::fs::DirBuilder::new();
         private.recursive(true).mode(0o700);
-        for sub in ["bin", "run", "state/nutflix-manager/run"] {
+        for sub in ["bin", "run/nutflixd", "state/nutflix-manager/run"] {
             private.create(dir.join(sub)).unwrap();
         }
         std::fs::copy(
@@ -133,11 +133,20 @@ impl Session {
         Running(icon.spawn().unwrap())
     }
 
-    /// The own node, answering as `fake` does. It ends when it is told to shut down, and leaves
-    /// its socket's file behind, as one that was killed does.
+    /// The own node's socket.
+    fn own(&self) -> PathBuf {
+        node::socket(&self.dir.join("state/nutflix-manager"))
+    }
+
+    /// The own node, answering as `fake` does.
     fn node(&self, fake: &Arc<Mutex<Fake>>) {
-        let listener =
-            UnixListener::bind(node::socket(&self.dir.join("state/nutflix-manager"))).unwrap();
+        self.node_at(&self.own(), fake);
+    }
+
+    /// A node at `socket`. It ends when it is told to shut down, and leaves its socket's file
+    /// behind, as one that was killed does.
+    fn node_at(&self, socket: &Path, fake: &Arc<Mutex<Fake>>) {
+        let listener = UnixListener::bind(socket).unwrap();
         let fake = fake.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
@@ -311,7 +320,7 @@ fn the_icon_opens_the_window_shows_numbers_and_stops_the_node() {
     let status: StatusOk = serde_json::from_value(status).unwrap();
     assert!(status.seeding > 0 && status.downloading > 0 && status.failed > 0);
     let numbers = format!(
-        "Seeding {} · Downloading {} · Failed {}",
+        "Your own node: Seeding {} · Downloading {} · Failed {}",
         status.seeding, status.downloading, status.failed
     );
     let (open, stop, now) = (
@@ -467,6 +476,29 @@ fn the_icon_stops_no_other_node_than_the_one_its_menu_showed() {
     // Shown its numbers, the next click is meant for it.
     icon.click(now);
     assert!(until(SOON, || asked("shutdown") == 1));
+}
+
+#[test]
+#[ignore = "needs dbus-daemon"]
+fn the_icon_says_which_node_it_is_about_and_a_dead_one_hides_no_other() {
+    let session = Session::new("which");
+    let desktop = Desktop::on(&session);
+    // The own node was killed and left its socket's file behind; the service node runs.
+    drop(UnixListener::bind(session.own()).unwrap());
+    let service = session.run_dir().join("nutflixd/control.sock");
+    session.node_at(&service, &Arc::new(Mutex::new(Fake::new())));
+    let _program = session.icon();
+    let icon = desktop.icon(SOON).expect("the icon is shown");
+    let line = || icon.words().swap_remove(1);
+    assert!(
+        line().starts_with("The service node: Seeding "),
+        "{}",
+        line()
+    );
+    // The own node is started, by a window say: a window opened now would show that one.
+    std::fs::remove_file(session.own()).unwrap();
+    session.node(&Arc::new(Mutex::new(Fake::new())));
+    assert!(line().starts_with("Your own node: Seeding "), "{}", line());
 }
 
 /// An icon that another program cut off from the bus does not stay there, dead: it goes, and the

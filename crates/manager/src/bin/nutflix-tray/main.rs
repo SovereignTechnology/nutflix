@@ -18,7 +18,7 @@ use ksni::{MenuItem, OfflineReason, ToolTip};
 use nutflix_manager::app::Target;
 use nutflix_manager::node::{self, Launched};
 use nutflix_manager::proto::{Call, StatusOk, cap};
-use nutflix_manager::socket::Client;
+use nutflix_manager::socket::{self, Client};
 use nutflix_manager::{harden, tray};
 use zbus::blocking::fdo::DBusProxy;
 use zbus::blocking::{Connection, MessageIterator, connection};
@@ -39,7 +39,7 @@ const NAME: &str = "pro.sovtech.NutflixTray";
 const LOOK: Duration = Duration::from_secs(5);
 /// How long the node, or the desktop's tray, may be gone: either may only be starting again.
 const GONE: Duration = Duration::from_secs(30);
-/// How long an open menu waits for the node.
+/// How long an open menu waits for the node, all told.
 const ANSWER: Duration = Duration::from_millis(500);
 /// How long the bus, or this program's own icon over it, may take to answer.
 const PING: Duration = Duration::from_secs(10);
@@ -86,7 +86,7 @@ fn run() -> Result<(), String> {
     let mut icon: Option<Handle<Icon>> = None;
     let mut node_seen = Instant::now();
     loop {
-        let node = socket().is_some_and(|s| node::listens(&s));
+        let node = node_there().is_some();
         if node {
             node_seen = Instant::now();
         }
@@ -157,29 +157,37 @@ fn runtime() -> Option<PathBuf> {
     std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)
 }
 
-/// The control socket of the node a window with no option would show, if one is there.
-fn socket() -> Option<PathBuf> {
-    Target::up(node::app_path().ok().as_deref(), runtime().as_deref())?.socket()
+/// The node a window with no option would show if it were opened now, and its control socket. An
+/// open window may show the other one, where the own node was started later: so the menu says
+/// which it is.
+fn node_there() -> Option<(&'static str, PathBuf)> {
+    let node = Target::up(node::app_path().ok().as_deref(), runtime().as_deref())?;
+    let which = match node {
+        Target::Service(_) => "The service node",
+        _ => "Your own node",
+    };
+    Some((which, node.socket().filter(|s| socket::listens(s))?))
 }
 
 /// What the node said when the menu was last opened or clicked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Node {
     Up {
+        which: &'static str,
         socket: PathBuf,
         status: StatusOk,
         /// The node's key, if it may be stopped from here: by the time that is clicked,
-        /// another may answer.
+        /// another may answer. The same one started again is still the node to stop.
         stoppable: Option<String>,
     },
     /// It is there, but no answer came in time.
-    Silent,
+    Silent(&'static str),
     Gone,
 }
 
 impl Node {
     fn ask() -> Self {
-        let Some(socket) = socket().filter(|s| node::listens(s)) else {
+        let Some((which, socket)) = node_there() else {
             return Self::Gone;
         };
         let asked = Client::connect_as(&socket, &client(), ANSWER).and_then(|mut c| {
@@ -190,25 +198,31 @@ impl Node {
         });
         match asked {
             Ok((status, stoppable)) => Self::Up {
+                which,
                 socket,
                 status,
                 stoppable,
             },
-            Err(_) => Self::Silent,
+            Err(_) => Self::Silent(which),
         }
     }
 
     /// One line for the menu. Numbers only: nothing a stranger wrote is ever in it.
     fn line(&self) -> String {
         match self {
-            Self::Up { status: s, .. } => {
-                let mut line = format!("Seeding {} · Downloading {}", s.seeding, s.downloading);
+            Self::Up {
+                which, status: s, ..
+            } => {
+                let mut line = format!(
+                    "{which}: Seeding {} · Downloading {}",
+                    s.seeding, s.downloading
+                );
                 if s.failed > 0 {
                     line += &format!(" · Failed {}", s.failed);
                 }
                 line
             }
-            Self::Silent => "The node does not answer".into(),
+            Self::Silent(which) => format!("{which} does not answer"),
             Self::Gone => "The node is not running".into(),
         }
     }
@@ -328,7 +342,8 @@ impl ksni::Tray for Icon {
             .into(),
             MenuItem::Separator,
             // Two clicks: it seeds and downloads nothing until it is started again, and a
-            // publish it is at is cut off.
+            // publish it is at is cut off. The desktop draws them and says which was clicked;
+            // a program that could say so in its place can stop the node without the icon.
             SubMenu {
                 label: "Stop node".into(),
                 visible: may_stop,
@@ -370,6 +385,7 @@ mod tests {
 
     fn up(status: StatusOk, may_stop: bool) -> Node {
         Node::Up {
+            which: "Your own node",
             socket: PathBuf::from("/run/control.sock"),
             status,
             stoppable: may_stop.then(|| "ab".repeat(32)),
@@ -408,7 +424,7 @@ mod tests {
             entries(&icon),
             [
                 entry("Open", true, true),
-                entry("Seeding 12 · Downloading 1", false, true),
+                entry("Your own node: Seeding 12 · Downloading 1", false, true),
                 entry("-", false, true),
                 entry("Stop node", true, true),
             ]
@@ -425,7 +441,11 @@ mod tests {
             entries(&icon),
             [
                 entry("The window is open", false, true),
-                entry("Seeding 12 · Downloading 1 · Failed 2", false, true),
+                entry(
+                    "Your own node: Seeding 12 · Downloading 1 · Failed 2",
+                    false,
+                    true
+                ),
                 entry("-", false, true),
                 entry("Stop node", true, false),
             ]
@@ -433,7 +453,10 @@ mod tests {
         icon.window_open = false;
         icon.failed = true;
         for (node, line) in [
-            (Node::Silent, "The node does not answer"),
+            (
+                Node::Silent("The service node"),
+                "The service node does not answer",
+            ),
             (Node::Gone, "The node is not running"),
         ] {
             icon.node = node;

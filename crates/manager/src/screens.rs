@@ -16,7 +16,7 @@ use crate::proto::{
     setting,
 };
 use crate::state::{Conn, Row, plain};
-use crate::{lookup, text};
+use crate::{lookup, socket, text};
 
 const GIB: f64 = (1u64 << 30) as f64;
 
@@ -112,7 +112,7 @@ pub fn overview(app: &mut App, ui: &mut egui::Ui) {
 /// All that a window outside its sandbox shows: the offer to start the own node, kept in `dir`.
 /// Once that node is up, whoever started it, the program starts itself again to show it.
 pub fn offer(app: &mut App, ui: &mut egui::Ui, dir: &Path) {
-    if node::listens(&node::socket(dir)) {
+    if socket::listens(&node::socket(dir)) {
         // Once: the window is drawn again each time it is asked.
         if !app.again.swap(true, Ordering::Relaxed) {
             ui.ctx().send_viewport_cmd(ViewportCommand::Close);

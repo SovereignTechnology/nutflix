@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use eframe::egui;
 use nutflix_manager::app::{App, Target};
 use nutflix_manager::sandbox::{self, Display};
-use nutflix_manager::{harden, node, tray};
+use nutflix_manager::{harden, node, socket, tray};
 
 const USAGE: &str = "\
 usage: nutflix-manager [--socket PATH | --demo]
@@ -49,7 +49,7 @@ fn main() -> ExitCode {
     // The own node, where it is not running, is offered to be started, which no sandboxed
     // program could do. So that window shows no node, and starts anew once there is one.
     let shows_a_node = match &target {
-        Target::Own(_) => socket.as_deref().is_some_and(node::listens),
+        Target::Own(_) => socket.as_deref().is_some_and(socket::listens),
         Target::Socket(_) | Target::Service(_) | Target::Demo => true,
     };
     // The icon opens a window with no option, so only such a one starts it and counts for it.

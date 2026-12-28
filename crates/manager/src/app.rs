@@ -45,7 +45,7 @@ impl Target {
         }
     }
 
-    /// The node to show when none is named: the own node if its socket is there, else the
+    /// The node to show when none is named: the own node if it is running, else the
     /// service node if its socket is in `runtime` (`$XDG_RUNTIME_DIR`), else the own node,
     /// to start. `app` is the own node's directory ([`node::app_path`]); it is made and
     /// checked only once the own node is the one picked, so a state directory that cannot be
@@ -59,10 +59,11 @@ impl Target {
         Ok(Self::Own(app))
     }
 
-    /// The node to show when none is named, if its socket is there: the own node (`app` is its
-    /// directory), else the service node.
+    /// The node to show when none is named, if there is one: the own node (`app` is its
+    /// directory) if it listens, since one that was killed leaves its socket's file behind, else
+    /// the service node if its socket is there.
     pub fn up(app: Option<&Path>, runtime: Option<&Path>) -> Option<Self> {
-        if let Some(app) = app.filter(|app| node::socket(app).exists()) {
+        if let Some(app) = app.filter(|app| socket::listens(&node::socket(app))) {
             return Some(Self::Own(app.to_owned()));
         }
         let run = runtime.filter(|p| p.is_absolute())?;
@@ -589,16 +590,32 @@ mod tests {
         );
         let mode = std::fs::metadata(&app).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o700);
-        // Its socket there: the own node, before the service node.
-        let _service = UnixListener::bind(run.join("nutflixd").join("control.sock")).unwrap();
+        // It runs: the own node, before the service node.
+        let service = run.join("nutflixd").join("control.sock");
+        let _service = UnixListener::bind(&service).unwrap();
         node::private_dir(&app.join("run")).unwrap();
-        let _own = UnixListener::bind(node::socket(&app)).unwrap();
+        let own = UnixListener::bind(node::socket(&app)).unwrap();
         assert_eq!(
             Target::pick(Ok(app.clone()), Some(run.as_path())),
             Ok(Target::Own(app.clone()))
         );
         // And a directory others can reach is still refused.
         std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(Target::pick(Ok(app), Some(run.as_path())).is_err());
+        assert!(Target::pick(Ok(app.clone()), Some(run.as_path())).is_err());
+        // Killed, it leaves its socket's file behind, which does not hide the service node.
+        drop(own);
+        // A test beside this one that starts a program gives it a copy of the socket until that
+        // program runs.
+        for _ in 0..1000 {
+            if !socket::listens(&node::socket(&app)) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(node::socket(&app).exists());
+        assert_eq!(
+            Target::pick(Ok(app), Some(run.as_path())),
+            Ok(Target::Service(service))
+        );
     }
 }
