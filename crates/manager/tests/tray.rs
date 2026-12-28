@@ -535,9 +535,12 @@ fn the_icon_says_when_the_node_did_not_confirm_that_it_stops() {
         icon.click(now);
         assert!(until(SOON, || icon.words()[2] == unconfirmed));
         session.deaf.store(false, Ordering::SeqCst);
-        // It is said of that node alone, and still is once another was told to stop and did.
-        session.node(&Arc::new(Mutex::new(Fake::new())));
+        // It is said of that node alone, and still is once another was told to stop and did,
+        // be it one with the same key. A click meant for the one does not reach the other.
+        let late = icon.opened_at(now);
+        session.node(&if ends { Arc::default() } else { fake.clone() });
         let own = icon.words();
+        assert!(!icon.press(late), "from the menu before");
         assert!(own[1].starts_with("Your own node: "), "{own:?}");
         assert_eq!(own[2], stop);
         // Unless it ended while the menu was about the other: it is not said of it once it
