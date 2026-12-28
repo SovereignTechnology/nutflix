@@ -12,6 +12,7 @@ use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant};
 
@@ -71,6 +72,8 @@ struct Session {
     dir: PathBuf,
     bus: Running,
     address: String,
+    /// While set, a node that is told to shut down hangs up and goes on.
+    deaf: Arc<AtomicBool>,
     _alone: MutexGuard<'static, ()>,
 }
 
@@ -111,6 +114,7 @@ impl Session {
             dir,
             bus: Running(bus),
             address: address.trim().to_owned(),
+            deaf: Arc::default(),
             _alone: alone,
         }
     }
@@ -147,7 +151,7 @@ impl Session {
     /// behind, as one that was killed does.
     fn node_at(&self, socket: &Path, fake: &Arc<Mutex<Fake>>) {
         let listener = UnixListener::bind(socket).unwrap();
-        let fake = fake.clone();
+        let (fake, deaf) = (fake.clone(), self.deaf.clone());
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
@@ -161,6 +165,9 @@ impl Session {
                     let request: Request = proto::decode(&body).unwrap();
                     let id = request.id;
                     let call = Call::parse(request).unwrap();
+                    if matches!(call, Call::Shutdown) && deaf.load(Ordering::SeqCst) {
+                        break;
+                    }
                     let reply = match fake.lock().unwrap().answer(&call) {
                         Ok(value) => Reply::ok(id, &value),
                         Err(e) => Reply::err_with(id, e),
@@ -476,6 +483,31 @@ fn the_icon_stops_no_other_node_than_the_one_its_menu_showed() {
     // Shown its numbers, the next click is meant for it.
     icon.click(now);
     assert!(until(SOON, || asked("shutdown") == 1));
+}
+
+#[test]
+#[ignore = "needs dbus-daemon"]
+fn the_icon_says_when_the_node_did_not_confirm_that_it_stops() {
+    let session = Session::new("unconfirmed");
+    let desktop = Desktop::on(&session);
+    let fake = Arc::new(Mutex::new(Fake::new()));
+    session.node(&fake);
+    let _program = session.icon();
+    let icon = desktop.icon(SOON).expect("the icon is shown");
+    let (stop, now) = ("Stop node", "Stop seeding, downloading and publishing now");
+    let unconfirmed = "Stop node (the last try was not confirmed)";
+    assert_eq!(icon.words()[2], stop);
+    session.deaf.store(true, Ordering::SeqCst);
+    icon.click(now);
+    assert!(until(SOON, || icon.words()[2] == unconfirmed));
+    // It is said of that node alone, and can be tried again.
+    let same = std::mem::take(&mut *fake.lock().unwrap());
+    assert_eq!(icon.words()[2], stop);
+    *fake.lock().unwrap() = same;
+    assert_eq!(icon.words()[2], unconfirmed);
+    session.deaf.store(false, Ordering::SeqCst);
+    icon.click(now);
+    assert!(until(SOON, || icon.words()[1] == "The node is not running"));
 }
 
 #[test]

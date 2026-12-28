@@ -579,4 +579,31 @@ mod tests {
             Ok(Target::Service(service))
         );
     }
+
+    /// It is there, and its window then says why it is not reached.
+    #[test]
+    fn an_own_node_that_may_not_be_written_to_is_not_passed_over() {
+        use rustix::thread::{CapabilitySet, capabilities, set_capabilities};
+        let d = scratch("pick-shut");
+        let app = d.join("state").join("nutflix-manager");
+        let run = d.join("run");
+        std::fs::create_dir_all(run.join("nutflixd")).unwrap();
+        let _service = UnixListener::bind(run.join("nutflixd").join("control.sock")).unwrap();
+        node::prepare(&app).unwrap();
+        node::private_dir(&app.join("run")).unwrap();
+        let _own = UnixListener::bind(node::socket(&app)).unwrap();
+        let read_only = std::fs::Permissions::from_mode(0o400);
+        std::fs::set_permissions(node::socket(&app), read_only).unwrap();
+        let picked = std::thread::scope(|s| {
+            let pick = s.spawn(|| {
+                // Where the tests run as root, no file's mode holds until this is given up.
+                let mut mine = capabilities(None).unwrap();
+                mine.effective.remove(CapabilitySet::DAC_OVERRIDE);
+                set_capabilities(None, mine).unwrap();
+                Target::pick(Ok(app.clone()), Some(run.as_path()))
+            });
+            pick.join().unwrap()
+        });
+        assert_eq!(picked, Ok(Target::Own(app)));
+    }
 }
