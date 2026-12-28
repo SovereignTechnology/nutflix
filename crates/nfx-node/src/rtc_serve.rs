@@ -25,12 +25,48 @@ use nfx_proto::file_channel as fc;
 use nfx_proto::hashlist::{HashList, Role};
 use str0m::channel::{ChannelConfig, ChannelId};
 use str0m::net::{Protocol, Receive};
-use str0m::{Event, IceConnectionState, Input, Output, Rtc};
+use str0m::{Event, IceConnectionState, Input, Output, Rtc, RtcConfig};
 use tokio::net::UdpSocket;
 
 use crate::file_serve::{FILES_IN_FLIGHT, FileChan, InFlight, Verdict, VideoFiles};
 use crate::p2pml::{self, Command, Reassembler};
 use crate::store::ContentStore;
+
+/// The configuration of every connection this node makes: data channels only. str0m turns on
+/// all its codecs unless told otherwise, and then matches them against those a peer's SDP names.
+pub(crate) fn rtc_config() -> RtcConfig {
+    Rtc::builder().clear_codecs()
+}
+
+/// Offers with audio and video beside the data channel, as no peer of a node sends: a well-formed
+/// one for each direction, and ones that give one payload type to two codec settings (while its
+/// codecs are on, str0m 0.24 panics on some of those).
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+pub(crate) fn media_offers() -> Vec<String> {
+    use str0m::media::{Direction, MediaKind};
+    let mut out = Vec::new();
+    for dir in [
+        Direction::SendRecv,
+        Direction::RecvOnly,
+        Direction::SendOnly,
+    ] {
+        let mut rtc = Rtc::builder().build(Instant::now());
+        let mut api = rtc.sdp_api();
+        for kind in [MediaKind::Video, MediaKind::Video, MediaKind::Audio] {
+            api.add_media(kind, dir, None, None, None);
+        }
+        api.add_channel("nfx".into());
+        let whole = api.apply().unwrap().0.to_sdp_string();
+        let one_number = whole.replacen("a=fmtp:100 profile-id=2\r\n", "", 1);
+        let one_rtx = whole
+            .replacen("a=fmtp:97 apt=96", "a=fmtp:97 apt=98", 1)
+            .replacen("a=fmtp:99 apt=98\r\n", "", 1);
+        assert!(one_number != whole && one_rtx != whole);
+        out.extend([whole, one_number, one_rtx]);
+    }
+    out
+}
 
 /// An open connection that asks for nothing for this long is dropped.
 /// The smallest peer `max-message-size` the file channel runs over: its largest `have` with
@@ -931,6 +967,17 @@ mod tests {
         clear(&mut p);
         p.remapped(&[other]);
         assert!(p.out.is_empty() && p.upload.is_none());
+    }
+
+    /// The node refuses such an offer before str0m reads it; were one to get that far, it is
+    /// answered or refused, and never a panic (which would end the endpoint).
+    #[test]
+    fn audio_and_video_in_an_offer_never_panic() {
+        for offer in media_offers() {
+            let offer = str0m::change::SdpOffer::from_sdp_string(&offer).unwrap();
+            let mut rtc = rtc_config().build(Instant::now());
+            let _ = rtc.sdp_api().accept_offer(offer);
+        }
     }
 
     #[test]

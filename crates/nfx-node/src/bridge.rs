@@ -40,9 +40,12 @@ use tokio::net::UdpSocket;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::{AbortHandle, JoinHandle};
 
+use crate::mesh::sdp;
 use crate::p2pml::Command;
 pub use crate::rtc_serve::IDLE_TIMEOUT;
-use crate::rtc_serve::{Conn, Swarm, Uploader, announceable, queue, received, vod_renditions};
+use crate::rtc_serve::{
+    Conn, Swarm, Uploader, announceable, queue, received, rtc_config, vod_renditions,
+};
 use crate::store::ContentStore;
 use crate::tracker::{LocalSocket, Tracker};
 use crate::{NodeError, Result};
@@ -301,10 +304,14 @@ pub fn dialable(addr: SocketAddr) -> bool {
 }
 
 /// A new connection answering a browser's `offer`: ICE lite, with `public` as its one host
-/// candidate. Returns it with the answer's SDP.
+/// candidate. Returns it with the answer's SDP. `None` for one that asks for more than data
+/// channels.
 fn answering(offer: &str, public: SocketAddr, now: Instant) -> Option<(Rtc, String)> {
+    if !sdp::data_only(offer) {
+        return None;
+    }
     let offer = SdpOffer::from_sdp_string(offer).ok()?;
-    let mut rtc = Rtc::builder().set_ice_lite(true).build(now);
+    let mut rtc = rtc_config().set_ice_lite(true).build(now);
     rtc.add_local_candidate(Candidate::host(public, "udp").ok()?);
     let answer = rtc.sdp_api().accept_offer(offer).ok()?;
     Some((rtc, answer.to_sdp_string()))
@@ -634,6 +641,16 @@ mod tests {
         change.add_channel("nfx".into());
         let (offer, pending) = change.apply().unwrap();
         (rtc, pending, offer.to_sdp_string())
+    }
+
+    #[test]
+    fn an_offer_with_audio_or_video_is_not_answered() {
+        let public = sa("203.0.113.9:47000");
+        for offer in crate::rtc_serve::media_offers() {
+            assert!(answering(&offer, public, Instant::now()).is_none());
+        }
+        let (_, _, offer) = browser(sa("198.51.100.2:50000"), Instant::now());
+        assert!(answering(&offer, public, Instant::now()).is_some());
     }
 
     /// Run a browser and a bridge connection in memory until both see the data channel open
