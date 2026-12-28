@@ -364,7 +364,7 @@ fn submit(app: &mut App) {
 /// while it is at it, and while there is no node to ask.
 fn under_way(state: &State) -> &'static str {
     if state.at_publish {
-        "The node copies and checks the whole package first, which can take minutes. You can close this window meanwhile: the node goes on. Look for the video in the library afterwards. If it is not there, the node failed at it, and may have published it all the same: the node's log says which."
+        "The node copies and checks the whole package first, which can take minutes. You can close this window meanwhile: the node goes on, and its log says how it went. The library alone does not tell: a video that was in it before is listed either way, and one that is not there may be out all the same."
     } else if state.up() {
         "Keep this window open until the node has it: what was asked for before it, such as a video being added, comes first."
     } else if state.stopped {

@@ -1416,16 +1416,12 @@ fn what_was_meant_for_one_node_never_goes_to_another() {
     h.get_by_label("Videos of");
     h.state_mut().take_sent();
     h.state_mut().queue.push_back("38504:one more".into());
-    // Another one, at the same socket, after one that does not say which it is.
-    let mut keyless = same.clone();
-    keyless.node = None;
+    // Another one, at the same socket.
     let mut other = same;
     other.node = Some("0f".repeat(32));
-    for hello in [keyless, other] {
-        let app = h.state_mut();
-        app.state.reduce(Msg::Down("gone".into()));
-        app.state.reduce(Msg::Up(hello));
-    }
+    let app = h.state_mut();
+    app.state.reduce(Msg::Down("gone".into()));
+    app.state.reduce(Msg::Up(other));
     h.run();
     let app = h.state_mut();
     assert_eq!(app.take_sent(), []);
@@ -1436,6 +1432,42 @@ fn what_was_meant_for_one_node_never_goes_to_another() {
     h.get_by_label(
         "Another node answers here now: 1 video still to be added to the one before it will not be asked for",
     );
+}
+
+#[test]
+fn the_question_whether_to_stop_one_node_never_stops_another() {
+    let key = |byte: &str| Some(byte.repeat(32));
+    // A node that gives no key may be any, each time one answers.
+    for (asked, next, stands) in [
+        (key("0f"), key("0f"), true),
+        (key("0f"), key("ab"), false),
+        (key("0f"), None, false),
+        (None, key("0f"), false),
+        (None, None, false),
+    ] {
+        let case = format!("{asked:?} then {next:?}");
+        let (mut app, _) = connected(Fake::new(), Tab::Overview);
+        let up = |app: &mut App, node: &Option<String>| {
+            let mut hello = app.state.hello.clone().unwrap();
+            hello.node.clone_from(node);
+            app.state.reduce(Msg::Down("gone".into()));
+            app.state.reduce(Msg::Up(hello));
+        };
+        up(&mut app, &asked);
+        let mut h = harness(app);
+        h.run();
+        click(&mut h, "Stop node…");
+        h.get_by_label("Stop the node?");
+        up(h.state_mut(), &next);
+        h.run();
+        let open = h.query_by_label("Stop the node?").is_some();
+        assert_eq!((open, h.state().confirm_stop), (stands, stands), "{case}");
+        if stands {
+            click(&mut h, "Stop node");
+        }
+        let sent = h.state_mut().take_sent();
+        assert_eq!(sent.contains(&Call::Shutdown), stands, "{case}: {sent:?}");
+    }
 }
 
 #[test]
