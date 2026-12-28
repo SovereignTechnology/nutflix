@@ -304,12 +304,8 @@ pub fn dialable(addr: SocketAddr) -> bool {
 }
 
 /// A new connection answering a browser's `offer`: ICE lite, with `public` as its one host
-/// candidate. Returns it with the answer's SDP. `None` for one that asks for more than data
-/// channels.
+/// candidate. Returns it with the answer's SDP.
 fn answering(offer: &str, public: SocketAddr, now: Instant) -> Option<(Rtc, String)> {
-    if !sdp::data_only(offer) {
-        return None;
-    }
     let offer = SdpOffer::from_sdp_string(offer).ok()?;
     let mut rtc = rtc_config().set_ice_lite(true).build(now);
     rtc.add_local_candidate(Candidate::host(public, "udp").ok()?);
@@ -525,6 +521,10 @@ impl State {
         if !self.swarms.contains_key(info_hash) || remote == self.me {
             return;
         }
+        // Refused before it costs any peer its connection.
+        if !sdp::data_only(sdp) {
+            return;
+        }
         // One connection per remote peer and swarm: a new offer replaces the old one.
         for p in self
             .peers
@@ -643,16 +643,6 @@ mod tests {
         (rtc, pending, offer.to_sdp_string())
     }
 
-    #[test]
-    fn an_offer_with_audio_or_video_is_not_answered() {
-        let public = sa("203.0.113.9:47000");
-        for offer in crate::rtc_serve::media_offers() {
-            assert!(answering(&offer, public, Instant::now()).is_none());
-        }
-        let (_, _, offer) = browser(sa("198.51.100.2:50000"), Instant::now());
-        assert!(answering(&offer, public, Instant::now()).is_some());
-    }
-
     /// Run a browser and a bridge connection in memory until both see the data channel open
     /// (true), or 30 simulated seconds pass (false). The browser sends to `public`, the
     /// bridge's candidate; the bridge's socket hands each datagram on as arriving at
@@ -751,7 +741,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn connections_stop_at_max_peers_and_a_swarm_at_its_share() {
+    async fn connections_stop_at_max_peers_and_only_data_channels_make_room() {
         let tracker = Arc::new(Tracker::new());
         let (local, _inbox) = tracker.local();
         let dir = std::env::temp_dir().join(format!("nfx-bridge-cap-{}", std::process::id()));
@@ -784,8 +774,7 @@ mod tests {
                 },
             );
         }
-        let offer = |swarm: &str, remote: &str| {
-            let (_, _, sdp) = browser(sa("198.51.100.20:50000"), Instant::now());
+        let with = |swarm: &str, remote: &str, sdp: &str| {
             json!({
                 "info_hash": swarm,
                 "peer_id": remote,
@@ -793,6 +782,10 @@ mod tests {
                 "offer": { "type": "offer", "sdp": sdp },
             })
             .to_string()
+        };
+        let offer = |swarm: &str, remote: &str| {
+            let (_, _, sdp) = browser(sa("198.51.100.20:50000"), Instant::now());
+            with(swarm, remote, &sdp)
         };
         let in_swarm = |state: &State, h: &str| state.peers.iter().filter(|p| p.swarm == h).count();
         // A swarm takes at most its share: the third offer replaces the oldest unopened one.
@@ -807,6 +800,19 @@ mod tests {
         }
         assert_eq!(state.peers.len(), 3);
         assert_eq!(in_swarm(&state, "swarm-b"), 2);
+        // An offer with audio or video is not answered, and nobody makes room for it: neither the
+        // peer it says it is from, nor the oldest unopened one.
+        let held = |state: &State| -> Vec<(String, Instant)> {
+            let of = |p: &Conn| (p.remote.clone(), p.born);
+            state.peers.iter().map(of).collect()
+        };
+        let before = held(&state);
+        for sdp in crate::rtc_serve::media_offers() {
+            for remote in ["r5", "r6"] {
+                state.on_tracker_message(&with("swarm-b", remote, &sdp));
+            }
+        }
+        assert_eq!(held(&state), before);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

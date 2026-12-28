@@ -2996,9 +2996,14 @@ impl State {
         self.note_signaled(key, &r.sender, &filtered);
         let l = &mut self.links[i];
         l.remote_kinds = sdp::candidate_kinds(&filtered);
-        let answer = SdpAnswer::from_sdp_string(&filtered);
-        let accepted = match (answer, l.pending.take()) {
-            (Ok(answer), Some(pending)) if sdp::data_only(&sdp) => {
+        let pending = l.pending.take();
+        let answer = if sdp::data_only(&sdp) {
+            SdpAnswer::from_sdp_string(&filtered).ok()
+        } else {
+            None
+        };
+        let accepted = match (answer, pending) {
+            (Some(answer), Some(pending)) => {
                 l.conn.rtc.sdp_api().accept_answer(pending, answer).is_ok()
             }
             _ => false,
