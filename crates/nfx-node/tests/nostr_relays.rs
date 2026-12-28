@@ -3,16 +3,27 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
+#[path = "../../nutflixd/tests/common/ports.rs"]
+mod ports;
 
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use nfx_node::nostr::{ManifestQuery, Relays, sign_beacon, sign_deletion, sign_manifest};
+use nfx_node::nostr::{
+    BeaconWatch, ManifestQuery, Relays, sign_beacon, sign_deletion, sign_manifest,
+};
 use nfx_node::unix_now;
 use nfx_proto::Verified;
 use nfx_proto::beacon::{BeaconContent, Chunks, Endpoint};
 use nfx_proto::event::Event;
 use nfx_proto::manifest::Manifest;
-use nostr_sdk::prelude::{EventBuilder, FinalizeEvent as _, Keys, Kind, MockRelay, Tag, Timestamp};
+use nostr_sdk::prelude::{
+    EventBuilder, Filter, FinalizeEvent as _, Keys, Kind, LocalRelay, MachineReadablePrefix,
+    MockRelay, QueryPolicy, QueryPolicyResult, Tag, Timestamp,
+};
 use serde_json::Value;
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -236,6 +247,135 @@ async fn every_watch_on_one_client_hears_each_beacon() {
 
     publisher.shutdown().await;
     reader.shutdown().await;
+}
+
+/// Announces `manifest` on `publisher`'s relay until `watch` hears it (a beacon sent before a
+/// subscription is gone), for at most `limit`: whether it did.
+async fn hears(
+    watch: &mut BeaconWatch,
+    publisher: &Relays,
+    manifest: &Verified<Manifest>,
+    seeder: &Keys,
+    limit: Duration,
+) -> bool {
+    let heard = tokio::time::timeout(limit, async {
+        loop {
+            publisher
+                .announce(seeder, manifest, &content(manifest))
+                .await
+                .unwrap();
+            let wait = Duration::from_secs(1);
+            if let Ok(Some(beacon)) = tokio::time::timeout(wait, watch.next()).await {
+                return beacon.serves(manifest);
+            }
+        }
+    });
+    heard.await.unwrap_or(false)
+}
+
+/// A node may start in the middle of an outage: the watch it begins then hears each relay that
+/// comes up later, whether another was up or none was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_watch_hears_a_relay_that_comes_up_after_it_began() {
+    let (manifest, _, seeder) = vector();
+    let (namespace, a) = (manifest.addr.namespace(), [manifest.a_tag()]);
+    let up = MockRelay::run().await.unwrap();
+    let port = ports::free_port();
+    let late = format!("ws://127.0.0.1:{port}");
+    let short = Duration::from_millis(500);
+    let alone = Relays::connect(std::slice::from_ref(&late), short)
+        .await
+        .unwrap();
+    let beside = Relays::connect(&[up.url().await.to_string(), late.clone()], short)
+        .await
+        .unwrap();
+    assert_eq!((alone.connected().await, beside.connected().await), (0, 1));
+    let mut alone_watch = alone.follow_beacons(namespace, &a).unwrap();
+    let mut beside_watch = beside.watch_beacons(namespace, &a).await.unwrap();
+    // Both ask the relays that are up, and go on when one is not.
+    for watch in [&mut alone_watch, &mut beside_watch] {
+        assert!(tokio::time::timeout(short, watch.next()).await.is_err());
+    }
+
+    let relay = LocalRelay::builder().port(port).build();
+    relay.run().await.unwrap();
+    let publisher = Relays::connect(std::slice::from_ref(&late), WAIT)
+        .await
+        .unwrap();
+    // nostr-sdk tries a relay it could not reach again after about 10 s, then 20 s.
+    let limit = Duration::from_secs(60);
+    let (alone_heard, beside_heard) = tokio::join!(
+        hears(&mut alone_watch, &publisher, &manifest, &seeder, limit),
+        hears(&mut beside_watch, &publisher, &manifest, &seeder, limit),
+    );
+    assert!(alone_heard, "the only relay, up late");
+    assert!(beside_heard, "a relay up late, beside one that was up");
+
+    for relays in [publisher, alone, beside] {
+        relays.shutdown().await;
+    }
+}
+
+/// Refuses the first subscription it gets.
+#[derive(Debug)]
+struct RefusesTheFirst {
+    why: MachineReadablePrefix,
+    asked: Arc<AtomicUsize>,
+}
+
+impl QueryPolicy for RefusesTheFirst {
+    fn admit_query<'a>(
+        &'a self,
+        _query: &'a mut Filter,
+        _addr: &'a SocketAddr,
+    ) -> Pin<Box<dyn Future<Output = QueryPolicyResult> + Send + 'a>> {
+        let first = self.asked.fetch_add(1, Ordering::SeqCst) == 0;
+        Box::pin(async move {
+            if first {
+                QueryPolicyResult::reject(self.why.clone(), "not now")
+            } else {
+                QueryPolicyResult::Accept
+            }
+        })
+    }
+}
+
+/// A relay that closes a watch's subscription gets it again, whatever its reason: nostr-sdk
+/// drops one closed with most of them, and keeps one closed with `rate-limited:` without ever
+/// sending it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relay_that_closed_a_watch_s_subscription_gets_it_again() {
+    let (manifest, _, seeder) = vector();
+    let heard_after = async |why: MachineReadablePrefix| {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let policy = RefusesTheFirst {
+            why,
+            asked: asked.clone(),
+        };
+        let relay = common::run_local_relay(LocalRelay::builder().query_policy(policy)).await;
+        let url = relay.url().await.to_string();
+        let reader = Relays::connect(std::slice::from_ref(&url), WAIT)
+            .await
+            .unwrap();
+        let publisher = Relays::connect(std::slice::from_ref(&url), WAIT)
+            .await
+            .unwrap();
+        let mut watch = reader
+            .watch_beacons(manifest.addr.namespace(), &[manifest.a_tag()])
+            .await
+            .unwrap();
+        let limit = Duration::from_secs(20);
+        let heard = hears(&mut watch, &publisher, &manifest, &seeder, limit).await;
+        reader.shutdown().await;
+        publisher.shutdown().await;
+        (heard, asked.load(Ordering::SeqCst))
+    };
+    let (blocked, limited) = tokio::join!(
+        heard_after(MachineReadablePrefix::Blocked),
+        heard_after(MachineReadablePrefix::RateLimited),
+    );
+    assert_eq!(blocked, (true, 2), "closed with blocked:");
+    assert_eq!(limited, (true, 2), "closed with rate-limited:");
 }
 
 #[tokio::test(flavor = "multi_thread")]

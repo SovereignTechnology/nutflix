@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
@@ -120,10 +120,16 @@ impl Session {
     }
 
     fn icon(&self) -> Running {
+        self.icon_saying(Stdio::inherit())
+    }
+
+    /// The icon's program, with its complaints sent to `complaints`.
+    fn icon_saying(&self, complaints: Stdio) -> Running {
         let mut icon = Command::new(self.dir.join("bin/nutflix-tray"));
         icon.env("DBUS_SESSION_BUS_ADDRESS", &self.address)
             .env("XDG_RUNTIME_DIR", self.run_dir())
-            .env("XDG_STATE_HOME", self.dir.join("state"));
+            .env("XDG_STATE_HOME", self.dir.join("state"))
+            .stderr(complaints);
         Running(icon.spawn().unwrap())
     }
 
@@ -266,11 +272,21 @@ impl Shown {
 
     /// Click the entry of the menu as it is now that says `label`.
     fn click(&self, label: &str) {
+        self.press(self.opened_at(label));
+    }
+
+    /// The number of the entry that says `label`, in the menu as it is opened now.
+    fn opened_at(&self, label: &str) -> i32 {
         let (id, ..) = self
             .entries()
             .into_iter()
             .find(|(_, l, ..)| l == label)
             .unwrap_or_else(|| panic!("no entry says {label:?}"));
+        id
+    }
+
+    /// Click entry `id` of the menu that was opened last.
+    fn press(&self, id: i32) {
         self.menu
             .call::<_, _, ()>("Event", &(id, "clicked", Value::from(0i32), 0u32))
             .unwrap();
@@ -370,6 +386,114 @@ fn the_icon_opens_the_window_shows_numbers_and_stops_the_node() {
     assert!(program.ended_within(Duration::from_secs(20)).is_none());
     let ended = program.ended_within(Duration::from_secs(30));
     assert!(ended.unwrap().success());
+}
+
+/// A method call as D-Bus writes it, with `flags` as they are given.
+fn message(serial: u32, flags: u8, to: &str, path: &str, interface: &str, member: &str) -> Vec<u8> {
+    let len = |s: usize| u32::try_from(s).unwrap().to_le_bytes();
+    let mut fields = Vec::new();
+    for (code, kind, value) in [
+        (1u8, b'o', path),
+        (2, b's', interface),
+        (3, b's', member),
+        (6, b's', to),
+    ] {
+        fields.resize(fields.len().next_multiple_of(8), 0);
+        fields.extend([code, 1, kind, 0]);
+        fields.extend(len(value.len()));
+        fields.extend(value.as_bytes());
+        fields.push(0);
+    }
+    let mut message = vec![b'l', 1, flags, 1];
+    message.extend(len(0));
+    message.extend(serial.to_le_bytes());
+    message.extend(len(fields.len()));
+    message.extend(fields);
+    message.resize(message.len().next_multiple_of(8), 0);
+    message
+}
+
+/// Another program of the session, which sends `name` one call with a flag that no version of
+/// D-Bus has: the zbus used here reads nothing more once it got one (RUSTSEC-2026-0724). It is on
+/// the bus until it is dropped.
+fn cut_off(session: &Session, name: &str) -> UnixStream {
+    let mut bus = UnixStream::connect(session.dir.join("bus")).unwrap();
+    bus.set_read_timeout(Some(SOON)).unwrap();
+    let uid = rustix::process::getuid().as_raw().to_string();
+    let uid: String = uid.bytes().map(|b| format!("{b:02x}")).collect();
+    bus.write_all(format!("\0AUTH EXTERNAL {uid}\r\n").as_bytes())
+        .unwrap();
+    let mut ok = [0u8; 3];
+    bus.read_exact(&mut ok).unwrap();
+    assert_eq!(&ok, b"OK ");
+    bus.write_all(b"BEGIN\r\n").unwrap();
+    let daemon = "org.freedesktop.DBus";
+    bus.write_all(&message(
+        1,
+        0,
+        daemon,
+        "/org/freedesktop/DBus",
+        daemon,
+        "Hello",
+    ))
+    .unwrap();
+    let peer = "org.freedesktop.DBus.Peer";
+    bus.write_all(&message(2, 8, name, "/StatusNotifierItem", peer, "Ping"))
+        .unwrap();
+    bus
+}
+
+#[test]
+#[ignore = "needs dbus-daemon"]
+fn the_icon_stops_no_other_node_than_the_one_its_menu_showed() {
+    let session = Session::new("other");
+    let desktop = Desktop::on(&session);
+    let fake = Arc::new(Mutex::new(Fake::new()));
+    session.node(&fake);
+    let _program = session.icon();
+    let icon = desktop.icon(SOON).expect("the icon is shown");
+    let asked = |method: &str| {
+        let fake = fake.lock().unwrap();
+        fake.methods().iter().filter(|m| **m == method).count()
+    };
+    let now = "Stop seeding, downloading and publishing now";
+    let stop = icon.opened_at(now);
+    // With the menu open, another node starts at the same socket.
+    *fake.lock().unwrap() = Fake::new();
+    icon.press(stop);
+    // The click was dealt with once the icon has asked that one for its numbers.
+    assert!(until(SOON, || asked("status") > 0));
+    assert_eq!(asked("shutdown"), 0);
+    // Shown its numbers, the next click is meant for it.
+    icon.click(now);
+    assert!(until(SOON, || asked("shutdown") == 1));
+}
+
+/// An icon that another program cut off from the bus does not stay there, dead: it goes, and the
+/// next one is let in.
+#[test]
+#[ignore = "needs dbus-daemon"]
+fn an_icon_cut_off_from_the_bus_ends() {
+    let session = Session::new("cut-off");
+    session.node(&Arc::new(Mutex::new(Fake::new())));
+    let desktop = Desktop::on(&session);
+    for own_name in [false, true] {
+        let mut program = session.icon_saying(Stdio::piped());
+        let icon = desktop.icon(SOON).expect("the icon is shown");
+        assert_eq!(icon.words()[0], "Open");
+        assert!(program.ended_within(Duration::from_secs(12)).is_none());
+        let name = match own_name {
+            true => "pro.sovtech.NutflixTray",
+            false => icon.item.destination().as_str(),
+        };
+        let _other = cut_off(&session, name);
+        let ended = program.ended_within(Duration::from_secs(25));
+        assert!(ended.expect("it ends").success());
+        let mut said = String::new();
+        let mut complaints = program.0.stderr.take().unwrap();
+        complaints.read_to_string(&mut said).unwrap();
+        assert_eq!(said, "");
+    }
 }
 
 /// Nothing keeps it running once the session's bus, or the desktop's tray, is gone for good.

@@ -16,7 +16,8 @@ trap 'rm -rf "$work"' EXIT
 umask 022
 
 cargo build --locked --manifest-path "$crates/Cargo.toml" -p nutflixd -p nfx-media --bins
-bin=${CARGO_TARGET_DIR:-$crates/target}/debug
+# Whole, wherever it was built: the test runs in a directory of its own.
+bin=$(cd "${CARGO_TARGET_DIR:-$crates/target}/debug" && pwd)
 ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc2=size=640x360:rate=30 \
   -f lavfi -i sine=frequency=440:sample_rate=48000 -t 6 -c:v libx264 -preset ultrafast \
   -pix_fmt yuv420p -c:a aac "$work/clip.mp4"

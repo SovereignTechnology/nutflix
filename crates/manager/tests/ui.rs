@@ -9,7 +9,7 @@ use nutflix_manager::app::{App, Confirm, Tab, Target};
 use nutflix_manager::fake::Fake;
 use nutflix_manager::harden::Hardened;
 use nutflix_manager::proto::{
-    self, Call, ErrorCode, Found, Hello, List, Lookup, LookupOk, Publish, Reason, Remove,
+    self, Call, ErrorCode, Found, Hello, HelloOk, List, Lookup, LookupOk, Publish, Reason, Remove,
     SettingsPatch, SettingsSet, State, StatusOk, Video, VideoRef,
 };
 use nutflix_manager::state::short_npub;
@@ -517,7 +517,7 @@ fn the_own_node_form_checks_relays_and_refuses_a_secret_key() {
     h.run();
     h.get_by_label("give at least one relay");
 
-    let nsec = format!("nsec1{}", "z".repeat(58));
+    let nsec = format!("nsec1{}", "q".repeat(58));
     h.state_mut().start.relays = nsec.clone();
     h.run();
     h.get_by_label("Start my node").click();
@@ -1065,7 +1065,7 @@ fn a_form_that_is_not_right_is_not_asked_about() {
     h.get_by_label_contains("Not sent: give the package's folder by its whole path");
     assert!(h.query_by_label("Publish this video?").is_none());
     // A secret key goes out of the field it was typed into, and no word of it is said.
-    let nsec = format!("nsec1{}", "z".repeat(58));
+    let nsec = format!("nsec1{}", "q".repeat(58));
     h.state_mut().publish.package = "/srv/bunny.pkg".into();
     h.state_mut().publish.description = nsec.clone();
     h.run();
@@ -1491,16 +1491,12 @@ fn what_was_meant_for_one_node_never_goes_to_another() {
     h.get_by_label("Videos of");
     h.state_mut().take_sent();
     h.state_mut().queue.push_back("38504:one more".into());
-    // Another one, at the same socket, after one that does not say which it is.
-    let mut keyless = same.clone();
-    keyless.node = None;
+    // Another one, at the same socket.
     let mut other = same;
     other.node = Some("0f".repeat(32));
-    for hello in [keyless, other] {
-        let app = h.state_mut();
-        app.state.reduce(Msg::Down("gone".into()));
-        app.state.reduce(Msg::Up(hello));
-    }
+    let app = h.state_mut();
+    app.state.reduce(Msg::Down("gone".into()));
+    app.state.reduce(Msg::Up(other));
     h.run();
     let app = h.state_mut();
     assert_eq!(app.take_sent(), []);
@@ -1511,6 +1507,42 @@ fn what_was_meant_for_one_node_never_goes_to_another() {
     h.get_by_label(
         "Another node answers here now: 1 video still to be added to the one before it will not be asked for",
     );
+}
+
+#[test]
+fn the_question_whether_to_stop_one_node_never_stops_another() {
+    let key = |byte: &str| Some(byte.repeat(32));
+    // A node that gives no key may be any, each time one answers.
+    for (asked, next, stands) in [
+        (key("0f"), key("0f"), true),
+        (key("0f"), key("ab"), false),
+        (key("0f"), None, false),
+        (None, key("0f"), false),
+        (None, None, false),
+    ] {
+        let case = format!("{asked:?} then {next:?}");
+        let (mut app, _) = connected(Fake::new(), Tab::Overview);
+        let up = |app: &mut App, node: &Option<String>| {
+            let mut hello = app.state.hello.clone().unwrap();
+            hello.node.clone_from(node);
+            app.state.reduce(Msg::Down("gone".into()));
+            app.state.reduce(Msg::Up(hello));
+        };
+        up(&mut app, &asked);
+        let mut h = harness(app);
+        h.run();
+        click(&mut h, "Stop node…");
+        h.get_by_label("Stop the node?");
+        up(h.state_mut(), &next);
+        h.run();
+        let open = h.query_by_label("Stop the node?").is_some();
+        assert_eq!((open, h.state().confirm_stop), (stands, stands), "{case}");
+        if stands {
+            click(&mut h, "Stop node");
+        }
+        let sent = h.state_mut().take_sent();
+        assert_eq!(sent.contains(&Call::Shutdown), stands, "{case}: {sent:?}");
+    }
 }
 
 #[test]
@@ -1551,6 +1583,35 @@ fn how_a_publish_stands_is_said_as_far_as_the_window_knows() {
     h.run();
     h.get_by_label_contains("The node was told to stop");
     h.get_by_label("Publishing “A title”…");
+}
+
+#[test]
+fn a_publish_left_at_another_node_does_not_hold_the_form() {
+    let (mut h, mut fake, _) = ready_to_publish();
+    click(&mut h, "Publish…");
+    click(&mut h, "Publish");
+    let sent = h.state_mut().take_sent().remove(0);
+    let one = h.state().state.hello.clone().unwrap();
+    let other = HelloOk {
+        node: Some("ab".repeat(32)),
+        ..one.clone()
+    };
+    h.state_mut().state.reduce(Msg::Up(other));
+    h.run();
+    h.get_by_label_contains("than the one that was to publish “A title”.");
+    h.get_by_label_contains("This window asks how it went once that one answers here again.");
+    assert!(h.query_by_label("Publishing “A title”…").is_none());
+    // The form is this node's now, with its keys.
+    assert_eq!(serve(&mut h, &mut fake), Call::Keys);
+    click(&mut h, "Publish…");
+    h.get_by_label("Publish this video?");
+    click(&mut h, "Cancel");
+    // The first again: how it went, and what the form holds since is left alone.
+    h.state_mut().state.reduce(Msg::Up(one));
+    feed(h.state_mut(), &mut fake, sent);
+    h.run();
+    h.get_by_label("Published “published”: 1 relay took it.");
+    assert_eq!(h.state().publish.title, "A title");
 }
 
 #[test]

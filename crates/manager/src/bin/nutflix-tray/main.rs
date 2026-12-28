@@ -20,7 +20,8 @@ use nutflix_manager::node::{self, Launched};
 use nutflix_manager::proto::{Call, StatusOk, cap};
 use nutflix_manager::socket::Client;
 use nutflix_manager::{harden, tray};
-use zbus::blocking::{Connection, MessageIterator};
+use zbus::blocking::fdo::DBusProxy;
+use zbus::blocking::{Connection, MessageIterator, connection};
 use zbus::fdo::RequestNameFlags;
 
 const USAGE: &str = "\
@@ -40,6 +41,8 @@ const LOOK: Duration = Duration::from_secs(5);
 const GONE: Duration = Duration::from_secs(30);
 /// How long an open menu waits for the node.
 const ANSWER: Duration = Duration::from_millis(500);
+/// How long the bus, or this program's own icon over it, may take to answer.
+const PING: Duration = Duration::from_secs(10);
 
 fn main() -> ExitCode {
     harden::early();
@@ -62,17 +65,18 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<(), String> {
-    let bus = Connection::session().map_err(|e| format!("no session bus: {e}"))?;
+    let bus = connection::Builder::session()
+        .and_then(|b| b.method_timeout(PING).build())
+        .map_err(|e| format!("no session bus: {e}"))?;
     match bus.request_name_with_flags(NAME, RequestNameFlags::DoNotQueue.into()) {
         Ok(_) => {}
         Err(zbus::Error::NameTaken) => return Ok(()),
         Err(e) => return Err(format!("the session bus: {e}")),
     }
     // The bus goes with the session: without it there is no icon left to show.
+    let session = MessageIterator::from(&bus);
     std::thread::spawn(move || {
-        MessageIterator::from(bus)
-            .take_while(Result::is_ok)
-            .for_each(drop);
+        session.take_while(Result::is_ok).for_each(drop);
         std::process::exit(0);
     });
 
@@ -102,11 +106,36 @@ fn run() -> Result<(), String> {
         if node_seen.elapsed() >= GONE
             || tray.since().is_some_and(|went| went.elapsed() >= GONE)
             || icon.as_ref().is_some_and(Handle::is_closed)
+            || (icon.is_some() && !icon_answers(&bus))
         {
-            return Ok(());
+            break;
         }
         std::thread::sleep(LOOK);
     }
+    // It ends with the program: let go of before that, one that was cut off panics on its thread.
+    std::mem::forget(icon);
+    Ok(())
+}
+
+/// Whether this program's icon still answers on the bus. One message of another program can end the
+/// icon's connection there (RUSTSEC-2026-0724, `deny.toml`). It would then be shown and do nothing
+/// for as long as the node runs, and keep the next one out.
+fn icon_answers(bus: &Connection) -> bool {
+    let ours = format!("org.kde.StatusNotifierItem-{}-", std::process::id());
+    let names = DBusProxy::new(bus).and_then(|b| Ok(b.list_names()?));
+    names.is_ok_and(|names| {
+        names.iter().filter(|n| n.starts_with(&ours)).any(|icon| {
+            let peer = Some("org.freedesktop.DBus.Peer");
+            bus.call_method(
+                Some(icon.as_str()),
+                "/StatusNotifierItem",
+                peer,
+                "Ping",
+                &(),
+            )
+            .is_ok()
+        })
+    })
 }
 
 /// When the desktop's tray went, while it is gone. The icon hears of it at once, so a tray that
@@ -139,7 +168,9 @@ enum Node {
     Up {
         socket: PathBuf,
         status: StatusOk,
-        may_stop: bool,
+        /// The node's key, if it may be stopped from here: by the time that is clicked,
+        /// another may answer.
+        stoppable: Option<String>,
     },
     /// It is there, but no answer came in time.
     Silent,
@@ -153,14 +184,15 @@ impl Node {
         };
         let asked = Client::connect_as(&socket, &client(), ANSWER).and_then(|mut c| {
             let status = c.call_as(&Call::Status)?;
-            let may_stop = c.hello().caps.iter().any(|c| c == cap::SHUTDOWN);
-            Ok((status, may_stop))
+            let hello = c.hello();
+            let stoppable = hello.node.clone().filter(|_| hello.has(cap::SHUTDOWN));
+            Ok((status, stoppable))
         });
         match asked {
-            Ok((status, may_stop)) => Self::Up {
+            Ok((status, stoppable)) => Self::Up {
                 socket,
                 status,
-                may_stop,
+                stoppable,
             },
             Err(_) => Self::Silent,
         }
@@ -224,10 +256,11 @@ impl Icon {
     fn stop(&mut self) {
         if let Node::Up {
             socket,
-            may_stop: true,
+            stoppable: Some(key),
             ..
         } = &self.node
             && let Ok(mut c) = Client::connect_as(socket, &client(), ANSWER)
+            && c.hello().node.as_ref() == Some(key)
         {
             let _ = c.call(&Call::Shutdown);
         }
@@ -278,7 +311,7 @@ impl ksni::Tray for Icon {
             (false, false) => "Open",
             (false, true) => "Open (the last try failed)",
         };
-        let may_stop = matches!(self.node, Node::Up { may_stop: true, .. });
+        let may_stop = matches!(&self.node, Node::Up { stoppable, .. } if stoppable.is_some());
         vec![
             StandardItem {
                 label: open.into(),
@@ -339,7 +372,7 @@ mod tests {
         Node::Up {
             socket: PathBuf::from("/run/control.sock"),
             status,
-            may_stop,
+            stoppable: may_stop.then(|| "ab".repeat(32)),
         }
     }
 

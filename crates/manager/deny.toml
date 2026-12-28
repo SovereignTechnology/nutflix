@@ -25,6 +25,14 @@ ignore = [
     { id = "RUSTSEC-2026-0370", reason = "zvariant via zbus, a11y and tray features only; unmaintained notice; revisit by 2027-01-31" },
     { id = "RUSTSEC-2026-0371", reason = "zbus_names via zbus, a11y and tray features only; unmaintained notice; revisit by 2027-01-31" },
     { id = "RUSTSEC-2026-0372", reason = "zvariant_derive via zbus, a11y and tray features only; unmaintained notice; revisit by 2027-01-31" },
+    # A vulnerability, in the same two features: another program of the same login session can end
+    # zbus 5's connection with one message. It reads and changes nothing. A screen reader then hears
+    # nothing more from the window until it is started again; `nutflix-tray` notices and ends, and
+    # the next window starts it again. Fixed only in zbus 6.9.0. accesskit_unix 0.24.2, the newest
+    # on 2026-12-27, still needs zbus 5; ksni 0.4.0 (2026-12-24) is on zbus 6, a rewrite on an async
+    # runtime from 2026-10, so the tray moves once that has settled. The default build has no zbus.
+    # Remove when both are on zbus 6; revisit by 2027-01-31.
+    { id = "RUSTSEC-2026-0724", reason = "zbus 5, a11y and tray features only; a program of the same session can cut off the screen reader support or end the icon; no accesskit release with the fixed zbus 6.9 yet, ksni's is days old; revisit by 2027-01-31" },
 ]
 
 [licenses]

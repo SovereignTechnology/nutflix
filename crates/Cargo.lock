@@ -2955,7 +2955,7 @@ dependencies = [
 
 [[package]]
 name = "nfx-media"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "hex",
  "nfx-proto",
@@ -2965,7 +2965,7 @@ dependencies = [
 
 [[package]]
 name = "nfx-node"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "async-wsocket",
  "base64 0.23.1",
@@ -3279,7 +3279,7 @@ dependencies = [
 
 [[package]]
 name = "nutflixd"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
