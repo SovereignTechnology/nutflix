@@ -64,7 +64,20 @@ confined() { grep -qs 'landlock_restrict_self(.*= 0$' "$work/$1.calls" && grep -
 again() { awk 'NR == 1 { me = $1 } $1 == me && /execve(\(| resumed>).*= 0$/ { n++ } END { exit !(n > 1) }' "$work/$1.calls"; }
 # More than the few colours of an empty screen.
 drawn() { [ "$(import -display :77 -window root png:- 2>/dev/null | identify -format %k - 2>/dev/null || echo 0)" -gt 20 ]; }
-committed() { grep -q 'wl_surface.*\.commit()' "$work/$1.said"; }
+# The window's own surface was given a picture, and shown with it. It is shown once before it has
+# one, only to ask for its size.
+pictured() {
+    awk '
+        match($0, /get_xdg_surface\([^,]*, wl_surface[@#][0-9]+\)/) {
+            window = substr($0, RSTART, RLENGTH - 1)
+            sub(/.*, /, "", window)
+        }
+        window == "" { next }
+        index($0, window ".attach(") { picture = !index($0, window ".attach(nil") }
+        picture && index($0, window ".commit()") { shown = 1; exit }
+        END { exit !shown }
+    ' "$work/$1.said"
+}
 shot() { [ -z "${WINDOW_SHOTS:-}" ] || import -display :77 -window root "$WINDOW_SHOTS/$1.png"; }
 
 # What the calls written down say, from the last start of the program on. One that another
@@ -156,7 +169,7 @@ try_wayland() {
     export WAYLAND_DISPLAY=wayland-77 WAYLAND_DEBUG=client
     window wayland --demo
     until_true 60 "wayland: never confined" confined wayland
-    until_true 60 "wayland: nothing drawn" committed wayland
+    until_true 60 "wayland: nothing drawn" pictured wayland
     sleep 2
     kill -0 "$window" 2>/dev/null || fail "wayland: it ended by itself"
     right_order wayland "$socket"

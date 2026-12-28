@@ -723,7 +723,7 @@ fn a_window_starts_a_node_or_shows_one_and_never_both() {
     };
     let mut h = harness(App::detached(Target::Own(dir.clone()), inside));
     h.get_by_label("connecting");
-    let how = "Close this window and open it again to start your node, or to reach it if it has started since.";
+    let how = "To start your node, close this window and open it again.";
     assert!(h.query_by_label(how).is_none(), "nothing is known yet");
     h.state_mut().state.reduce(Msg::Down("gone".into()));
     h.run();
