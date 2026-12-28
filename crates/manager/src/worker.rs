@@ -14,6 +14,7 @@
 //!
 //! Another node may answer the next time it connects. A change goes only to the node the
 //! window showed when it was asked for: to any other it is not sent, and the window is told.
+//! So does a `lookup`: the node's relays see which creator is asked about.
 //! A node that does not say which it is counts as another at each connection.
 
 use std::cell::RefCell;
@@ -72,8 +73,8 @@ pub type Connect = Box<dyn FnMut() -> Result<Box<dyn Link>, Error> + Send>;
 /// From the window to the worker.
 #[derive(Debug)]
 pub enum Cmd {
-    /// Send this request; a change only to this node, the one the window showed when it was
-    /// asked for.
+    /// Send this request; a change or a `lookup` only to this node, the one the window showed
+    /// when it was asked for.
     Do { call: Call, node: Which },
     /// Ask for the library now, not at the next tick.
     Refresh,
@@ -186,8 +187,8 @@ impl Worker {
     }
 
     /// Send `call` to the node the window shows. Should another answer by the time it goes
-    /// out, or one that may be another ([`Which`]), a change is not sent to that one: its
-    /// answer is a [`Refusal`] that says so.
+    /// out, or one that may be another ([`Which`]), a change or a `lookup` is not sent to that
+    /// one: its answer is a [`Refusal`] that says so.
     pub fn send(&self, call: Call) {
         let node = self.node.borrow().clone();
         let _ = self.tx.send(Cmd::Do { call, node });
@@ -460,9 +461,11 @@ fn run(
                         next_settings = Some(Instant::now());
                         settings_wait = SETTINGS_RETRY;
                     }
-                    // Asked for while another node was shown: this one was never meant. What
-                    // only reads is told of the node that answers, whichever that is.
-                    if changes && !node.is(&here) {
+                    // Asked for while another node was shown: this one was never meant, nor
+                    // are its relays to see who is looked up. What else only reads is told of
+                    // the node that answers, whichever that is.
+                    let bound = changes || matches!(call, Call::Lookup(_));
+                    if bound && !node.is(&here) {
                         let text = if node.key.is_none() && here.key.is_none() {
                             "the node that answers here now does not say whether it is the same one, so it was not sent"
                         } else {
@@ -814,7 +817,7 @@ mod tests {
 
     use super::*;
     use crate::fake::Fake;
-    use crate::proto::{ListOk, PublishOk, Remove, VideoRef};
+    use crate::proto::{ListOk, Lookup, PublishOk, Remove, VideoRef};
 
     /// The worker's messages as a test reads them: in order, none lost. What came after the
     /// one waited for stays for the next wait.
@@ -2162,6 +2165,11 @@ mod tests {
                 delete_files: true,
             }),
             Call::KeyCreate,
+            Call::Lookup(Lookup {
+                npub: npub.clone(),
+                namespace: "nfx:testnet:1".into(),
+                cursor: None,
+            }),
             Call::Publish(Publish {
                 attempt: "6".repeat(crate::proto::ATTEMPT_HEX),
                 ..publish_under(&npub)
@@ -2209,8 +2217,8 @@ mod tests {
         for call in &changes {
             assert_eq!(asked(&other, call.method()), 0, "{}", call.method());
         }
-        // What only reads is asked of the one that answers, and so is a change asked for once
-        // the window shows that one.
+        // What else only reads is asked of the one that answers, and so is a change asked for
+        // once the window shows that one.
         worker.send(Call::Keys);
         worker.send(Call::Pause(v()));
         inbox.wait_for(|m| {
