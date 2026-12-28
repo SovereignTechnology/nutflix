@@ -242,6 +242,9 @@ struct Icon {
     window: Option<Launched>,
     /// Whether the last window it tried to open did not start.
     failed: bool,
+    /// The key of the node that was told to stop and did not say that it does: it may have
+    /// refused, or still be at it.
+    unconfirmed: Option<String>,
 }
 
 impl Icon {
@@ -252,6 +255,15 @@ impl Icon {
             window_open: window_is_open(None),
             window: None,
             failed: false,
+            unconfirmed: None,
+        }
+    }
+
+    /// Ask the node for its numbers anew. One that is gone needs no other try to stop it.
+    fn look(&mut self) {
+        self.node = Node::ask();
+        if self.node == Node::Gone {
+            self.unconfirmed = None;
         }
     }
 
@@ -273,12 +285,13 @@ impl Icon {
             stoppable: Some(key),
             ..
         } = &self.node
-            && let Ok(mut c) = Client::connect_as(socket, &client(), ANSWER)
-            && c.hello().node.as_ref() == Some(key)
         {
-            let _ = c.call(&Call::Shutdown);
+            let stops = Client::connect_as(socket, &client(), ANSWER).is_ok_and(|mut c| {
+                c.hello().node.as_ref() == Some(key) && c.call(&Call::Shutdown).is_ok()
+            });
+            self.unconfirmed = (!stops).then(|| key.clone());
         }
-        self.node = Node::ask();
+        self.look();
     }
 }
 
@@ -313,7 +326,7 @@ impl ksni::Tray for Icon {
     }
 
     fn menu_about_to_show(&mut self) {
-        self.node = Node::ask();
+        self.look();
         self.window_open = window_is_open(self.window.as_ref());
     }
 
@@ -325,7 +338,16 @@ impl ksni::Tray for Icon {
             (false, false) => "Open",
             (false, true) => "Open (the last try failed)",
         };
-        let may_stop = matches!(&self.node, Node::Up { stoppable, .. } if stoppable.is_some());
+        let stoppable = match &self.node {
+            Node::Up { stoppable, .. } => stoppable.as_ref(),
+            Node::Silent(_) | Node::Gone => None,
+        };
+        let stop = match stoppable {
+            Some(key) if self.unconfirmed.as_ref() == Some(key) => {
+                "Stop node (the last try was not confirmed)"
+            }
+            _ => "Stop node",
+        };
         vec![
             StandardItem {
                 label: open.into(),
@@ -345,8 +367,8 @@ impl ksni::Tray for Icon {
             // publish it is at is cut off. The desktop draws them and says which was clicked;
             // a program that could say so in its place can stop the node without the icon.
             SubMenu {
-                label: "Stop node".into(),
-                visible: may_stop,
+                label: stop.into(),
+                visible: stoppable.is_some(),
                 submenu: vec![
                     StandardItem {
                         label: "Stop seeding, downloading and publishing now".into(),
@@ -418,6 +440,7 @@ mod tests {
             window_open: false,
             window: None,
             failed: false,
+            unconfirmed: None,
         };
         let entry = |label: &str, on: bool, there: bool| (label.to_owned(), on, there);
         assert_eq!(
@@ -429,6 +452,15 @@ mod tests {
                 entry("Stop node", true, true),
             ]
         );
+        // One that did not confirm that it stops, and another that was not told to.
+        for (told, label) in [
+            ("ab", "Stop node (the last try was not confirmed)"),
+            ("cd", "Stop node"),
+        ] {
+            icon.unconfirmed = Some(told.repeat(32));
+            assert_eq!(entries(&icon)[3], entry(label, true, true));
+        }
+        icon.unconfirmed = None;
         // A node its operator runs is not this icon's to stop, and a window that is open is
         // not opened twice.
         let failed = StatusOk {

@@ -109,7 +109,7 @@ service node. Closing the window ends the window; the icon stays:
   is: your own while it runs, else the service node (an open window stays with the one it was
   opened for);
 - **Stop node** takes a second click, and is there only for a node that allows it (your own
-  does).
+  does). It says so when the node did not confirm the last try.
 
 It asks the node when it appears and when its menu is opened, and not in between. It ends when
 the node has been gone for 30 s, and at once on a desktop that shows no tray icons: GNOME does

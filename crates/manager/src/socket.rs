@@ -148,7 +148,11 @@ impl Client {
         by: Option<Instant>,
     ) -> Result<Self, Error> {
         check_place(path)?;
-        let stream = dial(path, reply).map_err(not_reached)?;
+        let wait = by.map_or(reply, |by| by.saturating_duration_since(Instant::now()));
+        if wait.is_zero() {
+            return Err(Error::Unanswered);
+        }
+        let stream = dial(path, wait).map_err(not_reached)?;
         let peer = sockopt::socket_peercred(&stream).map_err(std::io::Error::from)?;
         if peer.uid != rustix::process::geteuid() {
             return Err(Error::Peer);
@@ -295,10 +299,11 @@ fn dial(path: &Path, wait: Duration) -> std::io::Result<UnixStream> {
 
 /// Whether a node listens on `socket`, and did not leave the file behind as it died. A datagram
 /// socket cannot be connected to it, so the kernel answers this and the node notices nothing.
+/// A socket that this user may not write to counts as one: connecting to it then says why.
 pub fn listens(socket: &Path) -> bool {
-    UnixDatagram::unbound()
-        .and_then(|probe| probe.connect(socket))
-        .is_err_and(|e| e.raw_os_error() == Some(Errno::PROTOTYPE.raw_os_error()))
+    let connected = UnixDatagram::unbound().and_then(|probe| probe.connect(socket));
+    let why = connected.err().and_then(|e| Errno::from_io_error(&e));
+    matches!(why, Some(Errno::PROTOTYPE | Errno::ACCESS))
 }
 
 /// Fill `buf` from `stream` by `deadline`, each read waiting no longer than what is left.
@@ -363,6 +368,10 @@ pub fn check_place(path: &Path) -> Result<(), Error> {
     }
     if s.uid() != me {
         return Err(refuse("the socket belongs to another user"));
+    }
+    // Told from what this program's sandbox forbids ([`not_reached`]).
+    if s.mode() & 0o200 == 0 {
+        return Err(refuse("this user may not write to the socket"));
     }
     Ok(())
 }
@@ -525,6 +534,10 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(e.contains("symlink is refused"), "{e}");
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let e = Client::connect(&path).err().unwrap().to_string();
+        assert!(e.contains("may not write to the socket"), "{e}");
 
         let file = dir.join("not-a-socket");
         std::fs::write(&file, b"").unwrap();
@@ -694,12 +707,23 @@ mod tests {
         rustix::net::listen(&full, 0).unwrap();
         // The one connection it has room for.
         let _first = UnixStream::connect(&path).unwrap();
+        // What is left counts, not the wait each reply has, and nothing left is not no limit.
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || tx.send(asked_at_once(&path)));
-        let (_, status) = rx
-            .recv_timeout(Duration::from_secs(10))
-            .expect("it waits on");
-        assert!(status.is_err());
+        std::thread::spawn(move || {
+            for left in [400, 0].map(Duration::from_millis) {
+                let began = Instant::now();
+                let by = Some(began + left);
+                let reached = Client::reach(&path, "test", REPLY, REPLY, by);
+                let _ = tx.send((began.elapsed(), reached.is_ok()));
+            }
+        });
+        for _ in 0..2 {
+            let (took, reached) = rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("it waits on");
+            assert!(!reached);
+            assert!(took < Duration::from_millis(1500), "{took:?}");
+        }
     }
 
     /// It tells a node that listens from the socket file of one that died, and the node hears
