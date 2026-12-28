@@ -43,27 +43,39 @@ impl Target {
         }
     }
 
-    /// The node to show when none is named: the own node if its socket is there, else the
+    /// The node to show when none is named: the own node if it is running, else the
     /// service node if its socket is in `runtime` (`$XDG_RUNTIME_DIR`), else the own node,
     /// to start. `app` is the own node's directory ([`node::app_path`]); it is made and
     /// checked only once the own node is the one picked, so a state directory that cannot be
     /// made never hides the service node.
     pub fn pick(app: Result<PathBuf, String>, runtime: Option<&Path>) -> Result<Self, String> {
-        if let Ok(app) = &app
-            && node::socket(app).exists()
-        {
-            node::prepare(app)?;
-            return Ok(Self::Own(app.clone()));
-        }
-        if let Some(run) = runtime.filter(|p| p.is_absolute()) {
-            let service = run.join("nutflixd").join("control.sock");
-            if service.exists() {
-                return Ok(Self::Service(service));
-            }
+        if let Some(service @ Self::Service(_)) = Self::up(app.as_deref().ok(), runtime) {
+            return Ok(service);
         }
         let app = app?;
         node::prepare(&app)?;
         Ok(Self::Own(app))
+    }
+
+    /// The node to show when none is named, if there is one: the own node (`app` is its
+    /// directory) if it listens, since one that was killed leaves its socket's file behind, else
+    /// the service node if its socket is there.
+    pub fn up(app: Option<&Path>, runtime: Option<&Path>) -> Option<Self> {
+        if let Some(app) = app.filter(|app| socket::listens(&node::socket(app))) {
+            return Some(Self::Own(app.to_owned()));
+        }
+        let run = runtime.filter(|p| p.is_absolute())?;
+        let service = run.join("nutflixd").join("control.sock");
+        service.exists().then_some(Self::Service(service))
+    }
+
+    /// Its control socket; the node in memory has none.
+    pub fn socket(&self) -> Option<PathBuf> {
+        match self {
+            Self::Socket(p) | Self::Service(p) => Some(p.clone()),
+            Self::Own(app) => Some(node::socket(app)),
+            Self::Demo => None,
+        }
     }
 
     /// Whether its command line may name videos (`--seed`, `--fetch`, `--pull`), which its
@@ -542,16 +554,59 @@ mod tests {
         );
         let mode = std::fs::metadata(&app).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o700);
-        // Its socket there: the own node, before the service node.
-        let _service = UnixListener::bind(run.join("nutflixd").join("control.sock")).unwrap();
+        // It runs: the own node, before the service node.
+        let service = run.join("nutflixd").join("control.sock");
+        let _service = UnixListener::bind(&service).unwrap();
         node::private_dir(&app.join("run")).unwrap();
-        let _own = UnixListener::bind(node::socket(&app)).unwrap();
+        let own = UnixListener::bind(node::socket(&app)).unwrap();
         assert_eq!(
             Target::pick(Ok(app.clone()), Some(run.as_path())),
             Ok(Target::Own(app.clone()))
         );
         // And a directory others can reach is still refused.
         std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(Target::pick(Ok(app), Some(run.as_path())).is_err());
+        assert!(Target::pick(Ok(app.clone()), Some(run.as_path())).is_err());
+        // Killed, it leaves its socket's file behind, which does not hide the service node.
+        drop(own);
+        // A test beside this one that starts a program gives it a copy of the socket until that
+        // program runs.
+        for _ in 0..1000 {
+            if !socket::listens(&node::socket(&app)) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(node::socket(&app).exists());
+        assert_eq!(
+            Target::pick(Ok(app), Some(run.as_path())),
+            Ok(Target::Service(service))
+        );
+    }
+
+    /// It is there, and its window then says why it is not reached.
+    #[test]
+    fn an_own_node_that_may_not_be_written_to_is_not_passed_over() {
+        use rustix::thread::{CapabilitySet, capabilities, set_capabilities};
+        let d = scratch("pick-shut");
+        let app = d.join("state").join("nutflix-manager");
+        let run = d.join("run");
+        std::fs::create_dir_all(run.join("nutflixd")).unwrap();
+        let _service = UnixListener::bind(run.join("nutflixd").join("control.sock")).unwrap();
+        node::prepare(&app).unwrap();
+        node::private_dir(&app.join("run")).unwrap();
+        let _own = UnixListener::bind(node::socket(&app)).unwrap();
+        let read_only = std::fs::Permissions::from_mode(0o400);
+        std::fs::set_permissions(node::socket(&app), read_only).unwrap();
+        let picked = std::thread::scope(|s| {
+            let pick = s.spawn(|| {
+                // Where the tests run as root, no file's mode holds until this is given up.
+                let mut mine = capabilities(None).unwrap();
+                mine.effective.remove(CapabilitySet::DAC_OVERRIDE);
+                set_capabilities(None, mine).unwrap();
+                Target::pick(Ok(app.clone()), Some(run.as_path()))
+            });
+            pick.join().unwrap()
+        });
+        assert_eq!(picked, Ok(Target::Own(app)));
     }
 }

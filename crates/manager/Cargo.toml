@@ -18,6 +18,9 @@ eframe = { version = "=0.37.0", default-features = false, features = ["glow", "w
 rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "net", "process", "rand", "thread"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0.151"
+# For `nutflix-tray` alone (feature `tray`): the icon over D-Bus, with no async runtime of its own.
+ksni = { version = "=0.3.9", default-features = false, features = ["async-io", "blocking"], optional = true }
+zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"], optional = true }
 
 [dev-dependencies]
 egui_kittest = { version = "=0.37.0", default-features = false }
@@ -25,6 +28,18 @@ egui_kittest = { version = "=0.37.0", default-features = false }
 [features]
 # Screen readers: AccessKit, its D-Bus connection and the crates that come with it.
 a11y = ["eframe/accesskit"]
+# The tray icon's program, the only one here that speaks D-Bus. The window is the same with it.
+tray = ["dep:ksni", "dep:zbus"]
+
+[[bin]]
+name = "nutflix-tray"
+path = "src/bin/nutflix-tray/main.rs"
+required-features = ["tray"]
+
+[[test]]
+name = "tray"
+path = "tests/tray.rs"
+required-features = ["tray"]
 
 [lints.rust]
 unsafe_code = "forbid"

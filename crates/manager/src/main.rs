@@ -5,7 +5,7 @@ use std::process::ExitCode;
 
 use eframe::egui;
 use nutflix_manager::app::{App, Target};
-use nutflix_manager::{harden, node};
+use nutflix_manager::{harden, node, tray};
 
 const USAGE: &str = "\
 usage: nutflix-manager [--socket PATH | --demo]
@@ -31,6 +31,14 @@ fn main() -> ExitCode {
             eprintln!("nutflix-manager: {e}\n\n{USAGE}");
             return ExitCode::from(2);
         }
+    };
+    // The icon opens a window with no option, so only such a one starts it and counts for it.
+    let _open = match &target {
+        Target::Own(_) | Target::Service(_) => {
+            tray::start_icon();
+            runtime().and_then(|run| tray::window_opens(&run))
+        }
+        Target::Socket(_) | Target::Demo => None,
     };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -83,6 +91,9 @@ fn target(args: Vec<std::ffi::OsString>) -> Result<Option<Target>, String> {
     if let Some(t) = chosen {
         return Ok(Some(t));
     }
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
-    Target::pick(node::app_path(), runtime.as_deref()).map(Some)
+    Target::pick(node::app_path(), runtime().as_deref()).map(Some)
+}
+
+fn runtime() -> Option<PathBuf> {
+    std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)
 }
