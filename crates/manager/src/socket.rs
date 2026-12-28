@@ -46,8 +46,8 @@ pub const PUBLISH_REPLY: Duration = Duration::from_secs(3);
 pub const FRAME: Duration = Duration::from_secs(proto::FRAME_SECS);
 
 /// What to do about a socket this program may not reach.
-const ANEW: &str = "this window may not reach the socket there is now: the node has started again \
-since. Close the window and open it again";
+const ANEW: &str = "this window may not reach the socket there is now, which was made after the \
+window opened. Close the window and open it again";
 
 /// Why a request got no answer.
 #[derive(Debug)]

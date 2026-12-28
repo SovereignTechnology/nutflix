@@ -135,10 +135,12 @@ The Overview says what the kernel here leaves open. What follows from it:
   starts a program, and it reads nothing from any node or network. Once your node is up the
   window closes and opens again, inside.
 - **A window that shows a node starts none.** If yours stops, close the window and open it again.
-- **Give the node's socket a directory of its own**, for `ssh -L` too. From kernel 7.1 the window
-  reaches a socket made anew there, after a restart say, only when it found nothing else in that
-  directory (the node's `control.lock` aside) and the directory is still the same one. Otherwise
-  close the window and open it again; the new one cannot ask how a publish of the old one went.
+- **Give the node's socket a directory of its own**, for `ssh -L` too, and make it before you open
+  the window. From kernel 7.1 the window reaches a socket made after it opened, by a node that
+  starts late or again, only when it found nothing else in that directory (the node's
+  `control.lock` aside) and the directory is still the same one. Otherwise close the window and
+  open it again. The new one cannot ask how a publish of the old one went, and does not have the
+  videos the old one still had to ask for.
 - **No window opens when the sandbox fails**: when the kernel has a part of it and refuses it to
   the window. A part the kernel does not have is only missing, and the Overview says so.
 - **It holds less on X11.** Every program on an X11 display can type into the others' windows, a

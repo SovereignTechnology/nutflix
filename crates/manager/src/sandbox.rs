@@ -179,6 +179,13 @@ impl Display {
         })
     }
 
+    /// Whether another window can open once this one is gone: not on a display that was only
+    /// handed over open, since that is good for one.
+    pub fn opens_again(var: impl Fn(&str) -> Option<OsString>) -> bool {
+        let named = |name: &str| (name != "WAYLAND_SOCKET").then(|| var(name)).flatten();
+        Self::from_env(named).is_ok()
+    }
+
     fn socket(&self) -> Option<&Path> {
         match self {
             Self::Wayland(socket) => socket.as_deref(),
@@ -420,6 +427,22 @@ mod tests {
             assert!(why.contains("no network connection"), "{far}: {why}");
         }
         assert!(display(&[]).unwrap_err().contains("no display"));
+    }
+
+    #[test]
+    fn a_display_only_handed_over_is_good_for_one_window() {
+        let again = |vars: &[(&str, &str)]| {
+            Display::opens_again(|name| {
+                let found = vars.iter().find(|(n, _)| *n == name);
+                found.map(|(_, v)| OsString::from(v))
+            })
+        };
+        let handed = ("WAYLAND_SOCKET", "5");
+        assert!(!again(&[handed]));
+        assert!(!again(&[handed, ("WAYLAND_DISPLAY", "wayland-1")]));
+        assert!(again(&[handed, ("WAYLAND_DISPLAY", "/a/b")]));
+        assert!(again(&[handed, ("DISPLAY", ":0")]));
+        assert!(again(&[("DISPLAY", ":0")]));
     }
 
     #[test]
