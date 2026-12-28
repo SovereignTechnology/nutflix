@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use nutflix_manager::fake::Fake;
 use nutflix_manager::proto::{self, Call, Reply, Request, StatusOk};
+use nutflix_manager::socket::{self, Client};
 use nutflix_manager::{node, tray};
 use zbus::blocking::{Connection, Proxy, connection};
 use zbus::zvariant::{OwnedValue, Value};
@@ -519,30 +520,43 @@ fn the_icon_stops_no_other_node_than_the_one_its_menu_showed() {
 #[test]
 #[ignore = "needs dbus-daemon"]
 fn the_icon_says_when_the_node_did_not_confirm_that_it_stops() {
-    let session = Session::new("unconfirmed");
-    let desktop = Desktop::on(&session);
-    let service = session.run_dir().join("nutflixd/control.sock");
-    session.node_at(&service, &Arc::new(Mutex::new(Fake::new())));
-    let _program = session.icon();
-    let icon = desktop.icon(SOON).expect("the icon is shown");
     let (stop, now) = ("Stop node", "Stop seeding, downloading and publishing now");
     let unconfirmed = "Stop node (the last try was not confirmed)";
-    assert_eq!(icon.words()[2], stop);
-    session.deaf.store(true, Ordering::SeqCst);
-    icon.click(now);
-    assert!(until(SOON, || icon.words()[2] == unconfirmed));
-    session.deaf.store(false, Ordering::SeqCst);
-    // It is said of that node alone, and still is once another was told to stop and did.
-    session.node(&Arc::new(Mutex::new(Fake::new())));
-    let own = icon.words();
-    assert!(own[1].starts_with("Your own node: "), "{own:?}");
-    assert_eq!(own[2], stop);
-    icon.click(now);
-    assert!(until(SOON, || icon.words()[1].starts_with("The service node: ")));
-    assert_eq!(icon.words()[2], unconfirmed);
-    // It can be tried again.
-    icon.click(now);
-    assert!(until(SOON, || icon.words()[1] == "The node is not running"));
+    for (name, ends) in [("unconfirmed", false), ("unconfirmed-ends", true)] {
+        let session = Session::new(name);
+        let desktop = Desktop::on(&session);
+        let service = session.run_dir().join("nutflixd/control.sock");
+        let fake = Arc::new(Mutex::new(Fake::new()));
+        session.node_at(&service, &fake);
+        let _program = session.icon();
+        let icon = desktop.icon(SOON).expect("the icon is shown");
+        assert_eq!(icon.words()[2], stop);
+        session.deaf.store(true, Ordering::SeqCst);
+        icon.click(now);
+        assert!(until(SOON, || icon.words()[2] == unconfirmed));
+        session.deaf.store(false, Ordering::SeqCst);
+        // It is said of that node alone, and still is once another was told to stop and did.
+        session.node(&Arc::new(Mutex::new(Fake::new())));
+        let own = icon.words();
+        assert!(own[1].starts_with("Your own node: "), "{own:?}");
+        assert_eq!(own[2], stop);
+        // Unless it ended while the menu was about the other: it is not said of it once it
+        // runs again.
+        if ends {
+            let mut other = Client::connect(&service).unwrap();
+            other.call(&Call::Shutdown).unwrap();
+            assert!(until(SOON, || !socket::listens(&service)));
+            icon.words();
+            std::fs::remove_file(&service).unwrap();
+            session.node_at(&service, &fake);
+        }
+        icon.click(now);
+        assert!(until(SOON, || icon.words()[1].starts_with("The service node: ")));
+        assert_eq!(icon.words()[2], if ends { stop } else { unconfirmed });
+        // It can be tried again.
+        icon.click(now);
+        assert!(until(SOON, || icon.words()[1] == "The node is not running"));
+    }
 }
 
 #[test]
