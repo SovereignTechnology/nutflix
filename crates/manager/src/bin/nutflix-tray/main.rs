@@ -7,7 +7,7 @@
 
 mod icon;
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -255,9 +255,9 @@ struct Icon {
     window: Option<Launched>,
     /// Whether the last window it tried to open did not start.
     failed: bool,
-    /// The keys of the nodes that were told to stop and did not say that they do: each may have
-    /// refused, or still be at it.
-    unconfirmed: BTreeSet<String>,
+    /// The keys of the nodes that were told to stop and did not say that they do, each with its
+    /// socket: it may have refused, or still be at it.
+    unconfirmed: BTreeMap<String, PathBuf>,
     /// The key of the node the menu offered to stop last, and whether the menu has its odd
     /// entry: that one comes or goes with each other node ([`Icon::menu`]).
     offered: Option<String>,
@@ -272,7 +272,7 @@ impl Icon {
             window_open: window_is_open(None),
             window: None,
             failed: false,
-            unconfirmed: BTreeSet::new(),
+            unconfirmed: BTreeMap::new(),
             offered: None,
             odd: false,
         };
@@ -280,18 +280,17 @@ impl Icon {
         icon
     }
 
-    /// Ask the node for its numbers anew.
+    /// Ask the node for its numbers anew. One that is gone needs no other try to stop it, be it
+    /// this one or the other.
     fn look(&mut self) {
+        self.unconfirmed.retain(|_, at| socket::listens(at));
         self.show(Node::ask());
     }
 
-    /// The menu is about `node` from now on. Where none is left, none needs another try to stop
-    /// it.
+    /// The menu is about `node` from now on. The one that was at its socket before is gone.
     fn show(&mut self, node: Node) {
-        if node == Node::Gone {
-            self.unconfirmed.clear();
-        }
-        if let Some((_, key)) = node.to_stop() {
+        if let Some((socket, key)) = node.to_stop() {
+            self.unconfirmed.retain(|k, at| at != socket || k == key);
             let before = self.offered.replace(key.to_owned());
             self.odd ^= before.is_some_and(|before| before != key);
         }
@@ -318,7 +317,7 @@ impl Icon {
         if stops {
             self.unconfirmed.remove(key);
         } else {
-            self.unconfirmed.insert(key.to_owned());
+            self.unconfirmed.insert(key.to_owned(), socket.to_owned());
         }
         self.look();
     }
@@ -372,7 +371,7 @@ impl ksni::Tray for Icon {
         };
         let to_stop = self.node.to_stop();
         let stop = match to_stop {
-            Some((_, key)) if self.unconfirmed.contains(key) => {
+            Some((_, key)) if self.unconfirmed.contains_key(key) => {
                 "Stop node (the last try was not confirmed)"
             }
             _ => "Stop node",
@@ -461,7 +460,7 @@ mod tests {
             window_open: false,
             window: None,
             failed: false,
-            unconfirmed: BTreeSet::new(),
+            unconfirmed: BTreeMap::new(),
             offered: None,
             odd: false,
         }
@@ -503,7 +502,7 @@ mod tests {
             ("ab", "Stop node (the last try was not confirmed)"),
             ("cd", "Stop node"),
         ] {
-            icon.unconfirmed = BTreeSet::from([told.repeat(32)]);
+            icon.unconfirmed = BTreeMap::from([(told.repeat(32), "/run/control.sock".into())]);
             assert_eq!(entries(&icon)[3], entry(label, true, true));
         }
         icon.unconfirmed.clear();
@@ -550,16 +549,37 @@ mod tests {
         }
     }
 
-    /// The library gives the entries new numbers when there is one more or one less, not when
-    /// they only say or do something else.
-    #[test]
-    fn the_menu_has_new_numbers_for_each_other_node_it_offers_to_stop() {
-        let of = |key: &str| Node::Up {
+    /// A node with this key, at the same socket as any other.
+    fn of(key: &str) -> Node {
+        Node::Up {
             which: "Your own node",
             socket: PathBuf::from("/run/control.sock"),
             status: StatusOk::default(),
             stoppable: Some(key.repeat(32)),
-        };
+        }
+    }
+
+    #[test]
+    fn a_node_whose_socket_another_one_has_is_gone() {
+        let mut icon = icon(Node::Gone);
+        let told = |key: &str, at: &str| (key.repeat(32), PathBuf::from(at));
+        let there = told("ef", "/run/other.sock");
+        icon.unconfirmed = BTreeMap::from([told("ab", "/run/control.sock"), there.clone()]);
+        for (node, left) in [
+            (of("ab"), 2),
+            (Node::Silent("Your own node"), 2),
+            (of("cd"), 1),
+        ] {
+            icon.show(node);
+            assert_eq!(icon.unconfirmed.len(), left);
+        }
+        assert_eq!(icon.unconfirmed, BTreeMap::from([there]));
+    }
+
+    /// The library gives the entries new numbers when there is one more or one less, not when
+    /// they only say or do something else.
+    #[test]
+    fn the_menu_has_new_numbers_for_each_other_node_it_offers_to_stop() {
         let mut icon = icon(Node::Gone);
         for (node, more) in [
             (of("ab"), 0),
