@@ -694,11 +694,16 @@ fn a_window_starts_a_node_or_shows_one_and_never_both() {
     h.get_by_label_contains("Your node is up");
     assert!(h.query_by_label("Start my node").is_none());
 
-    // Where no other window could open, this one stays and says so.
+    // Where no other window could open, this one stays and says so, for as long as it is so.
     let mut app = App::detached(Target::Own(dir.clone()), Hardened::default());
     app.again = None;
-    harness(app).get_by_label_contains("Close this window and open another to see it");
+    let mut h = harness(app);
+    h.get_by_label_contains("Close this window and open another to see it");
+    let looks_again = h.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+    assert!(looks_again.as_secs() < 1, "{looks_again:?}");
     drop(node);
+    h.run();
+    h.get_by_label("Start my node");
 
     let inside = Hardened {
         sandbox: nutflix_manager::sandbox::Sandbox::On {

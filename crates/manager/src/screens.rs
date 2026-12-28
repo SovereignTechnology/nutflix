@@ -112,6 +112,8 @@ pub fn overview(app: &mut App, ui: &mut egui::Ui) {
 /// All that a window outside its sandbox shows: the offer to start the own node, kept in `dir`.
 /// Once that node is up, whoever started it, the program starts itself again to show it.
 pub fn offer(app: &mut App, ui: &mut egui::Ui, dir: &Path) {
+    // Nothing tells this window when a node comes up, or is gone again.
+    ui.ctx().request_repaint_after(Duration::from_millis(500));
     if socket::listens(&node::socket(dir)) {
         let Some(again) = &app.again else {
             ui.label("Your node is up. Close this window and open another to see it: this one cannot open again by itself on this display.");
@@ -124,8 +126,6 @@ pub fn offer(app: &mut App, ui: &mut egui::Ui, dir: &Path) {
         ui.label("Your node is up: the window opens again to show it.");
         return;
     }
-    // Nothing tells this window when that is so.
-    ui.ctx().request_repaint_after(Duration::from_millis(500));
     start_form(app, ui, dir);
     ui.add_space(12.0);
     ui.label(RichText::new(format!("This window: {}", app.hardened.describe())).weak());
