@@ -7,7 +7,8 @@
 
 mod icon;
 
-use std::path::PathBuf;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -207,6 +208,18 @@ impl Node {
         }
     }
 
+    /// The socket and the key of the node, if it may be stopped from here.
+    fn to_stop(&self) -> Option<(&Path, &str)> {
+        match self {
+            Self::Up {
+                socket,
+                stoppable: Some(key),
+                ..
+            } => Some((socket, key)),
+            _ => None,
+        }
+    }
+
     /// One line for the menu. Numbers only: nothing a stranger wrote is ever in it.
     fn line(&self) -> String {
         match self {
@@ -242,29 +255,47 @@ struct Icon {
     window: Option<Launched>,
     /// Whether the last window it tried to open did not start.
     failed: bool,
-    /// The key of the node that was told to stop and did not say that it does: it may have
+    /// The keys of the nodes that were told to stop and did not say that they do: each may have
     /// refused, or still be at it.
-    unconfirmed: Option<String>,
+    unconfirmed: BTreeSet<String>,
+    /// The key of the node the menu offered to stop last, and whether the menu has its odd
+    /// entry: that one comes or goes with each other node ([`Icon::menu`]).
+    offered: Option<String>,
+    odd: bool,
 }
 
 impl Icon {
     fn new(tray: TrayGone) -> Self {
-        Self {
+        let mut icon = Self {
             tray,
-            node: Node::ask(),
+            node: Node::Gone,
             window_open: window_is_open(None),
             window: None,
             failed: false,
-            unconfirmed: None,
-        }
+            unconfirmed: BTreeSet::new(),
+            offered: None,
+            odd: false,
+        };
+        icon.look();
+        icon
     }
 
-    /// Ask the node for its numbers anew. One that is gone needs no other try to stop it.
+    /// Ask the node for its numbers anew.
     fn look(&mut self) {
-        self.node = Node::ask();
-        if self.node == Node::Gone {
-            self.unconfirmed = None;
+        self.show(Node::ask());
+    }
+
+    /// The menu is about `node` from now on. Where none is left, none needs another try to stop
+    /// it.
+    fn show(&mut self, node: Node) {
+        if node == Node::Gone {
+            self.unconfirmed.clear();
         }
+        if let Some((_, key)) = node.to_stop() {
+            let before = self.offered.replace(key.to_owned());
+            self.odd ^= before.is_some_and(|before| before != key);
+        }
+        self.node = node;
     }
 
     fn open(&mut self) {
@@ -278,18 +309,16 @@ impl Icon {
         self.window = window.ok();
     }
 
-    /// Stop the node the menu was about, if that one may be stopped.
-    fn stop(&mut self) {
-        if let Node::Up {
-            socket,
-            stoppable: Some(key),
-            ..
-        } = &self.node
-        {
-            let stops = Client::connect_as(socket, &client(), ANSWER).is_ok_and(|mut c| {
-                c.hello().node.as_ref() == Some(key) && c.call(&Call::Shutdown).is_ok()
-            });
-            self.unconfirmed = (!stops).then(|| key.clone());
+    /// Stop the node with this key, which the menu that was clicked in was about, and no other
+    /// that is at its socket by now.
+    fn stop(&mut self, socket: &Path, key: &str) {
+        let stops = Client::connect_as(socket, &client(), ANSWER).is_ok_and(|mut c| {
+            c.hello().node.as_deref() == Some(key) && c.call(&Call::Shutdown).is_ok()
+        });
+        if stops {
+            self.unconfirmed.remove(key);
+        } else {
+            self.unconfirmed.insert(key.to_owned());
         }
         self.look();
     }
@@ -331,23 +360,41 @@ impl ksni::Tray for Icon {
     }
 
     /// Always the same entries in the same order: a menu that is open is then only changed in
-    /// its words, and a click never lands on another entry than the one it was meant for.
+    /// its words, and a click never lands on another entry than the one it was meant for. Only
+    /// where it offers to stop another node than before does one that is never shown come or go:
+    /// the entries get new numbers then, and a click that was on its way from the menu before it
+    /// is not taken for one in this one.
     fn menu(&self) -> Vec<MenuItem<Self>> {
         let open = match (self.window_open, self.failed) {
             (true, _) => "The window is open",
             (false, false) => "Open",
             (false, true) => "Open (the last try failed)",
         };
-        let stoppable = match &self.node {
-            Node::Up { stoppable, .. } => stoppable.as_ref(),
-            Node::Silent(_) | Node::Gone => None,
-        };
-        let stop = match stoppable {
-            Some(key) if self.unconfirmed.as_ref() == Some(key) => {
+        let to_stop = self.node.to_stop();
+        let stop = match to_stop {
+            Some((_, key)) if self.unconfirmed.contains(key) => {
                 "Stop node (the last try was not confirmed)"
             }
             _ => "Stop node",
         };
+        let mut stop_now = StandardItem {
+            label: "Stop seeding, downloading and publishing now".into(),
+            ..StandardItem::default()
+        };
+        if let Some((socket, key)) = to_stop {
+            let (socket, key) = (socket.to_owned(), key.to_owned());
+            stop_now.activate = Box::new(move |icon: &mut Self| icon.stop(&socket, &key));
+        }
+        let mut submenu = vec![stop_now.into()];
+        if self.odd {
+            submenu.push(
+                StandardItem {
+                    visible: false,
+                    ..StandardItem::default()
+                }
+                .into(),
+            );
+        }
         vec![
             StandardItem {
                 label: open.into(),
@@ -368,15 +415,8 @@ impl ksni::Tray for Icon {
             // a program that could say so in its place can stop the node without the icon.
             SubMenu {
                 label: stop.into(),
-                visible: stoppable.is_some(),
-                submenu: vec![
-                    StandardItem {
-                        label: "Stop seeding, downloading and publishing now".into(),
-                        activate: Box::new(Self::stop),
-                        ..StandardItem::default()
-                    }
-                    .into(),
-                ],
+                visible: to_stop.is_some(),
+                submenu,
                 ..SubMenu::default()
             }
             .into(),
@@ -414,6 +454,19 @@ mod tests {
         }
     }
 
+    fn icon(node: Node) -> Icon {
+        Icon {
+            tray: TrayGone::default(),
+            node,
+            window_open: false,
+            window: None,
+            failed: false,
+            unconfirmed: BTreeSet::new(),
+            offered: None,
+            odd: false,
+        }
+    }
+
     /// Each entry's words, whether it can be clicked and whether it is there.
     fn entries(icon: &Icon) -> Vec<(String, bool, bool)> {
         ksni::Tray::menu(icon)
@@ -434,14 +487,7 @@ mod tests {
             downloading: 1,
             ..StatusOk::default()
         };
-        let mut icon = Icon {
-            tray: TrayGone::default(),
-            node: up(status, true),
-            window_open: false,
-            window: None,
-            failed: false,
-            unconfirmed: None,
-        };
+        let mut icon = icon(up(status, true));
         let entry = |label: &str, on: bool, there: bool| (label.to_owned(), on, there);
         assert_eq!(
             entries(&icon),
@@ -457,10 +503,10 @@ mod tests {
             ("ab", "Stop node (the last try was not confirmed)"),
             ("cd", "Stop node"),
         ] {
-            icon.unconfirmed = Some(told.repeat(32));
+            icon.unconfirmed = BTreeSet::from([told.repeat(32)]);
             assert_eq!(entries(&icon)[3], entry(label, true, true));
         }
-        icon.unconfirmed = None;
+        icon.unconfirmed.clear();
         // A node its operator runs is not this icon's to stop, and a window that is open is
         // not opened twice.
         let failed = StatusOk {
@@ -501,6 +547,43 @@ mod tests {
                     entry("Stop node", true, false),
                 ]
             );
+        }
+    }
+
+    /// The library gives the entries new numbers when there is one more or one less, not when
+    /// they only say or do something else.
+    #[test]
+    fn the_menu_has_new_numbers_for_each_other_node_it_offers_to_stop() {
+        let of = |key: &str| Node::Up {
+            which: "Your own node",
+            socket: PathBuf::from("/run/control.sock"),
+            status: StatusOk::default(),
+            stoppable: Some(key.repeat(32)),
+        };
+        let mut icon = icon(Node::Gone);
+        for (node, more) in [
+            (of("ab"), 0),
+            (of("ab"), 0),
+            (Node::Gone, 0),
+            (of("cd"), 1),
+            (Node::Silent("Your own node"), 1),
+            (up(StatusOk::default(), false), 1),
+            (of("cd"), 1),
+            (of("ab"), 0),
+        ] {
+            icon.show(node);
+            let Some(MenuItem::SubMenu(stop)) = ksni::Tray::menu(&icon).pop() else {
+                panic!("it is the last entry");
+            };
+            let shown: Vec<_> = stop
+                .submenu
+                .iter()
+                .map(|item| match item {
+                    MenuItem::Standard(i) => i.visible,
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            assert_eq!(shown, [&[true][..], &[false][..more]].concat());
         }
     }
 }

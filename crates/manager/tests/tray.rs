@@ -250,6 +250,21 @@ impl Desktop {
     }
 }
 
+/// The number of an entry of a menu's layout, then those of the entries in it.
+fn numbers(entry: &Value<'_>, to: &mut Vec<i32>) {
+    match entry {
+        Value::Value(entry) => numbers(entry, to),
+        Value::Structure(entry) => match entry.fields() {
+            [Value::I32(id), _, Value::Array(inner)] => {
+                to.push(*id);
+                inner.iter().for_each(|entry| numbers(entry, to));
+            }
+            other => panic!("{other:?}"),
+        },
+        other => panic!("{other:?}"),
+    }
+}
+
 /// An icon on the desktop.
 struct Shown {
     item: Proxy<'static>,
@@ -261,15 +276,21 @@ impl Shown {
     /// is there. A property that is not sent has the value the protocol gives it.
     fn entries(&self) -> Vec<(i32, String, bool, bool)> {
         let _: bool = self.menu.call("AboutToShow", &0i32).unwrap();
+        // The numbers are those of the layout, as for a desktop: asked for the properties of
+        // all entries, ksni 0.3.9 goes on with the first ones it gave.
+        type Entry = (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>);
+        let (_, (_, _, top)): (u32, Entry) = self
+            .menu
+            .call("GetLayout", &(0i32, -1i32, Vec::<String>::new()))
+            .unwrap();
+        let mut ids = Vec::new();
+        top.iter().for_each(|entry| numbers(entry, &mut ids));
         let all: Vec<(i32, HashMap<String, OwnedValue>)> = self
             .menu
-            .call(
-                "GetGroupProperties",
-                &(Vec::<i32>::new(), Vec::<String>::new()),
-            )
+            .call("GetGroupProperties", &(&ids, Vec::<String>::new()))
             .unwrap();
+        assert_eq!(all.len(), ids.len());
         all.into_iter()
-            .filter(|(id, _)| *id != 0)
             .map(|(id, p)| {
                 let is = |name: &str| p.get(name).is_none_or(|v| v.downcast_ref().unwrap());
                 let label = p
@@ -288,7 +309,7 @@ impl Shown {
 
     /// Click the entry of the menu as it is now that says `label`.
     fn click(&self, label: &str) {
-        self.press(self.opened_at(label));
+        assert!(self.press(self.opened_at(label)), "{label:?}");
     }
 
     /// The number of the entry that says `label`, in the menu as it is opened now.
@@ -301,11 +322,14 @@ impl Shown {
         id
     }
 
-    /// Click entry `id` of the menu that was opened last.
-    fn press(&self, id: i32) {
-        self.menu
-            .call::<_, _, ()>("Event", &(id, "clicked", Value::from(0i32), 0u32))
-            .unwrap();
+    /// Click entry `id` of a menu that was opened before. Whether the menu still has it.
+    fn press(&self, id: i32) -> bool {
+        let click = &(id, "clicked", Value::from(0i32), 0u32);
+        match self.menu.call::<_, _, ()>("Event", click) {
+            Ok(()) => true,
+            Err(e) if e.to_string().contains("id not found") => false,
+            Err(e) => panic!("{e}"),
+        }
     }
 }
 
@@ -476,9 +500,16 @@ fn the_icon_stops_no_other_node_than_the_one_its_menu_showed() {
     let stop = icon.opened_at(now);
     // With the menu open, another node starts at the same socket.
     *fake.lock().unwrap() = Fake::new();
-    icon.press(stop);
+    assert!(icon.press(stop));
     // The click was dealt with once the icon has asked that one for its numbers.
     assert!(until(SOON, || asked("status") > 0));
+    assert_eq!(asked("shutdown"), 0);
+    // A click that was on its way while the menu came to be about yet another one.
+    let stop = icon.opened_at(now);
+    *fake.lock().unwrap() = Fake::new();
+    icon.entries();
+    assert!(asked("status") > 0);
+    assert!(!icon.press(stop), "from the menu before");
     assert_eq!(asked("shutdown"), 0);
     // Shown its numbers, the next click is meant for it.
     icon.click(now);
@@ -490,8 +521,8 @@ fn the_icon_stops_no_other_node_than_the_one_its_menu_showed() {
 fn the_icon_says_when_the_node_did_not_confirm_that_it_stops() {
     let session = Session::new("unconfirmed");
     let desktop = Desktop::on(&session);
-    let fake = Arc::new(Mutex::new(Fake::new()));
-    session.node(&fake);
+    let service = session.run_dir().join("nutflixd/control.sock");
+    session.node_at(&service, &Arc::new(Mutex::new(Fake::new())));
     let _program = session.icon();
     let icon = desktop.icon(SOON).expect("the icon is shown");
     let (stop, now) = ("Stop node", "Stop seeding, downloading and publishing now");
@@ -500,12 +531,16 @@ fn the_icon_says_when_the_node_did_not_confirm_that_it_stops() {
     session.deaf.store(true, Ordering::SeqCst);
     icon.click(now);
     assert!(until(SOON, || icon.words()[2] == unconfirmed));
-    // It is said of that node alone, and can be tried again.
-    let same = std::mem::take(&mut *fake.lock().unwrap());
-    assert_eq!(icon.words()[2], stop);
-    *fake.lock().unwrap() = same;
-    assert_eq!(icon.words()[2], unconfirmed);
     session.deaf.store(false, Ordering::SeqCst);
+    // It is said of that node alone, and still is once another was told to stop and did.
+    session.node(&Arc::new(Mutex::new(Fake::new())));
+    let own = icon.words();
+    assert!(own[1].starts_with("Your own node: "), "{own:?}");
+    assert_eq!(own[2], stop);
+    icon.click(now);
+    assert!(until(SOON, || icon.words()[1].starts_with("The service node: ")));
+    assert_eq!(icon.words()[2], unconfirmed);
+    // It can be tried again.
     icon.click(now);
     assert!(until(SOON, || icon.words()[1] == "The node is not running"));
 }
