@@ -64,7 +64,13 @@ fn main() -> ExitCode {
     };
     if shows_a_node {
         // Still the only thread: what this gives up, all that come after it give up too.
-        hardened.sandbox = sandbox::confine(&display, socket.as_deref());
+        hardened.sandbox = match sandbox::confine(&display, socket.as_deref()) {
+            Ok(sandbox) => sandbox,
+            Err(e) => {
+                eprintln!("nutflix-manager: no window, since its sandbox failed: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
         tray::see_out();
     }
     let again = Arc::new(AtomicBool::new(false));

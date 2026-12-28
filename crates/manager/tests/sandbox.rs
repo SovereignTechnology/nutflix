@@ -56,7 +56,7 @@ impl Drop for Home {
 fn inside(display: &Display, socket: &Path, tries: impl FnOnce(u8) + Send) {
     std::thread::scope(|s| {
         s.spawn(|| {
-            let sandbox = confine(display, Some(socket));
+            let sandbox = confine(display, Some(socket)).unwrap();
             let Sandbox::On {
                 landlock, calls, ..
             } = sandbox
@@ -178,6 +178,34 @@ fn it_reads_the_system_s_files_and_none_of_the_user_s_and_changes_nothing() {
     assert!(Command::new("/bin/true").status().unwrap().success());
 }
 
+/// So a node that starts again, or `ssh -L` that does, is reached by the window there is.
+#[test]
+fn it_reaches_a_node_that_made_its_socket_anew_in_a_directory_of_its_own() {
+    let home = Home::new("anew");
+    let (screen, _display) = home.socket("display");
+    let own = Home::new("anew-own");
+    let (socket, node) = own.socket("control.sock");
+    own.file("control.lock");
+    let (gone, is_gone) = std::sync::mpsc::channel();
+    let (back, is_back) = std::sync::mpsc::channel();
+    let at = &socket;
+    std::thread::scope(|s| {
+        // The node, outside the sandbox.
+        s.spawn(move || {
+            is_gone.recv().unwrap();
+            drop(node);
+            fs::remove_file(at).unwrap();
+            back.send(UnixListener::bind(at).unwrap()).unwrap();
+        });
+        inside(&Display::Wayland(Some(screen)), at, move |_| {
+            UnixStream::connect(at).unwrap();
+            gone.send(()).unwrap();
+            let _node = is_back.recv().unwrap();
+            UnixStream::connect(at).unwrap();
+        });
+    });
+}
+
 #[test]
 fn it_reaches_the_node_and_the_display_and_no_one_else() {
     let home = Home::new("reach");
@@ -235,7 +263,7 @@ fn it_reaches_the_node_and_the_display_and_no_one_else() {
             if abi >= 9 {
                 refused_by_default("reach the session bus", UnixStream::connect(&bus));
                 if !cfg!(feature = "a11y") {
-                    // As it is with the node's, once that has started again and made it anew.
+                    // As it is with the node's, once that is made anew beside others' as here.
                     let said = Client::connect(&bus).err().unwrap().to_string();
                     assert!(said.contains("open it again"), "{said}");
                 }

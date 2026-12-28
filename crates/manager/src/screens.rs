@@ -94,7 +94,7 @@ pub fn overview(app: &mut App, ui: &mut egui::Ui) {
             Conn::Connecting => {}
             // From inside its sandbox this window starts nothing.
             Conn::Down(_) => {
-                ui.label("Close this window and open it again to start your node, or to reach it if it has started since.");
+                ui.label("To start your node, close this window and open it again.");
             }
         }
     }

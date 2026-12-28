@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use landlock::{
@@ -17,8 +18,10 @@ use landlock::{
 };
 use seccompiler::{
     BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
-    SeccompRule,
+    SeccompRule, TargetArch,
 };
+
+use crate::socket;
 
 /// The newest version of Landlock whose rights are asked for. An older kernel gives what it has.
 const NEWEST: ABI = ABI::V10;
@@ -146,6 +149,10 @@ impl Display {
     /// over the network: this window opens no connection there.
     pub fn from_env(var: impl Fn(&str) -> Option<OsString>) -> Result<Self, String> {
         let var = |name: &str| var(name).filter(|v| !v.is_empty());
+        // The library takes one handed over open before any that is named.
+        if var("WAYLAND_SOCKET").is_some() {
+            return Ok(Self::Wayland(None));
+        }
         if let Some(name) = var("WAYLAND_DISPLAY") {
             let name = PathBuf::from(name);
             if name.is_absolute() {
@@ -156,9 +163,6 @@ impl Display {
                 .filter(|run| run.is_absolute())
                 .ok_or("WAYLAND_DISPLAY is set and XDG_RUNTIME_DIR is not")?;
             return Ok(Self::Wayland(Some(run.join(name))));
-        }
-        if var("WAYLAND_SOCKET").is_some() {
-            return Ok(Self::Wayland(None));
         }
         let name = var("DISPLAY")
             .ok_or("there is no display: neither WAYLAND_DISPLAY nor DISPLAY is set")?;
@@ -195,12 +199,15 @@ fn local_x11(name: &str) -> Option<u32> {
 
 /// Give up all that a window on `display` over the node's `socket` does not need. It holds for
 /// this thread and all it starts from here on, so it comes before any other thread.
-pub fn confine(display: &Display, socket: Option<&Path>) -> Sandbox {
-    Sandbox::On {
-        landlock: paths(display, socket).unwrap_or(0),
-        calls: calls().is_ok(),
+///
+/// What the kernel does not have is left out, and said ([`Sandbox::describe`]). An error, for
+/// the user, is what it has and did not give: no window opens on that.
+pub fn confine(display: &Display, socket: Option<&Path>) -> Result<Sandbox, String> {
+    Ok(Sandbox::On {
+        landlock: paths(display, socket).map_err(|e| format!("Landlock: {e}"))?,
+        calls: calls().map_err(|e| format!("the filter on its calls: {e}"))?,
         x11: matches!(display, Display::X11 { .. }),
-    }
+    })
 }
 
 /// Landlock's part. The version that applies, or 0 where the kernel has none or none is on.
@@ -230,12 +237,28 @@ fn paths(display: &Display, socket: Option<&Path>) -> Result<u8, RulesetError> {
 
 /// The filter's part: the calls of [`refused`] fail as forbidden, and every other goes through.
 /// A call made the way of another processor (32-bit code on a 64-bit one) ends the window.
-fn calls() -> Result<(), seccompiler::Error> {
-    let arch = std::env::consts::ARCH.try_into()?;
+/// False where there are no such filters, for this processor or in this kernel.
+fn calls() -> Result<bool, seccompiler::Error> {
+    let Ok(arch) = TargetArch::try_from(std::env::consts::ARCH) else {
+        return Ok(false);
+    };
     let forbidden = SeccompAction::Errno(libc::EACCES as u32);
     let filter = SeccompFilter::new(refused()?, SeccompAction::Allow, forbidden, arch)?;
     let program: BpfProgram = filter.try_into()?;
-    seccompiler::apply_filter(&program)
+    match seccompiler::apply_filter(&program) {
+        Err(seccompiler::Error::Seccomp(e)) if no_filters(&e) => Ok(false),
+        applied => applied.map(|()| true),
+    }
+}
+
+/// Whether `e` says that the kernel has no filters on calls, not that it did not take this one.
+fn no_filters(e: &io::Error) -> bool {
+    match e.raw_os_error() {
+        Some(libc::ENOSYS) => true,
+        // It says the same of a filter that is wrong; this file is there where it has them.
+        Some(libc::EINVAL) => !Path::new("/proc/sys/kernel/seccomp/actions_avail").exists(),
+        _ => false,
+    }
 }
 
 /// The calls refused, each with when: none given is always.
@@ -302,8 +325,8 @@ fn grants(display: &Display, socket: Option<&Path>) -> Vec<(Vec<PathBuf>, BitFla
         readable.extend(authority.clone());
     }
     let devices = DEVICES.iter().map(PathBuf::from).collect();
-    let sockets = [socket, display.socket()];
-    let sockets = sockets.into_iter().flatten().map(Path::to_owned).collect();
+    let display = display.socket().map(Path::to_owned);
+    let sockets = socket.map(reach).into_iter().chain(display).collect();
     vec![
         (readable, read),
         (devices, read | AccessFs::WriteFile | AccessFs::IoctlDev),
@@ -311,8 +334,29 @@ fn grants(display: &Display, socket: Option<&Path>) -> Vec<(Vec<PathBuf>, BitFla
     ]
 }
 
+/// By what the node's `socket` is reached: its directory, so that one made anew there is reached
+/// too, when that is closed to other users and has nothing in it but the socket and the node's
+/// lock. Else other sockets may be there, and only the one there is now is reached.
+fn reach(socket: &Path) -> PathBuf {
+    let its_own = |dir: &Path| -> io::Result<bool> {
+        for entry in std::fs::read_dir(dir)? {
+            let name = entry?.file_name();
+            if Some(&*name) != socket.file_name() && name != "control.lock" {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+    match socket::check_dir(socket) {
+        Ok(dir) if its_own(dir).unwrap_or(false) => dir.to_owned(),
+        _ => socket.to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
     use super::*;
 
     fn display(vars: &[(&str, &str)]) -> Result<Display, String> {
@@ -332,9 +376,16 @@ mod tests {
         );
         assert_eq!(display(&[("WAYLAND_DISPLAY", "/a/b")]), wayland("/a/b"));
         assert!(display(&[("WAYLAND_DISPLAY", "wayland-1")]).is_err());
+        // One handed over open goes first, so what the others say does not matter.
+        for other in [("DISPLAY", ":0"), ("WAYLAND_DISPLAY", "wayland-1")] {
+            assert_eq!(
+                display(&[("WAYLAND_SOCKET", "5"), other]),
+                Ok(Display::Wayland(None))
+            );
+        }
         assert_eq!(
-            display(&[("WAYLAND_SOCKET", "5"), ("DISPLAY", ":0")]),
-            Ok(Display::Wayland(None))
+            display(&[("WAYLAND_SOCKET", ""), ("WAYLAND_DISPLAY", "/a/b")]),
+            wayland("/a/b")
         );
         let x11 = |n: u32, authority: Option<&str>| {
             Ok(Display::X11 {
@@ -395,6 +446,61 @@ mod tests {
             assert_eq!(sockets[..], [node, display.socket().unwrap()]);
             // And no program to start.
             assert!(grants.iter().all(|(_, a)| !a.contains(AccessFs::Execute)));
+        }
+    }
+
+    #[test]
+    fn a_node_is_reached_by_its_directory_only_when_that_is_its_own() {
+        let dir = std::env::temp_dir().join(format!("nutflix-reach-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mode = |mode| {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let socket = dir.join("a.sock");
+        assert_eq!(reach(&socket), socket, "no directory");
+        std::fs::create_dir(&dir).unwrap();
+        mode(0o700);
+        assert_eq!(reach(&socket), dir, "not there yet");
+        for its_own in ["a.sock", "control.lock"] {
+            std::fs::write(dir.join(its_own), "").unwrap();
+            assert_eq!(reach(&socket), dir, "{its_own}");
+        }
+        mode(0o750);
+        assert_eq!(reach(&socket), socket, "open to a group");
+        mode(0o700);
+        std::fs::write(dir.join("b.sock"), "").unwrap();
+        assert_eq!(reach(&socket), socket, "another's");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The kernel takes so many filters and rulesets from one program, and then no more.
+    #[test]
+    fn what_the_kernel_has_and_does_not_give_is_an_error() {
+        let refused = std::thread::spawn(|| (0..5000).find_map(|_| calls().err()));
+        let why = refused.join().unwrap().expect("no filter was refused");
+        assert!(matches!(why, seccompiler::Error::Seccomp(_)), "{why}");
+
+        let display = Display::Wayland(None);
+        let refused = std::thread::spawn(move || {
+            if paths(&display, None).unwrap() == 0 {
+                return None;
+            }
+            let refused = (0..50).find_map(|_| confine(&display, None).err());
+            Some(refused.expect("no ruleset was refused"))
+        });
+        let Some(why) = refused.join().unwrap() else {
+            eprintln!("NOT TRIED: this kernel has no Landlock");
+            return;
+        };
+        assert!(why.starts_with("Landlock: "), "{why}");
+    }
+
+    #[test]
+    fn a_kernel_with_no_filters_is_not_one_that_refuses_them() {
+        let e = io::Error::from_raw_os_error;
+        assert!(no_filters(&e(libc::ENOSYS)));
+        for refused in [libc::EINVAL, libc::ENOMEM, libc::EPERM, libc::EACCES] {
+            assert!(!no_filters(&e(refused)), "{refused}");
         }
     }
 

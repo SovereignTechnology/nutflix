@@ -100,21 +100,25 @@ local to one machine and is not an NFX protocol document. Tracking issue: #135.
     sandbox (`LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET`, ABI 6). On X11 that scope is left off:
     libxcb tries the display's abstract name before its file and goes on to the file only
     when nothing listens there, so with the scope no window opens. From kernel 7.1 (ABI 9)
-    it reaches only two pathname Unix sockets, each granted
-    `LANDLOCK_ACCESS_FS_RESOLVE_UNIX` on the
-    socket file itself: the control socket it attaches to and the display's socket
-    (`$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY`, or `/tmp/.X11-unix/X<n>` on X11). The session
+    it reaches only two pathname Unix sockets, by `LANDLOCK_ACCESS_FS_RESOLVE_UNIX`:
+    the display's (`$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY`, or `/tmp/.X11-unix/X<n>` on X11),
+    granted on the socket file itself, and the control socket it attaches to. That one is
+    granted on its directory when this is closed to other users and holds nothing but the
+    socket and the node's `control.lock`, so that a node, or an `ssh -L`, that makes its
+    socket again there is reached, and how a publish went can still be asked. Where it
+    holds anything else, only the socket file there is now is granted. The session
     bus is not among the sockets. The `a11y` build needs it, and the accessibility bus,
     which may be started only later and may listen on an abstract socket. Over the
     session bus every program of the user can be reached or started, so closing the
     others would stop no one there: that build handles neither
     `LANDLOCK_ACCESS_FS_RESOLVE_UNIX` nor the abstract-socket scope, and its window
     says that it can reach other programs' sockets, as one on X11 does. A node whose socket
-    is made again is reached by opening the window again. The window shows which of these
-    the kernel gave it. Wherever the kernel has Landlock, a compromised window can neither
-    read nor write a key or the seed itself, wherever `--key` points, short of naming the X
-    authority file or the window's settings file, or a hard link to one of them, as the
-    key. Before Landlock ABI 3 (kernel 6.2) it can still empty a key its user may
+    is made again beside other files, or in a directory made again, is reached by opening the
+    window again. The window shows which of these the kernel gave it, and does not open when
+    the kernel has one and refuses it. Wherever the kernel has Landlock, a compromised
+    window can neither read nor write a key or the seed itself, wherever `--key` points,
+    short of naming the X authority file or the window's settings file, or a hard link to
+    one of them, as the key. Before Landlock ABI 3 (kernel 6.2) it can still empty a key its user may
     write, with `truncate(2)`, which Landlock there does not control. Having another
     program of the user read the key is closed only under Wayland, on kernel 7.1 or
     later, in the default build, and with a
