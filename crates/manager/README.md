@@ -105,7 +105,9 @@ same directory as `nutflix-manager` and the window starts it, for the own node a
 service node. Closing the window ends the window; the icon stays:
 
 - a click, or **Open** in its menu, opens the window again;
-- its menu says how many videos are downloading and seeding, never which;
+- its menu says how many videos are downloading and seeding, never which, and whose node that
+  is: your own while it runs, else the service node (an open window stays with the one it was
+  opened for);
 - **Stop node** takes a second click, and is there only for a node that allows it (your own
   does).
 
