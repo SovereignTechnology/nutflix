@@ -292,9 +292,11 @@ reports changes. When a request without `cursor` carries the current `rev`, the 
   is how many of them are in the store. `received` is what this node fetched from peers
   since it started.
 - `sent` is what this node sent of the video to other nodes since it started: the bytes of
-  its files, counted as each request for one ends. It covers iroh; what browsers fetch from
-  the node (NFX-10) is not in it. A node from before this was counted leaves it out, which
-  means not known, not 0.
+  its files and of the iroh collections that name them, counted as each request ends, whole
+  or cut short. A file that several of the node's videos share counts for one of them, so
+  the others may have sent more than their number says. It covers iroh; what browsers fetch
+  from the node (NFX-10) is not in it. A node from before this was counted leaves it out,
+  which means not known, not 0.
 - `seeders` is how many seeders the node knows for the video, itself not counted.
 - `title` is at most 200 characters. The node caps it; a client still treats it as hostile.
 - At most 1000 videos in all. A node that holds more reports the 1000 most recently
