@@ -8,13 +8,13 @@ use iroh_blobs::hashseq::HashSeq;
 use iroh_blobs::ticket::BlobTicket;
 use iroh_blobs::{BlobFormat, Hash, HashAndFormat};
 use nfx_proto::beacon::{Chunks, Endpoint as BeaconEndpoint};
-use nfx_proto::hashlist::HashList;
+use nfx_proto::hashlist::{FileIndex, HashList};
 use nfx_proto::namespace::VideoAddr;
 
 use crate::node::Node;
 use crate::relay_class::RelayClass;
 use crate::store::{ContentStore, is_sha256_name};
-use crate::video::{check_held, held_files, meta_members, rendition_members};
+use crate::video::{check_held, held_files, members_among, meta_members};
 use crate::{NodeError, Result};
 
 /// The iroh-blobs tags of a seeded video's collections start with this: `meta`, then
@@ -54,8 +54,8 @@ impl Seeded {
 
 impl Node {
     /// Seed the video whose hash list sits in `store` under `root`. Everything is verified
-    /// first (NFX-05 §5): the hash list against `root`, the playlists against the
-    /// content-name rule, and every file against its sha256.
+    /// first (NFX-05 §5): the hash list against `root`, and every file against its sha256 and
+    /// what its role asks of it besides (NFX-05 §4).
     pub async fn seed(
         &self,
         store: &dyn ContentStore,
@@ -87,22 +87,16 @@ impl Node {
             check_held(&list, ids)?;
         }
 
-        // Members are held by temporary tags until their collection is tagged by name.
-        let mut meta_members_held = Vec::new();
-        for sha in meta_members(root, &list) {
-            if sha != root {
-                list.check_playlist_or_other(&store.get(&sha)?, &sha)?;
-            }
-            meta_members_held.push(self.import(store, &sha).await?);
-        }
-        let meta = self.ticket(
-            self.add_seq(&meta_members_held, &format!("{}meta", tag_prefix(root)))
-                .await?,
-        );
-
-        let mut blobs: Vec<Hash> = meta_members_held.iter().map(TempTag::hash).collect();
-        blobs.push(meta.hash());
-        let mut renditions = BTreeMap::new();
+        let mut imports = Imports {
+            node: self,
+            store,
+            files: list.file_index(),
+            held: BTreeMap::new(),
+        };
+        // No collection is tagged before every file has been checked: one that is refused would
+        // leave a part of the video tagged.
+        let meta_held = imports.all(&meta_members(root, &list)).await?;
+        let mut renditions_held = Vec::new();
         for r in &list.renditions {
             if only.is_some_and(|ids| !ids.contains(&r.id)) {
                 continue;
@@ -112,18 +106,26 @@ impl Node {
                 .iter()
                 .find(|f| f.name == r.playlist)
                 .ok_or_else(|| NodeError::Collection(format!("no playlist for {}", r.id)))?;
-            let members = rendition_members(&list, &store.get(&playlist.sha256)?)?;
-            let mut held = Vec::with_capacity(members.len());
-            for sha in &members {
-                held.push(self.import(store, sha).await?);
-            }
-            let name = format!("{}r/{}", tag_prefix(root), r.id);
+            let members = members_among(&imports.files, &store.get(&playlist.sha256)?)?;
+            renditions_held.push((&r.id, imports.all(&members).await?));
+        }
+
+        let meta = self.ticket(
+            self.add_seq(&meta_held, &format!("{}meta", tag_prefix(root)))
+                .await?,
+        );
+        let mut blobs = meta_held;
+        blobs.push(meta.hash());
+        let mut renditions = BTreeMap::new();
+        for (id, held) in renditions_held {
+            let name = format!("{}r/{id}", tag_prefix(root));
             let ticket = self.ticket(self.add_seq(&held, &name).await?);
-            blobs.extend(held.iter().map(TempTag::hash));
+            blobs.extend(held);
             blobs.push(ticket.hash());
-            renditions.insert(r.id.clone(), ticket);
+            renditions.insert(id.clone(), ticket);
         }
         self.sent().seeded(root, &blobs);
+        drop(imports); // The collections' own tags hold the files from here on.
         let chunks = if renditions.len() == list.renditions.len() {
             Chunks::All
         } else {
@@ -221,12 +223,11 @@ impl Node {
         Ok(roots)
     }
 
-    /// Import a verified store file into iroh-blobs: by reference when the store has a
-    /// path (store files are content-addressed and never change), by copy otherwise. Only a
-    /// temporary tag holds it: what keeps it is the named tag of a collection it is in, so
-    /// [`Node::unseed`] can let it go.
-    async fn import(&self, store: &dyn ContentStore, sha: &str) -> Result<TempTag> {
-        let bytes = store.get(sha)?; // re-verifies against the name
+    /// Import a store file, verified as `bytes`, into iroh-blobs: by reference when the store
+    /// has a path (store files are content-addressed and never change), by copy otherwise.
+    /// Only a temporary tag holds it: what keeps it is the named tag of a collection it is in,
+    /// so [`Node::unseed`] can let it go.
+    async fn import(&self, store: &dyn ContentStore, sha: &str, bytes: Vec<u8>) -> Result<TempTag> {
         match store.path_of(sha) {
             Some(path) => {
                 self.blobs()
@@ -245,8 +246,8 @@ impl Node {
 
     /// A collection of `members`, tagged `name`: seeding the same video again replaces the
     /// tag rather than adding one.
-    async fn add_seq(&self, members: &[TempTag], name: &str) -> Result<Hash> {
-        let seq: HashSeq = members.iter().map(TempTag::hash).collect();
+    async fn add_seq(&self, members: &[Hash], name: &str) -> Result<Hash> {
+        let seq: HashSeq = members.iter().copied().collect();
         let held = self
             .blobs()
             .add_bytes_with_opts(AddBytesOptions {
@@ -269,18 +270,35 @@ impl Node {
     }
 }
 
-/// Meta members are playlists (content-name checked) or thumbs/subtitles (sha only).
-trait MetaCheck {
-    fn check_playlist_or_other(&self, bytes: &[u8], sha: &str) -> Result<()>;
+/// A video's files on their way into its collections. Each is read, checked and imported once,
+/// however often the hash list or a playlist names it: whoever wrote them chose how often.
+struct Imports<'a> {
+    node: &'a Node,
+    store: &'a dyn ContentStore,
+    files: FileIndex<'a>,
+    /// Those imported so far, by sha256: a temporary tag holds each until the collections it is
+    /// in are tagged by name.
+    held: BTreeMap<String, TempTag>,
 }
 
-impl MetaCheck for HashList {
-    fn check_playlist_or_other(&self, bytes: &[u8], sha: &str) -> Result<()> {
-        use nfx_proto::hashlist::Role;
-        match self.files.iter().find(|f| f.sha256 == sha).map(|f| f.role) {
-            Some(Role::PlaylistMaster | Role::Playlist) => Ok(self.check_playlist(bytes)?),
-            Some(_) => Ok(()),
-            None => Err(NodeError::Collection(format!("{sha} is not listed"))),
+impl Imports<'_> {
+    /// The files `members`, one after the other as a collection names them.
+    async fn all(&mut self, members: &[String]) -> Result<Vec<Hash>> {
+        let mut out = Vec::with_capacity(members.len());
+        for sha in members {
+            if let Some(held) = self.held.get(sha) {
+                out.push(held.hash());
+                continue;
+            }
+            let bytes = self.store.get(sha)?; // re-verifies against the name
+            // The hash list itself has no role.
+            if let Some(file) = self.files.get(sha) {
+                self.files.check_file(file.role, &bytes)?;
+            }
+            let tag = self.node.import(self.store, sha, bytes).await?;
+            out.push(tag.hash());
+            self.held.insert(sha.clone(), tag);
         }
+        Ok(out)
     }
 }

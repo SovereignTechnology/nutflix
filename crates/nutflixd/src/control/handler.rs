@@ -156,9 +156,9 @@ fn refused(code: ErrorCode) -> ErrorBody {
 }
 
 /// A library refusal as the client is told it: its code and the parameter it names. Its text
-/// goes to stderr when the node failed, and never to the client.
+/// goes to stderr when the node failed or the video is at fault, and never to the client.
 fn from_library(method: &str, e: &LibraryError) -> ErrorBody {
-    if e.code() == ErrorCode::Internal {
+    if e.code() == ErrorCode::Internal || matches!(e, LibraryError::Broken(_)) {
         crate::status!("control: {method}: {e}");
     }
     match e.field() {

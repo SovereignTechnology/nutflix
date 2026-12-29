@@ -11,7 +11,7 @@
 
 use std::collections::BTreeSet;
 
-use nfx_proto::hashlist::{HashList, Role};
+use nfx_proto::hashlist::{FileIndex, HashList, Role, playlist_line};
 
 use crate::store::ContentStore;
 use crate::{NodeError, Result};
@@ -31,39 +31,45 @@ pub fn meta_members(root_hex: &str, list: &HashList) -> Vec<String> {
 }
 
 /// The sha256 values of one rendition's collection: init, then segments in playlist
-/// order, read from that rendition's (already verified) playlist bytes.
+/// order, read from that rendition's (already verified) playlist bytes. An error is the video's
+/// own fault.
 pub fn rendition_members(list: &HashList, playlist: &[u8]) -> Result<Vec<String>> {
+    members_among(&list.file_index(), playlist)
+}
+
+/// [`rendition_members`], for whoever reads more than one playlist of a list.
+pub(crate) fn members_among(files: &FileIndex<'_>, playlist: &[u8]) -> Result<Vec<String>> {
     let text = std::str::from_utf8(playlist)
-        .map_err(|_| NodeError::Collection("playlist is not UTF-8".into()))?;
+        .map_err(|_| NodeError::Refused("playlist is not UTF-8".into()))?;
     let mut init = None;
     let mut segments = Vec::new();
-    for line in text.lines().map(|l| l.trim_end_matches('\r')) {
-        if let Some(rest) = line.strip_prefix("#EXT-X-MAP:") {
-            let uri = rest
-                .split_once("URI=\"")
-                .and_then(|(_, r)| r.split('"').next())
-                .unwrap_or("");
-            let f = list
+    for line in text.lines() {
+        let (tag, name) = playlist_line(line).map_err(NodeError::refused)?;
+        if tag == "EXT-X-MAP" {
+            let uri = name.unwrap_or("");
+            let f = files
                 .resolve(uri)
-                .ok_or_else(|| NodeError::Collection(format!("EXT-X-MAP {uri:?} not listed")))?;
+                .ok_or_else(|| NodeError::refused(format!("EXT-X-MAP {uri:?} not listed")))?;
             if f.role != Role::Init || init.replace(f.sha256.clone()).is_some() {
-                return Err(NodeError::Collection(
+                return Err(NodeError::Refused(
                     "playlist must name exactly one init".into(),
                 ));
             }
-        } else if !line.is_empty() && !line.starts_with('#') {
-            let f = list
-                .resolve(line)
-                .ok_or_else(|| NodeError::Collection(format!("segment {line:?} not listed")))?;
+        } else if tag.is_empty()
+            && let Some(name) = name
+        {
+            let f = files
+                .resolve(name)
+                .ok_or_else(|| NodeError::refused(format!("segment {name:?} not listed")))?;
             if f.role != Role::Segment {
-                return Err(NodeError::Collection(format!("{line:?} is not a segment")));
+                return Err(NodeError::refused(format!("{name:?} is not a segment")));
             }
             segments.push(f.sha256.clone());
         }
     }
-    let init = init.ok_or_else(|| NodeError::Collection("playlist has no EXT-X-MAP".into()))?;
+    let init = init.ok_or_else(|| NodeError::Refused("playlist has no EXT-X-MAP".into()))?;
     if segments.is_empty() {
-        return Err(NodeError::Collection("playlist has no segments".into()));
+        return Err(NodeError::Refused("playlist has no segments".into()));
     }
     let mut out = vec![init];
     out.extend(segments);
@@ -124,6 +130,7 @@ pub fn held_files(
         .filter(|f| !matches!(f.role, Role::Init | Role::Segment))
         .map(|f| f.sha256.clone())
         .collect();
+    let files = list.file_index();
     for r in &list.renditions {
         if only.is_some_and(|ids| !ids.contains(&r.id)) {
             continue;
@@ -133,14 +140,14 @@ pub fn held_files(
             .iter()
             .find(|f| f.name == r.playlist)
             .ok_or_else(|| NodeError::Collection(format!("no playlist for {}", r.id)))?;
-        out.extend(rendition_members(list, &store.get(&playlist.sha256)?)?);
+        out.extend(members_among(&files, &store.get(&playlist.sha256)?)?);
     }
     Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
-    use nfx_proto::hashlist::Rendition;
+    use nfx_proto::hashlist::{FileEntry, Rendition};
 
     use super::*;
 
@@ -164,6 +171,64 @@ mod tests {
 
     fn ids(v: &[&str]) -> Vec<String> {
         v.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn the_files_of_a_rendition_are_read_from_every_playlist_the_check_accepts() {
+        let vectors = include_str!("../../../spec/test-vectors/hashlist.json");
+        let v: serde_json::Value = serde_json::from_str(vectors).unwrap();
+        let list: HashList = serde_json::from_value(v["hashlist"].clone()).unwrap();
+        let files: Vec<String> = ["init-720.mp4", "seg0.m4s", "seg1.m4s", "seg2.m4s"]
+            .iter()
+            .filter_map(|name| list.files.iter().find(|f| f.name == *name))
+            .map(|f| f.sha256.clone())
+            .collect();
+        let mut without_quotes = false;
+        for p in v["valid_playlists"].as_array().unwrap() {
+            let (name, text) = (p["name"].as_str().unwrap(), p["playlist"].as_str().unwrap());
+            list.check_playlist(text.as_bytes()).unwrap();
+            if text.contains("#EXT-X-MAP") {
+                let members = rendition_members(&list, text.as_bytes());
+                assert_eq!(members.unwrap(), files, "{name}");
+                without_quotes |= !text.contains("#EXT-X-MAP:URI=\"");
+            }
+        }
+        assert!(without_quotes);
+        // An init that is not named, or named beside what no player may read, is no init.
+        let init = &files[0];
+        for map in [
+            "#EXT-X-MAP:BYTERANGE=\"1@0\"".to_owned(),
+            format!("#EXT-X-MAP:URI = \"{init}.mp4\""),
+        ] {
+            let text = format!("#EXTM3U\n{map}\n#EXTINF:2,\n{}.m4s\n", files[1]);
+            let members = rendition_members(&list, text.as_bytes());
+            assert!(matches!(members, Err(NodeError::Refused(_))), "{members:?}");
+        }
+    }
+
+    #[test]
+    fn a_long_playlist_is_read_with_one_look_through_a_long_list() {
+        let n: u64 = 60_000;
+        let mut l = list(&["1080p"]);
+        l.files = (0..n)
+            .map(|i| FileEntry {
+                name: i.to_string(),
+                role: if i == 0 { Role::Init } else { Role::Segment },
+                sha256: format!("{i:064x}"),
+                size: 1,
+                dur_ms: None,
+            })
+            .collect();
+        let mut text = format!("#EXTM3U\n#EXT-X-MAP:URI=\"{}.mp4\"\n", l.files[0].sha256);
+        for f in &l.files[1..] {
+            text += &format!("#EXTINF:2,\n{}.m4s\n", f.sha256);
+        }
+        let started = std::time::Instant::now();
+        let members = rendition_members(&l, text.as_bytes()).unwrap();
+        let took = started.elapsed();
+        assert!(members.iter().eq(l.files.iter().map(|f| &f.sha256)));
+        // Many times what it takes, and a fraction of what a search for each line takes.
+        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
     }
 
     #[test]

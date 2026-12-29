@@ -111,6 +111,7 @@ import {
   selectRenditions,
 } from './src/probe';
 import { MAX_REMOTE_CANDIDATES, filterRemoteSdp, filterRemoteSdpCounted } from './src/remote-sdp';
+import { playlistFiles } from './src/session-sources';
 import {
   DroppedPeers,
   LIMITS,
@@ -950,6 +951,14 @@ eq('probe defaults', [PROBE_TIMEOUT_MS, PROBE_CONCURRENCY, PROBE_MAX_BYTES], [80
   eq('initUrl: no map, the first segment', initUrl(`#EXTM3U\n# a comment\n\n#EXTINF:2,\n  ${seg(2)}  \n#EXTINF:2,\n${seg(3)}\n`, pl), `https://o.example/nfx/root/${seg(2)}`);
   eq('initUrl: neither', initUrl('#EXTM3U\n#EXT-X-ENDLIST\n', pl), null);
   eq('initUrl: an empty URI', initUrl('#EXTM3U\n#EXT-X-MAP:URI=""\n', pl), null);
+  eq('initUrl: a URI without quotes', initUrl(`#EXTM3U\n#EXT-X-MAP:URI=init.mp4,BYTERANGE="9@0"\n#EXTINF:2,\n${seg(1)}\n`, pl), 'https://o.example/nfx/root/init.mp4');
+  eq('initUrl: not one inside another value', initUrl(`#EXTM3U\n#EXT-X-MAP:NAME="a,URI=b",URI="init.mp4"\n#EXTINF:2,\n${seg(1)}\n`, pl), 'https://o.example/nfx/root/init.mp4');
+  eq('initUrl: a map without a URI first', initUrl(`#EXTM3U\n#EXT-X-MAP:BYTERANGE="9@0"\n#EXT-X-MAP:URI="init.mp4"\n#EXTINF:2,\n${seg(1)}\n`, pl), 'https://o.example/nfx/root/init.mp4');
+  eq('initUrl: only a map without a URI', initUrl(`#EXTM3U\n#EXT-X-MAP:BYTERANGE="9@0"\n#EXTINF:2,\n${seg(1)}\n`, pl), `https://o.example/nfx/root/${seg(1)}`);
+  // Read in one pass, this takes well under a millisecond; tried from every place in it, many seconds.
+  const started = performance.now();
+  eq('initUrl: a map with a long value and no attribute', initUrl(`#EXTM3U\n#EXT-X-MAP:${'A'.repeat(100_000)}\n#EXTINF:2,\n${seg(1)}\n`, pl), `https://o.example/nfx/root/${seg(1)}`);
+  eq('initUrl: read in one pass', performance.now() - started < 2_000, true);
 }
 {
   const many = new Map(Array.from({ length: 10 }, (_, i): [string, { held: false; why: string }] => [i === 0 ? 'x'.repeat(100) : `r${i}`, { held: false, why: 'HTTP 404' }]));
@@ -1352,6 +1361,7 @@ throws('vector beacon past its expiration', () => verifyBeacon(JSON.stringify(ve
     rendered_bytes_sha256: string;
     hashlist: { files: { name: string; sha256: string; size: number }[] };
     playlists: Record<string, string>;
+    valid_playlists: { name: string; playlist: string }[];
   };
   const bytes = new TextEncoder().encode(`${JSON.stringify(v.hashlist, null, 2)}\n`);
   eq('hash list vector bytes', sha256Hex(bytes), v.rendered_bytes_sha256);
@@ -1364,6 +1374,14 @@ throws('vector beacon past its expiration', () => verifyBeacon(JSON.stringify(ve
   const r720 = v.playlists['r720.m3u8'] ?? '';
   const under = `https://seed.example/nfx/${v.rendered_bytes_sha256}/`;
   eq('vector playlist: its init', initUrl(r720, `${under}${sha('r720.m3u8')}.m3u8`), `${under}${sha('init-720.mp4')}.mp4`);
+  // However a playlist that verifies is written (§3.1), its init and segments are found.
+  const media = v.valid_playlists.filter((p) => p.playlist.includes('#EXT-X-MAP:'));
+  eq('valid playlists: one names its init without quotes', media.some((p) => /#EXT-X-MAP:URI=[^"]/.test(p.playlist)), true);
+  for (const p of media) {
+    const [init, ...segments] = ['init-720.mp4', 'seg0.m4s', 'seg1.m4s', 'seg2.m4s'].map((n) => sha(n) ?? '');
+    eq(`valid playlist ${p.name}: its init`, initUrl(p.playlist, under), `${under}${init}.mp4`);
+    eq(`valid playlist ${p.name}: its files`, [...playlistFiles(p.playlist).keys()], [`${init}.mp4`, ...segments.map((s) => `${s}.m4s`)]);
+  }
   // And the playlist verifies under that URL, so open() may read it.
   eq('vector playlist verifies', list.check(`/nfx/${v.rendered_bytes_sha256}/${sha('r720.m3u8')}.m3u8`, new TextEncoder().encode(r720)), sha('r720.m3u8'));
   const master = v.playlists['master.m3u8'] ?? '';

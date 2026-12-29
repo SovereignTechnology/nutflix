@@ -326,6 +326,7 @@ fn hashlist_bytes_root_files_and_playlists() {
             .find(|f| f.sha256 == hex::encode(sha256(&data)));
         let entry = entry.unwrap_or_else(|| panic!("{name} is listed"));
         verify_file(&entry.sha256, &data).unwrap();
+        list.check_file(entry.role, &data).unwrap();
         let mut tampered = data.clone();
         tampered[0] ^= 1;
         assert!(verify_file(&entry.sha256, &tampered).is_err());
@@ -336,7 +337,12 @@ fn hashlist_bytes_root_files_and_playlists() {
         let bytes = text.as_str().unwrap().as_bytes();
         let entry = list.files.iter().find(|f| &f.name == name).unwrap();
         verify_file(&entry.sha256, bytes).unwrap();
-        list.check_playlist(bytes).unwrap();
+        list.check_file(entry.role, bytes).unwrap();
+    }
+    // So do playlists that other tools write (§3.1).
+    for case in v["valid_playlists"].as_array().unwrap() {
+        let checked = list.check_playlist(str_of(case, "playlist").as_bytes());
+        assert_eq!(checked, Ok(()), "{}", str_of(case, "name"));
     }
     // A playlist's content name identifies its rendition (NFX-10 §2 stream mapping).
     for r in &list.renditions {
@@ -385,6 +391,15 @@ fn every_invalid_hashlist_and_playlist_is_rejected() {
             "{name}"
         );
     }
+    for case in v["files"].as_array().unwrap() {
+        let name = str_of(case, "name");
+        let role: Role = serde_json::from_value(case["role"].clone()).unwrap();
+        let bytes = B64.decode(str_of(case, "bytes_b64")).unwrap();
+        assert!(list.check_file(role, &bytes).is_err(), "{name}");
+    }
+    // Only at its start does `#EXTM3U` make a file a playlist.
+    let cue = b"WEBVTT\n\n00:00.000 --> 00:01.000\n#EXTM3U\n";
+    list.check_file(Role::Subtitle, cue).unwrap();
 }
 
 #[test]

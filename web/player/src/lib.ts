@@ -599,7 +599,8 @@ async function openFrom(
     files,
     renditions: list.renditions.map((r) => ({ id: r.id, playlist: r.playlist, swarm: list.streamSwarmId(`/${root}/${r.playlist}.m3u8`) ?? null })),
   });
-  const here = keep === null ? new Map<string, { text: string; init: string | null }>() : await keep.startFiles(list.renditions, signal);
+  const listed = (playlist: string, bytes: Uint8Array): boolean => verifies(list, `/${root}/${playlist}.m3u8`)(bytes);
+  const here = keep === null ? new Map<string, { text: string; init: string | null }>() : await keep.startFiles(list.renditions, listed, signal);
   if (signal?.aborted) throw abortError(signal);
   // A hash list from the keep store names no origin that delivered it.
   const fromHttp = sources.isProvider(delivered) ? null : delivered;

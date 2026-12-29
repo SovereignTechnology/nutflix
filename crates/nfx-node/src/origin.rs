@@ -36,7 +36,7 @@ use crate::fetch::Anchor;
 use crate::limit::ConnLimits;
 use crate::node::Node;
 use crate::store::ContentStore;
-use crate::video::{check_held, held_files, meta_members, rendition_members};
+use crate::video::{check_held, held_files, members_among, meta_members};
 use crate::{NodeError, Result, unix_now};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -130,7 +130,8 @@ impl Origin {
         if !self.store.has(&root) {
             self.pull_into_store(manifest, &root, false).await?;
         }
-        let list = HashList::verify_for(&self.store.get(&root)?, manifest)?;
+        let list =
+            HashList::verify_for(&self.store.get(&root)?, manifest).map_err(NodeError::refused)?;
         let served = match only {
             None => None,
             Some(ids) => {
@@ -318,12 +319,13 @@ impl Origin {
         if self.store.has(sha) {
             return Ok(());
         }
-        pull.pull(manifest, sha, &*self.store).await?;
+        let pulled = pull.pull(manifest, sha, &*self.store).await;
+        // It may be here though another file that comes with it is refused, or came too late.
         if self.store.has(sha) {
-            Ok(())
-        } else {
-            Err(NodeError::Collection(format!("pull did not produce {sha}")))
+            return Ok(());
         }
+        pulled?;
+        Err(NodeError::Collection(format!("pull did not produce {sha}")))
     }
 }
 
@@ -543,6 +545,7 @@ fn rank(live: &mut [Source], scores: &BTreeMap<String, BTreeMap<String, i64>>, n
 ///   costs one attempt, not one per request.
 /// - A source that serves bytes the hash list does not name is forgotten
 ///   ([`NodeError::Poisoned`]).
+/// - A video that breaks NFX-05 ([`NodeError::Refused`]) is asked of no other source.
 /// - A source heard only over gossip ([`SwarmPull::learn_gossip`]) is evicted first and
 ///   never displaces one from a relay's beacon. A swarm member can announce under any
 ///   number of fresh keys at no cost, while relays budget beacons (NFX-04 §2).
@@ -732,6 +735,7 @@ impl SwarmPull {
                     self.cool(a, &seeder, 0);
                     return Ok(v);
                 }
+                Err(e @ NodeError::Refused(_)) => return Err(e),
                 Err(e) => {
                     if matches!(e, NodeError::Poisoned { .. }) {
                         self.forget(a, &seeder);
@@ -823,6 +827,7 @@ impl SwarmPull {
             }
             return Ok(());
         }
+        let files = list.file_index();
         for r in &list.renditions {
             let Some(playlist) = list.files.iter().find(|f| f.name == r.playlist) else {
                 continue;
@@ -830,7 +835,7 @@ impl SwarmPull {
             if !store.has(&playlist.sha256) {
                 self.node.fetch(&anchor, &meta, &[], store).await?;
             }
-            if rendition_members(&list, &store.get(&playlist.sha256)?)?
+            if members_among(&files, &store.get(&playlist.sha256)?)?
                 .iter()
                 .any(|m| m == sha)
             {
@@ -938,6 +943,32 @@ mod tests {
             tickets: BTreeMap::new(),
             cooldown_until,
             gossip,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_video_is_asked_of_no_other_source() {
+        let cfg = crate::node::NodeConfig {
+            no_portmapper: true,
+            ..Default::default()
+        };
+        let pull = SwarmPull::new(Arc::new(Node::spawn(cfg).await.unwrap()));
+        let two = ["first", "second"].map(|s| source(s, "nfx:testnet:1", 0, false));
+        for (a, e, asked) in [
+            ("refused", NodeError::Refused("its hash list".into()), 1),
+            ("away", NodeError::Transport("no answer".into()), 2),
+        ] {
+            let learned = two.to_vec();
+            pull.sources.write().unwrap().insert(a.to_owned(), learned);
+            let (mut first, mut n) = (Some(e), 0);
+            let got: Result<()> = pull
+                .each_source(a, |_| {
+                    n += 1;
+                    let e = first.take();
+                    async move { Err(e.unwrap_or_else(|| NodeError::Transport("the last".into()))) }
+                })
+                .await;
+            assert_eq!(n, asked, "{a}: {got:?}");
         }
     }
 

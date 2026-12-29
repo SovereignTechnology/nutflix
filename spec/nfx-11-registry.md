@@ -159,12 +159,12 @@ New codes are non-breaking (NFX-01 §4); clients MUST tolerate unknown ones.
 | Beacon content JSON Schema | `schemas/beacon-content.schema.json` |
 | Manifest event vector | `test-vectors/manifest.json` |
 | Beacon event vector | `test-vectors/beacon.json` |
-| Hash-list blob vector | `test-vectors/hashlist.json` |
+| Hash-list blob vector, and playlists that MUST be accepted (NFX-05 §3.1) | `test-vectors/hashlist.json` |
 | Open-mode manifest: an update that delists the licensed one, with a tag readers ignore (NFX-02 §6) | `test-vectors/manifest-open.json` |
 | Deletion of the manifest, and events that MUST be rejected as one (NFX-02 §6) | `test-vectors/deletion.json` |
 | Invalid-manifest vectors (signed; every one MUST be rejected) | `test-vectors/manifest-invalid.json` |
 | Invalid-beacon vectors (signed; every one MUST be rejected) and a beacon whose only endpoint is of an unknown type (NFX-03 §4) | `test-vectors/beacon-invalid.json` |
-| Hash lists and playlists that MUST be rejected (NFX-05) | `test-vectors/hashlist-invalid.json` |
+| Hash lists, playlists and other files that MUST be rejected (NFX-05 §§2–4) | `test-vectors/hashlist-invalid.json` |
 | iroh collections and tickets of the hash-list vector (NFX-06 §2) | `test-vectors/tickets.json` |
 | Canonical-JSON vectors | `test-vectors/canon.json` |
 | Voucher vector | `test-vectors/voucher.json` |
@@ -188,7 +188,7 @@ New codes are non-breaking (NFX-01 §4); clients MUST tolerate unknown ones.
 | Seeder ratings, valid (NFX-16 §1) | `test-vectors/ratings.json` |
 | Invalid seeder ratings (every one MUST be rejected; NFX-16 §1) | `test-vectors/ratings-invalid.json` |
 | Seeder rating scores (NFX-16 §4) | `test-vectors/ratings-scoring.json` |
-| Generator (source of truth) | `test-vectors/generate.py` (with `pay1.py`, `ratings.py`, `meshsig.py`, `stunad.py`, `lookup.py`, `filechan.py`) |
+| Generator (source of truth) | `test-vectors/generate.py` (with `pay1.py`, `ratings.py`, `meshsig.py`, `stunad.py`, `lookup.py`, `filechan.py`, `playlists.py`) |
 
 Vectors use throwaway keys whose *secret is published in the file* — never use them
 elsewhere. Regenerate and re-verify (needs `coincurve`):
@@ -376,3 +376,7 @@ UTF-16 code units. `test-vectors/canon.json` pins the edge cases.
 - 2026-12-23 — §7 lists five vector files it left out (`manifest-open.json`, `deletion.json`,
   `beacon-invalid.json`, `hashlist-invalid.json` and `tickets.json`) and the generator's
   `lookup.py`. No vector, kind, constant or schema changes.
+- 2026-12-28 — `hashlist.json` gains playlists that MUST be accepted (`valid_playlists`), and
+  `hashlist-invalid.json` a hash list and many playlists that MUST be rejected, and files that
+  MUST be because they hide a playlist (`files`): NFX-05 §§2, 3.1 and 4 as changed that day
+  (source `test-vectors/playlists.py`). No kind, constant or schema changes.

@@ -169,7 +169,7 @@ OpenSSH sets the socket's mode, not the directory's.
 | `rate_limited` | Too many requests, or `settings.set` again inside 10 s |
 | `too_large` | The frame is over the limit |
 | `unavailable` | The node cannot do it now (no relay connected, no node key, restarting) |
-| `denied` | The node will not do it (delete a published video's files; `shutdown` not allowed) |
+| `denied` | The node will not do it (keep a video that breaks NFX-05; delete a published video's files; `shutdown` not allowed) |
 | `internal` | The node failed; its stderr has the cause |
 
 ## 4. Methods
@@ -461,7 +461,10 @@ All take `{"a": "<address>"}`.
   `conflict`; held for another reason, it gains this one. Over the cap, or 100 videos held
   already: `over_cap`; nothing is evicted to make room. No relay has its manifest:
   `not_found`. No seeder served its hash list within the node's wait (60 s): `unavailable`.
-  With `seeding` off: `unavailable`.
+  Its hash list, a playlist, a thumbnail or a subtitle breaks NFX-05: `denied`, at once, as
+  every seeder has the same bytes; the node asks none when it has them already. With
+  `seeding` off: `unavailable`. The inits and segments are fetched after the reply. One that
+  breaks NFX-05 stops the fetch, and the video's `state` is `failed` from then on (§4.3).
 - `pause` stops fetching, announcing and seeding one video at once, and the node stops
   serving it from its origin and to browsers. Its iroh-blobs tags are dropped too, but its
   blobs leave the node's blob store only at the next garbage collection (one runs every

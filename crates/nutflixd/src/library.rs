@@ -149,6 +149,9 @@ pub enum LibraryError {
     /// Not now: no relay, no seeder in time, no key, or the node is shutting down.
     #[error("{0}")]
     Unavailable(String),
+    /// Never: the video itself breaks NFX-05, whoever serves it (what is wrong with it).
+    #[error("{0}")]
+    Broken(String),
     /// `kept.json` could not be written, or the store's files could not all be deleted.
     #[error(transparent)]
     Io(#[from] io::Error),
@@ -166,7 +169,7 @@ impl LibraryError {
             Self::NotFound => ErrorCode::NotFound,
             Self::Conflict(_) => ErrorCode::Conflict,
             Self::OverCap { .. } | Self::Full => ErrorCode::OverCap,
-            Self::Denied => ErrorCode::Denied,
+            Self::Denied | Self::Broken(_) => ErrorCode::Denied,
             Self::Pinned => ErrorCode::Pinned,
             Self::Unavailable(_) => ErrorCode::Unavailable,
             Self::Io(_) | Self::Node(_) => ErrorCode::Internal,
@@ -192,6 +195,7 @@ impl From<StartError> for LibraryError {
             StartError::Kept => Self::Conflict("the node keeps it already"),
             StartError::NotFound => Self::NotFound,
             StartError::Unavailable(why) => Self::Unavailable(why),
+            StartError::Broken(why) => Self::Broken(why),
             StartError::Refused => Self::Conflict("refused"),
             StartError::Released => {
                 Self::Unavailable("it was let go of while it was being started".into())
@@ -1998,6 +2002,7 @@ mod tests {
             ),
             (LibraryError::Full, ErrorCode::OverCap),
             (LibraryError::Denied, ErrorCode::Denied),
+            (LibraryError::Broken("refused".into()), ErrorCode::Denied),
             (LibraryError::Pinned, ErrorCode::Pinned),
             (
                 LibraryError::Unavailable("no relay".into()),
@@ -2025,6 +2030,10 @@ mod tests {
         assert_eq!(
             from(StartError::Unavailable("late".into())),
             ErrorCode::Unavailable
+        );
+        assert_eq!(
+            from(StartError::Broken("refused".into())),
+            ErrorCode::Denied
         );
         assert_eq!(from(StartError::Refused), ErrorCode::Conflict);
         assert_eq!(from(StartError::Released), ErrorCode::Unavailable);
