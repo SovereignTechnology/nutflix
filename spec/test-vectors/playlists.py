@@ -94,6 +94,8 @@ def playlist_vectors(media: str, master: str, *, init: str, segment: str, thumb:
         in_media("no-comma-between-attributes", one_comma, '#EXT-X-KEY:KEYFORMAT="a"METHOD=NONE'),
         in_media("space-after-a-comma", one_comma, "#EXT-X-KEY:METHOD=NONE, IV=0"),
         in_media("comma-at-the-end", one_comma, "#EXT-X-KEY:METHOD=NONE,"),
+        in_media("long-plain-value", "a value that is no attribute list has at most 200 bytes, not characters",
+                 "#EXT-X-MAP:" + 100 * "é" + "a"),
         # 4. Addresses.
         in_media("two-listed-uris", "a tag has at most one `URI`, whatever they name",
                  f'#EXT-X-MAP:URI="{init}",URI="{init}"'),
@@ -154,7 +156,7 @@ def playlist_vectors(media: str, master: str, *, init: str, segment: str, thumb:
                  "#EXT-X-PROGRAM-DATE-TIME:2026-09-21T14:13:20.000+00:00",
                  '#EXT-X-DATERANGE:ID="a",START-DATE="2026-09-21T14:13:20Z",SCTE35-OUT=0xFC30,X-RATIO="16:9"',
                  f'#EXT-X-PART:DURATION=0.5,URI="{segment}",BYTERANGE="8@0"', "#EXT-X-BYTERANGE:8@0",
-                 "#EXT-X-CUE-OUT:30", "#EXT-NOTE_1:plain text, a/b"),
+                 "#EXT-X-CUE-OUT:30", "#EXT-NOTE_1:plain text, a/b", "#EXT-NOTE_2:" + 100 * "é"),
         in_master("master-tags", "tags no packager here writes",
                   '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="English: stereo",LANGUAGE="en",DEFAULT=YES,'
                   f'CHANNELS="2",URI="{variant}"',

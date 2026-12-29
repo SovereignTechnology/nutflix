@@ -122,7 +122,8 @@ know. Letters and digits are ASCII throughout.
      `,` and nothing else between two of them, and nothing after the last. A name is one or
      more upper-case letters, digits and `-`. A value either stands in double quotes and has
      none inside, or is one or more letters, digits, `-`, `.` and `_`.
-   - Any other value is plain text that (4) allows.
+   - Any other value is plain text that (4) allows, at most 200 bytes of it: a reader that
+     looks for an attribute at every place in it takes ever longer for a long one.
 4. **Addresses.** Only the attribute `URI` names a file. A tag has at most one, and its value
    is a content name listed in `files`, in quotes or not. An attribute that is not `URI` but
    whose name, with its digits left out, ends in `URI` or `X-ASSET-LIST` (`SERVER-URI`,

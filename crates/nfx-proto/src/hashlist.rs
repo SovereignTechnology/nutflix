@@ -295,6 +295,10 @@ pub fn playlist_line(line: &str) -> Result<(&str, Option<&str>)> {
     read_line(line).map_err(|reason| Error::Playlist(reason.into()))
 }
 
+/// The most bytes of a tag's value that is no attribute list (NFX-05 §3.1). A player may look for
+/// an attribute at every place in such a value, and a long one would hold up the page it runs in.
+const MAX_PLAIN_VALUE: usize = 200;
+
 /// A playlist's line after the first (NFX-05 §3.1): its tag's name, empty when it is none, and
 /// the one address in it, for the caller to look up. An error says why the line is refused.
 fn read_line(line: &str) -> core::result::Result<(&str, Option<&str>), &'static str> {
@@ -331,6 +335,9 @@ fn read_line(line: &str) -> core::result::Result<(&str, Option<&str>), &'static 
         return no_address(title).map(|()| (tag, None));
     }
     if !value.contains(['=', '"']) {
+        if value.len() > MAX_PLAIN_VALUE {
+            return Err("a long value that is no attribute list");
+        }
         return no_address(value).map(|()| (tag, None));
     }
     let mut uri = None;
