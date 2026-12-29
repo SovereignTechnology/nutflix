@@ -138,16 +138,16 @@ export async function probeStatus(
 }
 
 /**
- * The URL of a media playlist's init (its `#EXT-X-MAP` URI), resolved against the
+ * The URL of a media playlist's init (its first `#EXT-X-MAP` URI), resolved against the
  * playlist's own URL; without one, its first media segment's, which is then what tells
  * whether the origin holds the rendition. Null when it names neither. `text` must be a
  * playlist that verified against the hash list (NFX-05 §3 makes its URIs content names).
  */
 export function initUrl(text: string, playlistUrl: string): string | null {
   const lines = text.split(/\r\n|\r|\n/).map((l) => l.trim());
-  const map = lines.find((l) => l.startsWith('#EXT-X-MAP:'));
+  const inits = lines.filter((l) => l.startsWith('#EXT-X-MAP:')).map(tagUri);
   const first = lines.find((l) => l !== '' && !l.startsWith('#'));
-  const uri = (map === undefined ? null : tagUri(map)) ?? first;
+  const uri = inits.find((u) => u !== null) ?? first;
   if (uri === undefined || uri === '') return null;
   try {
     return new URL(uri, playlistUrl).href;

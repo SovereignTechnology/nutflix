@@ -953,6 +953,12 @@ eq('probe defaults', [PROBE_TIMEOUT_MS, PROBE_CONCURRENCY, PROBE_MAX_BYTES], [80
   eq('initUrl: an empty URI', initUrl('#EXTM3U\n#EXT-X-MAP:URI=""\n', pl), null);
   eq('initUrl: a URI without quotes', initUrl(`#EXTM3U\n#EXT-X-MAP:URI=init.mp4,BYTERANGE="9@0"\n#EXTINF:2,\n${seg(1)}\n`, pl), 'https://o.example/nfx/root/init.mp4');
   eq('initUrl: not one inside another value', initUrl(`#EXTM3U\n#EXT-X-MAP:NAME="a,URI=b",URI="init.mp4"\n#EXTINF:2,\n${seg(1)}\n`, pl), 'https://o.example/nfx/root/init.mp4');
+  eq('initUrl: a map without a URI first', initUrl(`#EXTM3U\n#EXT-X-MAP:BYTERANGE="9@0"\n#EXT-X-MAP:URI="init.mp4"\n#EXTINF:2,\n${seg(1)}\n`, pl), 'https://o.example/nfx/root/init.mp4');
+  eq('initUrl: only a map without a URI', initUrl(`#EXTM3U\n#EXT-X-MAP:BYTERANGE="9@0"\n#EXTINF:2,\n${seg(1)}\n`, pl), `https://o.example/nfx/root/${seg(1)}`);
+  // Read in one pass, this takes well under a millisecond; tried from every place in it, many seconds.
+  const started = performance.now();
+  eq('initUrl: a map with a long value and no attribute', initUrl(`#EXTM3U\n#EXT-X-MAP:${'A'.repeat(100_000)}\n#EXTINF:2,\n${seg(1)}\n`, pl), `https://o.example/nfx/root/${seg(1)}`);
+  eq('initUrl: read in one pass', performance.now() - started < 2_000, true);
 }
 {
   const many = new Map(Array.from({ length: 10 }, (_, i): [string, { held: false; why: string }] => [i === 0 ? 'x'.repeat(100) : `r${i}`, { held: false, why: 'HTTP 404' }]));
