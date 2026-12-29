@@ -59,7 +59,8 @@ impl Nutflixd {
         if let Some(state) = state {
             cmd.arg("--state").arg(state);
         }
-        let log = File::create(root.join(log)).unwrap();
+        let log_path = root.join(log);
+        let log = File::create(&log_path).unwrap();
         // Guarded from here on: a failed assertion below must not leave it running.
         let mut nutflixd = Self(
             cmd.stdout(Stdio::null())
@@ -71,7 +72,8 @@ impl Nutflixd {
         while TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err() {
             assert!(
                 nutflixd.0.try_wait().unwrap().is_none(),
-                "nutflixd exited before listening"
+                "nutflixd exited before listening: {}",
+                std::fs::read_to_string(&log_path).unwrap_or_default()
             );
             assert!(Instant::now() < deadline, "nutflixd did not listen in time");
             std::thread::sleep(Duration::from_millis(50));
