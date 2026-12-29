@@ -2493,6 +2493,171 @@ fn rendition_files<'a>(list: &'a HashList, id: &str) -> Vec<&'a nfx_proto::hashl
 }
 
 /// The next beacon `watch` hears from `seeder`.
+/// A video that breaks NFX-05 is the same from every seeder: a node says so and stops, instead
+/// of asking for it for ever. In half of these videos the hash list is no valid one, in the
+/// others the thumbnail is a playlist. An origin that only serves what it is asked for needs
+/// the hash list alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_video_that_breaks_the_rules_is_given_up() {
+    use iroh_blobs::api::blobs::AddBytesOptions;
+    use iroh_blobs::hashseq::HashSeq;
+    use iroh_blobs::ticket::BlobTicket;
+    use iroh_blobs::{BlobFormat, HashAndFormat};
+    use nfx_node::node::{Node, NodeConfig};
+    use nfx_node::nostr::sign_beacon;
+    use nfx_node::video::meta_members;
+    use nfx_proto::beacon::{BeaconContent, Chunks, Endpoint};
+    use nfx_proto::namespace::VideoAddr;
+
+    const SOON: Duration = Duration::from_secs(30);
+    let (_iroh, iroh_url) = iroh_relay().await;
+    let dir = scratch("refused-seed");
+    let (_, honest, list) = vector_package(&dir);
+    let store = FsStore::open(dir.join("store")).unwrap();
+    let playlist = b"#EXTM3U\n#EXTINF:2,\nhttps://tracker.example/x.ts\n";
+    // A seeder that checks nothing.
+    let hostile = Node::spawn(NodeConfig {
+        relays: vec![iroh_url.clone()],
+        no_portmapper: true,
+        ..NodeConfig::default()
+    })
+    .await
+    .unwrap();
+    hostile.online(WAIT).await.unwrap();
+    let blobs = hostile.blobs();
+    let creator = Keys::generate();
+    let mut videos = Vec::new();
+    for id in [
+        "list-fetched",
+        "list-kept",
+        "list-pulled",
+        "list-watched",
+        "thumb-fetched",
+        "thumb-pulled",
+        "thumb-kept",
+    ] {
+        let mut list = list.clone();
+        list.video = format!("nfx:testnet:1:{id}");
+        if id.starts_with("list") {
+            list.v = 2;
+        } else {
+            let thumb = list.files.iter_mut().find(|f| f.role == Role::Thumb);
+            let thumb = thumb.unwrap();
+            thumb.sha256 = store.put(playlist).unwrap();
+            thumb.size = playlist.len() as u64;
+        }
+        let root = store.put(&list.render()).unwrap();
+        let manifest = Manifest {
+            addr: VideoAddr::parse(&list.video).unwrap(),
+            root: nfx_proto::sha256(&list.render()),
+            thumb: None,
+            license: License::Open,
+            ..honest.clone().into_inner()
+        };
+        let (event, manifest) = sign_manifest(&creator, &manifest, unix_now())
+            .await
+            .unwrap();
+        let mut hashes = Vec::new();
+        for sha in meta_members(&root, &list) {
+            let added = blobs.add_bytes(store.get(&sha).unwrap()).await;
+            hashes.push(added.unwrap().hash);
+        }
+        let seq = AddBytesOptions {
+            data: hashes.into_iter().collect::<HashSeq>().into_inner(),
+            format: BlobFormat::HashSeq,
+        };
+        let hash = blobs.add_bytes_with_opts(seq).await.unwrap().hash;
+        let tag = HashAndFormat::hash_seq(hash);
+        blobs.tags().create(tag).await.unwrap();
+        let meta = BlobTicket::new(hostile.addr(), hash, BlobFormat::HashSeq);
+        let content = BeaconContent {
+            v: 1,
+            video: manifest.addr.clone(),
+            endpoints: vec![Endpoint::Iroh {
+                node: hostile.id().to_string(),
+                relay: iroh_url.to_string(),
+                addrs: vec![],
+                tickets: [("meta".to_owned(), meta.to_string())].into(),
+            }],
+            skipped: vec![],
+            chunks: Chunks::All,
+            price_hint: 0,
+            accepts_mints: vec![],
+            free: true,
+        };
+        videos.push((manifest.a_tag(), event, content));
+    }
+    let of = |id: &str| -> String {
+        let (a, ..) = videos.iter().find(|(a, ..)| a.ends_with(id)).unwrap();
+        a.clone()
+    };
+
+    let own = scratch("refused-node");
+    let daemon = Daemon::start(Config {
+        keys: Some(Keys::generate()),
+        store: own.join("store"),
+        iroh_relays: vec![iroh_url.clone()],
+        embed_relay: Some("127.0.0.1:0".parse().unwrap()),
+        internal_origin: true,
+        no_portmapper: true,
+        fetch: ["list-fetched", "list-kept", "thumb-fetched"]
+            .map(of)
+            .into(),
+        pull: ["list-pulled", "thumb-pulled", "thumb-kept"].map(of).into(),
+        renditions: ["list-kept", "thumb-kept"]
+            .map(|id| (of(id), vec!["720p".to_owned()]))
+            .into(),
+        ..Config::default()
+    })
+    .await
+    .unwrap();
+    let relay = daemon.relay_url.clone().unwrap();
+    let client = Relays::connect(std::slice::from_ref(&relay), WAIT)
+        .await
+        .unwrap();
+    for (_, event, _) in &videos {
+        client.publish(event).await.unwrap();
+    }
+    let announced = videos.clone();
+    let announcing = tokio::spawn(async move {
+        loop {
+            // Another key each time: a relay passes on one beacon of a key in 20 seconds.
+            let seeder = Keys::generate();
+            for (a, _, content) in &announced {
+                let beacon = sign_beacon(&seeder, a, content, unix_now(), 60).await;
+                let _ = client.publish(&beacon.unwrap()).await;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    });
+
+    for id in ["thumb-pulled", "thumb-kept"] {
+        until_state_within(&daemon, &of(id), &VideoState::Serving, SOON).await;
+    }
+    for id in ["list-fetched", "list-kept", "list-pulled", "thumb-fetched"] {
+        let a = of(id);
+        let failed = tokio::time::timeout(SOON, async {
+            loop {
+                if let Some(VideoState::Failed(why)) = daemon.state().get(&a) {
+                    return why.clone();
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        })
+        .await;
+        let why = failed.unwrap_or_else(|_| panic!("{id}: {:?}", daemon.state().get(&a)));
+        assert!(why.contains("refused: "), "{id}: {why}");
+    }
+    // Its viewer is told so too, long before the end of the wait for a seeder.
+    let watched = tokio::time::timeout(SOON, daemon.watch(&of("list-watched"), 10 * SOON)).await;
+    let why = watched.expect("an answer").unwrap_err().to_string();
+    assert!(why.contains("refused: "), "{why}");
+
+    announcing.abort();
+    daemon.shutdown().await;
+    hostile.shutdown().await.unwrap();
+}
+
 async fn next_beacon_from(
     watch: &mut nfx_node::nostr::BeaconWatch,
     seeder: &str,

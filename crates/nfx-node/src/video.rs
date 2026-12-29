@@ -31,10 +31,11 @@ pub fn meta_members(root_hex: &str, list: &HashList) -> Vec<String> {
 }
 
 /// The sha256 values of one rendition's collection: init, then segments in playlist
-/// order, read from that rendition's (already verified) playlist bytes.
+/// order, read from that rendition's (already verified) playlist bytes. An error is the video's
+/// own fault.
 pub fn rendition_members(list: &HashList, playlist: &[u8]) -> Result<Vec<String>> {
     let text = std::str::from_utf8(playlist)
-        .map_err(|_| NodeError::Collection("playlist is not UTF-8".into()))?;
+        .map_err(|_| NodeError::Refused("playlist is not UTF-8".into()))?;
     let mut init = None;
     let mut segments = Vec::new();
     for line in text.lines().map(|l| l.trim_end_matches('\r')) {
@@ -45,25 +46,25 @@ pub fn rendition_members(list: &HashList, playlist: &[u8]) -> Result<Vec<String>
                 .unwrap_or("");
             let f = list
                 .resolve(uri)
-                .ok_or_else(|| NodeError::Collection(format!("EXT-X-MAP {uri:?} not listed")))?;
+                .ok_or_else(|| NodeError::Refused(format!("EXT-X-MAP {uri:?} not listed")))?;
             if f.role != Role::Init || init.replace(f.sha256.clone()).is_some() {
-                return Err(NodeError::Collection(
+                return Err(NodeError::Refused(
                     "playlist must name exactly one init".into(),
                 ));
             }
         } else if !line.is_empty() && !line.starts_with('#') {
             let f = list
                 .resolve(line)
-                .ok_or_else(|| NodeError::Collection(format!("segment {line:?} not listed")))?;
+                .ok_or_else(|| NodeError::Refused(format!("segment {line:?} not listed")))?;
             if f.role != Role::Segment {
-                return Err(NodeError::Collection(format!("{line:?} is not a segment")));
+                return Err(NodeError::Refused(format!("{line:?} is not a segment")));
             }
             segments.push(f.sha256.clone());
         }
     }
-    let init = init.ok_or_else(|| NodeError::Collection("playlist has no EXT-X-MAP".into()))?;
+    let init = init.ok_or_else(|| NodeError::Refused("playlist has no EXT-X-MAP".into()))?;
     if segments.is_empty() {
-        return Err(NodeError::Collection("playlist has no segments".into()));
+        return Err(NodeError::Refused("playlist has no segments".into()));
     }
     let mut out = vec![init];
     out.extend(segments);

@@ -1531,13 +1531,15 @@ impl Shared {
         let root = manifest.root_hex();
         let bytes = loop {
             while pull && !self.store.has(&root) {
-                if self
+                let fetched = self
                     .pull
                     .fetch_renditions(manifest, &*self.store, Some(&[]))
-                    .await
-                    .is_err()
+                    .await;
+                // A file the list names may have failed after the list itself came in.
+                if let Err(e) = fetched
+                    && !self.store.has(&root)
                 {
-                    tokio::time::sleep(RETRY).await;
+                    retry(e).await?;
                 }
             }
             match self.store.get(&root) {
@@ -1856,13 +1858,12 @@ impl Shared {
         loop {
             if !self.has_held(manifest, held.as_deref()) {
                 self.set(a, VideoState::Fetching);
-                while self
+                while let Err(e) = self
                     .pull
                     .fetch_renditions(manifest, &*self.store, held.as_deref())
                     .await
-                    .is_err()
                 {
-                    tokio::time::sleep(RETRY).await;
+                    retry(e).await?;
                 }
             }
             match self.seed_and_announce(a, manifest, held.clone()).await {
@@ -1923,12 +1924,8 @@ impl Shared {
         self.check_revision(&a, &manifest)?;
         self.set(&a, VideoState::Fetching);
         let held = self.held(&a, &manifest, true).await?;
-        while origin
-            .hold_renditions(&manifest, held.as_deref())
-            .await
-            .is_err()
-        {
-            tokio::time::sleep(RETRY).await;
+        while let Err(e) = origin.hold_renditions(&manifest, held.as_deref()).await {
+            retry(e).await?;
         }
         if self.admit_swarms(&manifest, held.as_deref()).await == Admission::Withdrawn {
             self.withdrawn_at_admission(&a, &manifest).await;
@@ -1955,6 +1952,16 @@ impl Shared {
             .await;
         Ok(())
     }
+}
+
+/// Waits before a fetch that failed with `e` is tried again: an error when that is no use,
+/// because the video itself is refused, whoever serves it.
+async fn retry(e: nfx_node::NodeError) -> Result<()> {
+    if matches!(e, nfx_node::NodeError::Refused(_)) {
+        return Err(e.into());
+    }
+    tokio::time::sleep(RETRY).await;
+    Ok(())
 }
 
 /// Stops answering lookups for a video when its seeding ends, however it ends.
@@ -2674,8 +2681,8 @@ impl Daemon {
             };
             shared.resolved(a);
             let held = shared.held(a, &manifest, true).await?;
-            while origin.hold(&manifest).await.is_err() {
-                tokio::time::sleep(RETRY).await;
+            while let Err(e) = origin.hold(&manifest).await {
+                retry(e).await?;
             }
             Ok::<_, Error>((manifest, held))
         };

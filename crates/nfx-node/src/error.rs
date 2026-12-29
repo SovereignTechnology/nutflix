@@ -11,6 +11,10 @@ pub enum NodeError {
         expected: String,
         got: String,
     },
+    /// The video itself breaks NFX-05: its hash list does, or a file with the very bytes the list
+    /// names. Every source has the same bytes, so asking another, or later, is no use.
+    #[error("refused: {0}")]
+    Refused(String),
     /// A collection's shape does not match the hash list (count or order).
     #[error("collection mismatch: {0}")]
     Collection(String),
@@ -26,6 +30,11 @@ pub enum NodeError {
 impl NodeError {
     pub(crate) fn transport(e: impl std::fmt::Display) -> Self {
         Self::Transport(e.to_string())
+    }
+
+    /// What is wrong with bytes that are the ones the manifest or its hash list names.
+    pub(crate) fn refused(e: impl std::fmt::Display) -> Self {
+        Self::Refused(e.to_string())
     }
 
     pub(crate) fn relay(e: impl std::fmt::Display) -> Self {

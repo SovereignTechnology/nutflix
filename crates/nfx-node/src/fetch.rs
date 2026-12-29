@@ -126,7 +126,8 @@ pub struct Anchor<'a> {
 impl Node {
     /// Fetch the `meta` collection and the named renditions into `dest`. Returns the
     /// verified hash list. On a sha256 mismatch the peer is reported as
-    /// [`NodeError::Poisoned`] and should be discarded; nothing unverified is stored.
+    /// [`NodeError::Poisoned`] and should be discarded; nothing unverified is stored. A video
+    /// that breaks NFX-05, whoever serves it, is [`NodeError::Refused`].
     ///
     /// Files already in `dest` (each verified when it was stored) are not fetched again, so
     /// a retry after a failure goes on where the failed transfer stopped. One that came with
@@ -188,7 +189,8 @@ impl Node {
         let mut root = [0u8; 32];
         hex::decode_to_slice(anchor.root, &mut root)
             .map_err(|_| NodeError::Collection("root is not hex".into()))?;
-        let list = HashList::verify(&list_bytes, &root, anchor.video, anchor.segs)?;
+        let list = HashList::verify(&list_bytes, &root, anchor.video, anchor.segs)
+            .map_err(NodeError::refused)?;
         let index: BTreeMap<&str, &FileEntry> =
             list.files.iter().map(|f| (f.sha256.as_str(), f)).collect();
 
@@ -213,7 +215,8 @@ impl Node {
                 .fetch_member(&conn, *hash, entry.size, &deadline, anchor.root)
                 .await?;
             check_sha(&bytes, sha, &format!("meta member {i}"))?;
-            list.check_file(entry.role, &bytes)?;
+            list.check_file(entry.role, &bytes)
+                .map_err(NodeError::refused)?;
             dest.put_verified(sha, &bytes)?;
         }
 
@@ -259,7 +262,8 @@ impl Node {
                     .fetch_member(&conn, *hash, entry.size, &deadline, anchor.root)
                     .await?;
                 check_sha(&bytes, sha, &format!("{id} member {i}"))?;
-                list.check_file(entry.role, &bytes)?;
+                list.check_file(entry.role, &bytes)
+                    .map_err(NodeError::refused)?;
                 dest.put_verified(sha, &bytes)?;
             }
         }
@@ -387,7 +391,7 @@ fn held(dest: &dyn ContentStore, list: &HashList, entry: &FileEntry) -> Result<b
     if checked.is_err() && dest.get(sha).is_err() {
         return Ok(false);
     }
-    checked?;
+    checked.map_err(NodeError::refused)?;
     Ok(true)
 }
 
@@ -447,6 +451,7 @@ mod tests {
     use iroh_blobs::api::blobs::AddBytesOptions;
     use nfx_proto::Verified;
     use nfx_proto::event::Event;
+    use nfx_proto::hashlist::Role;
     use nfx_proto::manifest::Manifest;
     use serde_json::Value;
 
@@ -785,7 +790,7 @@ mod tests {
             let fetched = node.fetch(&anchor, &meta, &renditions, &dest).await;
             let sha = hex::encode(sha256(&hidden));
             assert!(!dest.has(&sha), "{name} is stored");
-            assert!(matches!(fetched, Err(NodeError::Nfx(_))), "{fetched:?}");
+            assert!(matches!(fetched, Err(NodeError::Refused(_))), "{fetched:?}");
 
             // Here already, from another video: alone, then with the whole rendition.
             let dest = FsStore::open(tmp(&format!("held-{name}"))).unwrap();
@@ -794,8 +799,50 @@ mod tests {
                     dest.put(&store.get(sha).unwrap()).unwrap();
                 }
                 let fetched = node.fetch(&anchor, &meta, &renditions, &dest).await;
-                assert!(matches!(fetched, Err(NodeError::Nfx(_))), "{fetched:?}");
+                assert!(matches!(fetched, Err(NodeError::Refused(_))), "{fetched:?}");
             }
+        }
+        node.shutdown().await.unwrap();
+        seeder.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_video_that_breaks_the_rules_is_refused_whoever_serves_it() {
+        let (store, manifest, honest) = vector(&tmp("refused-seed"));
+        let (seeder, node) = (fetcher().await, fetcher().await);
+        let old = HashList {
+            v: 2,
+            ..honest.clone()
+        };
+        let elsewhere = b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nhttps://tracker.example/x.m3u8\n";
+        let mut no_init = honest.clone();
+        for f in &mut no_init.files {
+            if f.role == Role::Init {
+                f.role = Role::Thumb;
+            }
+        }
+        for (what, list) in [
+            ("list", old),
+            (
+                "master",
+                with_file(&store, &honest, "master.m3u8", elsewhere),
+            ),
+            ("rendition", no_init),
+        ] {
+            let root = store.put(&list.render()).unwrap();
+            let meta = unchecked(&seeder, &store, &meta_members(&root, &list)).await;
+            let anchor = Anchor {
+                root: &root,
+                video: &manifest.addr,
+                segs: manifest.segs,
+            };
+            let dest = FsStore::open(tmp(&format!("refused-{what}"))).unwrap();
+            let renditions = [("720p".to_owned(), meta.clone())];
+            let fetched = node.fetch(&anchor, &meta, &renditions, &dest).await;
+            assert!(
+                matches!(fetched, Err(NodeError::Refused(_))),
+                "{what}: {fetched:?}"
+            );
         }
         node.shutdown().await.unwrap();
         seeder.shutdown().await.unwrap();
