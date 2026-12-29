@@ -82,40 +82,56 @@ local to one machine and is not an NFX protocol document. Tracking issue: #135.
    build option (`tray`), so that the window's own build has no D-Bus crate in it.
 10. **The window sandboxes itself; the tray helper does not.** Before it connects to the
     display, while it is the only thread, the window makes itself not dumpable, sets
-    `no_new_privs`, and applies a Landlock ruleset. It reads only places the user cannot
-    write (libraries and data under `/usr`, named files under `/etc`, `/dev/dri`, the
-    window's own `/proc` entry) and, on X11 only, the one X authority file. It reads its
-    settings file before that, making it first if it is missing, and may then only write
-    that one file in place: the ruleset grants writing and truncating on the file itself
+    `no_new_privs`, and applies a Landlock ruleset and a seccomp filter. It reads only places the user cannot
+    write (libraries and data under `/usr`, named files and directories under `/etc`, the
+    graphics card's devices and what `/sys` says of devices, by which the drivers find
+    the card, and the window's own `/proc` entry) and, on X11 only, the one X authority
+    file. It has no settings file yet, so it writes to no file but those devices. Once
+    it has one, it reads that before the ruleset, making it first if it is missing, and
+    may then only write that one file in place: the ruleset grants writing and
+    truncating on the file itself
     and no right on its directory, so the window can neither open nor remove any other
     file there. A write cut short leaves settings the next window reads as the defaults.
-    It executes nothing and opens no TCP connection (Landlock ABI 4). It reaches no
-    abstract Unix socket made outside its sandbox (`LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET`,
-    ABI 6) and, from kernel 7.1 (ABI 9), only two pathname Unix sockets, each granted
-    `LANDLOCK_ACCESS_FS_RESOLVE_UNIX` on the socket file itself: the control socket it
-    attaches to and the display's socket (`$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY`, or
-    `/tmp/.X11-unix/X<n>` on X11). From kernel 7.2 (ABI 10) it sends no UDP: the ruleset
-    handles `LANDLOCK_ACCESS_NET_BIND_UDP` and `LANDLOCK_ACCESS_NET_CONNECT_SEND_UDP` and
-    grants neither. The session bus is not among the sockets. The `a11y` build must add it
-    and the accessibility bus, whose address it asks the session bus for before it
-    sandboxes; where that bus listens on an abstract socket, that build leaves out the
-    abstract-socket scope as well. A node whose socket is made again is reached by opening
-    the window again. The window shows which of these the kernel gave it. Wherever the
-    kernel has Landlock, a compromised window can neither read nor write a key or the seed
-    itself, wherever `--key` points, short of naming the X authority file or the window's
-    settings file, or a hard link to one of them, as the key. Before Landlock ABI 3
-    (kernel 6.2) it can still empty a key its user may write, with `truncate(2)`, which
-    Landlock there does not control. Having another program of the user read the key is
-    closed only under Wayland, on kernel 7.1 or later, in the default build, and with a
+    It executes nothing and makes no network socket, on any kernel: the filter refuses
+    `execve`, every `socket` but a Unix one, and `io_uring`, which makes sockets
+    without that call. Landlock's rules for TCP (ABI 4) and UDP (ABI 10) are set as
+    well and grant nothing; alone they would leave out multipath TCP, and UDP before
+    kernel 7.2. Under Wayland it reaches no abstract Unix socket made outside its
+    sandbox (`LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET`, ABI 6). On X11 that scope is left off:
+    libxcb tries the display's abstract name before its file and goes on to the file only
+    when nothing listens there, so with the scope no window opens. From kernel 7.1 (ABI 9)
+    it reaches only two pathname Unix sockets, by `LANDLOCK_ACCESS_FS_RESOLVE_UNIX`:
+    the display's (`$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY`, or `/tmp/.X11-unix/X<n>` on X11),
+    granted on the socket file itself, and the control socket it attaches to. That one is
+    granted on its directory when this is closed to other users and holds nothing but the
+    socket and the node's `control.lock`, so that a node, or an `ssh -L`, that makes its
+    socket again there is reached, and how a publish went can still be asked. Where it
+    holds anything else, only the socket file there is now is granted. The session
+    bus is not among the sockets. The `a11y` build needs it, and the accessibility bus,
+    which may be started only later and may listen on an abstract socket. Over the
+    session bus every program of the user can be reached or started, so closing the
+    others would stop no one there: that build handles neither
+    `LANDLOCK_ACCESS_FS_RESOLVE_UNIX` nor the abstract-socket scope, and its window
+    says that it can reach other programs' sockets, as one on X11 does. A node whose socket
+    is made again beside other files, or in a directory made again, is reached by opening the
+    window again. The window shows which of these the kernel gave it, and does not open when
+    the kernel has one and refuses it. Wherever the kernel has Landlock, a compromised
+    window can neither read nor write a key or the seed itself, wherever `--key` points,
+    short of naming the X authority file or the window's settings file, or a hard link to
+    one of them, as the key. Before Landlock ABI 3 (kernel 6.2) it can still empty a key its user may
+    write, with `truncate(2)`, which Landlock there does not control. Having another
+    program of the user read the key is closed only under Wayland, on kernel 7.1 or
+    later, in the default build, and with a
     compositor that lets no ordinary client type into other windows. Elsewhere it stays
     open: on X11 any client of the display can send keys to another window (XTEST); before
     7.1, or in the `a11y` build, the window can reach the session bus and have the user's
     service manager start an unsandboxed program. A sandboxed window cannot start a
     program, so when no node is running the window comes up unsandboxed with nothing but
     the offer to start one: it attaches to no node and reads nothing from any network.
-    Once the user starts a node, the window starts itself again, and the new window finds
-    that node and sandboxes itself before it connects to the display. A node that stops
-    while the window is open is started by opening the window again. Landlock carries over
+    Once a node listens there, the window starts itself again in the same process, and the
+    new window finds that node and sandboxes itself before it connects to the display. A
+    display over TCP (`ssh -X`) is refused with a message. A node that stops while the
+    window is open is started by opening the window again. Landlock carries over
     to every process a sandboxed one starts, and a node or window started under it would
     be crippled, so the tray helper, which starts the window, takes only not-dumpable and
     `no_new_privs`. A ruleset would buy it little: it holds a D-Bus session, through which
@@ -142,7 +158,7 @@ local to one machine and is not an NFX protocol document. Tracking issue: #135.
 |---|---|---|
 | Hostile titles, relays and peers | Forgery (signatures, sha256), markup and links, a video larger than the cap | A relay that withholds events, or learns the node's IP address and what it asks for |
 | Another user of the machine | Everything: the directory, the socket's mode, the uid check | |
-| A compromised window | Opening, overwriting or removing a key or the seed file itself, and emptying one from Landlock ABI 3 (kernel 6.2), each only where the kernel has Landlock and unless the key is the X authority file on X11 or the window's settings file, or a hard link to one of them; having another program of the user read a key, under Wayland on kernel 7.1 or later, in the default build, with a compositor that lets no ordinary client type into other windows (decision 10); sending money anywhere but the preset target; changing a mint or a limit; pointing the node's Nostr relays at a `ws://` URL or a private address; deleting what the node published; sending UDP, on kernel 7.2 or later | Every request the window may make: add, pause, remove, publish under a creator key the node holds. An iroh relay name that moves to a private address after it was checked. Having another program read a key everywhere else: through the display on X11, through the session bus before 7.1 or in the `a11y` build. On a kernel without Landlock: opening, overwriting or removing any file its user may. Emptying a key its user may write, with `truncate(2)`, before Landlock ABI 3 (kernel 6.2). Sending UDP before kernel 7.2 |
+| A compromised window | Opening, overwriting or removing a key or the seed file itself, and emptying one from Landlock ABI 3 (kernel 6.2), each only where the kernel has Landlock and unless the key is the X authority file on X11 or the window's settings file, or a hard link to one of them; having another program of the user read a key, under Wayland on kernel 7.1 or later, in the default build, with a compositor that lets no ordinary client type into other windows (decision 10); sending money anywhere but the preset target; changing a mint or a limit; pointing the node's Nostr relays at a `ws://` URL or a private address; deleting what the node published; making a network connection of its own | Every request the window may make: add, pause, remove, publish under a creator key the node holds. An iroh relay name that moves to a private address after it was checked. Having another program read a key everywhere else: through the display on X11, through the session bus before 7.1 or in the `a11y` build. On a kernel without Landlock: opening, overwriting or removing any file its user may. Emptying a key its user may write, with `truncate(2)`, before Landlock ABI 3 (kernel 6.2). |
 | A compromised node on another machine | Reaching the window's machine: the client caps frames, cleans every string and ignores `wallet` on any node it did not start | Lying about its own state. Once its user turns `wallet` on for that socket: keeping an ecash token pasted in the window instead of swapping it |
 | A program running as the same user | Reading the node's memory | Reading the node's key file (mode 0600, same owner) and using the socket. Out of scope |
 | Supply chain | The window holds no secret, but for an ecash token its user pastes, until it hands it to the node; its own lock file and `deny.toml`; the smallest feature set | The egui and winit tree, and zbus in the tray helper, are trusted code |
@@ -152,11 +168,11 @@ local to one machine and is not an NFX protocol document. Tracking issue: #135.
 - **A same-user attacker is not stopped, and this record says so.** The socket's checks keep
   other users out. Marking the node not dumpable matters once a wallet seed is encrypted at
   rest; today the key file is plaintext with mode 0600.
-- **Linux first.** The socket, the uid check and Landlock are Linux. On a kernel before
-  7.1 Landlock cannot stop a connection to a pathname Unix socket, so the window's sandbox
-  there covers files, TCP and abstract sockets, and a compromised window can still reach
-  the session bus (decision 10). Before 7.2 it cannot stop UDP either: the window sends
-  none, but a compromised one could. The window names the level it has.
+- **Linux first.** The socket, the uid check, Landlock and seccomp are Linux. On a kernel
+  before 7.1 Landlock cannot stop a connection to a pathname Unix socket, so the window's
+  sandbox there covers files, the network and, under Wayland, abstract sockets, and a
+  compromised window can still reach the session bus (decision 10). The window names the
+  level it has.
 - **Screen readers are off by default.** AccessKit's Linux adapter brings a D-Bus
   connection and about sixty crates, three of them unmaintained. A cargo feature turns it
   on, and that build gives the window the session bus and the accessibility bus, so it

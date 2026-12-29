@@ -370,7 +370,7 @@ fn under_way(state: &State) -> &'static str {
     } else if state.stopped {
         "The node was told to stop: it finishes a publish that takes 10 seconds at most and cuts a longer one off. This window asks how it went once a node answers here again."
     } else {
-        "This window is not connected to the node, which goes on with the publish if it is running. The window asks how it went once it is connected again."
+        "This window is not connected to the node, which goes on with the publish if it is running. The window asks how it went once it is connected again. One opened after it cannot: if you close this one, only the node's log tells."
     }
 }
 
