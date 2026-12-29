@@ -316,6 +316,8 @@ pub enum VideoState {
     Deleted,
     /// On the origin only.
     Serving,
+    /// Given up (why). When only watches and adds asked for it, the next of them looks for it
+    /// again.
     Failed(String),
 }
 
@@ -344,6 +346,10 @@ pub enum StartError {
     /// Not now: no relay could be asked, or no seeder served its hash list in time.
     #[error("{0}")]
     Unavailable(String),
+    /// The video itself breaks NFX-05, whoever serves it: asking again is no use (what is wrong
+    /// with it).
+    #[error("{0}")]
+    Broken(String),
     /// The caller's `admit` refused it ([`Daemon::add`]).
     #[error("refused")]
     Refused,
@@ -2621,7 +2627,9 @@ impl Daemon {
     /// of the video that fails, before or after it is admitted, does not), and leaves the
     /// video's state as it would have (a plain watch's video served). An error too when the
     /// revision it resolved turns out withdrawn by a deletion by the time it is admitted (NFX-02
-    /// §6): nothing of it is served. Once shutdown has started, nothing more is admitted. Watching
+    /// §6): nothing of it is served. And one at once when the video itself breaks NFX-05, whoever
+    /// serves it: unless something else here has the video in hand, its state then says so too
+    /// ([`VideoState::Failed`]). Once shutdown has started, nothing more is admitted. Watching
     /// twice is harmless. A watch that a [`Daemon::release`] of the video overtakes commits
     /// nothing: it lets go of what it held and fails.
     pub async fn watch(&self, a: &str, timeout: Duration) -> Result<Verified<Manifest>> {
@@ -2689,7 +2697,9 @@ impl Daemon {
         // A release that ends this life meanwhile ends the hold too: with its beacon watch
         // stopped, it would wait for a seeder until `timeout`.
         let (manifest, held) = tokio::select! {
-            held = tokio::time::timeout_at(deadline, hold) => held.map_err(|_| late())??,
+            held = tokio::time::timeout_at(deadline, hold) => {
+                held.map_err(|_| late())?.inspect_err(|e| self.give_up(a, generation, e))?
+            }
             () = self.ended(a, generation) => {
                 // Shutdown lets go of everything itself.
                 if self.closed() {
@@ -2895,6 +2905,10 @@ impl Daemon {
                 .unwrap_or_else(PoisonError::into_inner)
                 .contains(a)
         };
+        // What was wrong with it may be put right since, by another revision.
+        self.turn(a, generation, |s| {
+            matches!(s, VideoState::Failed(_)).then_some(VideoState::Resolving)
+        });
         if watching(a) {
             return Ok(true);
         }
@@ -2934,6 +2948,35 @@ impl Daemon {
             );
         }
         Ok(true)
+    }
+
+    /// A watch or an add in `a`'s life `generation` found that it cannot be had here, whoever
+    /// serves it (`why`): it is fetched no more, and its state says so ([`Daemon::turn`]).
+    fn give_up(&self, a: &str, generation: u64, why: &impl std::fmt::Display) {
+        self.turn(a, generation, |s| {
+            (*s == VideoState::Fetching).then(|| VideoState::Failed(why.to_string()))
+        });
+    }
+
+    /// Change `a`'s state to what `next` makes of it, if anything, as long as its life
+    /// `generation` goes on and only watches and adds under way ask for the video. One that a job
+    /// or a watch that played has in hand ([`Daemon::handled`]) has the state those give it.
+    fn turn(&self, a: &str, generation: u64, next: impl FnOnce(&VideoState) -> Option<VideoState>) {
+        let mut lives = self.lives.lock().unwrap_or_else(PoisonError::into_inner);
+        let handled = self.handled.lock().unwrap_or_else(PoisonError::into_inner);
+        if lives.current(a, generation).is_none() || handled.contains(a) {
+            return;
+        }
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(s) = state.get_mut(a)
+            && let Some(next) = next(s)
+        {
+            *s = next;
+        }
     }
 
     /// Begin or join `a`'s life for a watch, an add or a seed ([`Lives::enter`]): its
@@ -3160,7 +3203,8 @@ impl Daemon {
     /// Needs a key. `timeout` bounds all of it: learning its seeders, the resolve, the meta
     /// collection's fetch and the wait for that lock. [`StartError::NotFound`] when no relay has
     /// a current revision of `a`, [`StartError::Unavailable`] when no seeder served its hash list
-    /// in time, or the time ran out first. A video this node keeps already (an earlier add, a
+    /// in time, or the time ran out first, [`StartError::Broken`] at once when the video itself
+    /// breaks NFX-05. A video this node keeps already (an earlier add, a
     /// `seed` or `fetch` item, or a watch it kept) is [`StartError::Kept`]. When nothing is
     /// started, what this began is let go of; while another watch, add or seed is under way in
     /// it, the last add or seed in it to fail lets go of it. What of that is not done by the
@@ -3248,7 +3292,11 @@ impl Daemon {
                 .insert(a.to_owned(), manifest.clone());
             self.shared.resolved(a);
         }
-        let size = self.meta(&manifest, deadline).await?;
+        let size = self.meta(&manifest, deadline).await.inspect_err(|e| {
+            if matches!(e, StartError::Broken(_)) {
+                self.give_up(a, generation, e);
+            }
+        })?;
         // A watch's admission holds this lock for as long as its own deadline allows.
         let _letting_go = tokio::time::timeout_at(deadline, self.letting_go.lock())
             .await
@@ -3279,8 +3327,9 @@ impl Daemon {
     }
 
     /// Fetch `manifest`'s meta collection (its hash list and every playlist; no init or
-    /// segment) unless the store has it, retrying until `deadline`: what the video takes once
-    /// whole, in every rendition ([`crate::keep::kept_files`]). A stored hash list that cannot be
+    /// segment) unless the store has it, retrying until `deadline` unless the video itself is
+    /// refused: what the video takes once whole, in every rendition
+    /// ([`crate::keep::kept_files`]). A stored hash list that cannot be
     /// read is deleted and fetched again, as [`Shared::held`] does.
     async fn meta(
         &self,
@@ -3309,6 +3358,9 @@ impl Daemon {
                     ));
                 }
                 Ok(Ok(_)) => {}
+                Ok(Err(e @ nfx_node::NodeError::Refused(_))) => {
+                    return Err(StartError::Broken(e.to_string()));
+                }
                 Ok(Err(_)) => {
                     if tokio::time::timeout_at(deadline, tokio::time::sleep(RETRY))
                         .await
@@ -5289,6 +5341,75 @@ mod tests {
                 .is_some_and(|l| l.watched.is_some() && l.under_way == 0)
         );
         s.daemon.release(&a, &root).await.unwrap();
+        s.relays.shutdown().await;
+        s.daemon.shutdown().await;
+    }
+
+    /// A watch whose video breaks NFX-05 leaves the reason as the video's state, until the video
+    /// is looked for again: a later revision may keep the rules. A video that plays here keeps
+    /// its state when a later revision is refused, and so does the next life of an address.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_watch_says_so_until_the_video_is_looked_for_again() {
+        let s = Served::start("watch-refused", unix_now() - 40).await;
+        let _dir = Scratch(s.dir.clone());
+        let a = s.m.a_tag();
+        let (_, video) = parse_a_tag(&a).unwrap();
+        let state = || s.daemon.state().get(&a).cloned();
+        let author = s.creator.public_key().to_hex();
+        // Publish a revision, its hash list of version `v` in the store.
+        let revise = |ago: u64, v: u64, salt: &str| {
+            let at = unix_now() - ago;
+            let (m, mut list) = revision(&s.store, &author, at, &["720p", "360p"], salt);
+            list.v = v;
+            let root = nfx_proto::sha256(&list.render());
+            s.store.put(&list.render()).unwrap();
+            let (creator, relays) = (&s.creator, &s.relays);
+            async move {
+                let (event, m) = sign_manifest(creator, &Manifest { root, ..m }, at)
+                    .await
+                    .unwrap();
+                relays.publish(&event).await.unwrap();
+                m
+            }
+        };
+        let watch = || s.daemon.watch(&a, Duration::from_secs(60));
+
+        revise(30, 2, "b").await;
+        let why = watch().await.unwrap_err().to_string();
+        assert!(why.contains("refused: "), "{why}");
+        assert_eq!(state(), Some(VideoState::Failed(why)));
+
+        let (generation, under_way) = s.daemon.enter(&a).unwrap();
+        let learn = |generation| s.daemon.learn_sources(&a, &video, generation, false);
+        assert!(learn(generation).await.unwrap());
+        assert_eq!(state(), Some(VideoState::Resolving), "looked for again");
+        drop(under_way);
+
+        let kept = revise(20, 1, "c").await;
+        assert_eq!(watch().await.unwrap().root, kept.root);
+        assert_eq!(state(), Some(VideoState::Serving));
+        revise(10, 2, "d").await;
+        let why = watch().await.unwrap_err().to_string();
+        assert!(why.contains("refused: "), "{why}");
+        assert_eq!(
+            state(),
+            Some(VideoState::Serving),
+            "the one before plays on"
+        );
+
+        let roots = s.daemon.held_roots();
+        for root in &roots {
+            s.daemon.release(&a, root).await.unwrap();
+        }
+        assert_eq!(state(), None);
+        let (next, under_way) = s.daemon.enter(&a).unwrap();
+        assert!(next != generation && learn(next).await.unwrap());
+        s.daemon.shared.set(&a, VideoState::Fetching);
+        s.daemon.give_up(&a, generation, &"in the life before");
+        assert_eq!(state(), Some(VideoState::Fetching));
+        s.daemon.give_up(&a, next, &"in this life");
+        assert_eq!(state(), Some(VideoState::Failed("in this life".into())));
+        drop(under_way);
         s.relays.shutdown().await;
         s.daemon.shutdown().await;
     }

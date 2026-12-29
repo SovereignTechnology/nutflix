@@ -287,6 +287,14 @@ fn content_hash(name: &str) -> Option<&str> {
     (ok && is_lower_hex(hash, 64)).then_some(hash)
 }
 
+/// A line of a playlist, read as [`HashList::check_playlist`] reads it (NFX-05 §3.1), so that
+/// whoever looks for a name in one finds what was checked, a `URI` without quotes too: its
+/// tag's name, empty when it is none, and the one address in it, which no hash list has
+/// confirmed here. An error when the line is not written as §3.1 asks.
+pub fn playlist_line(line: &str) -> Result<(&str, Option<&str>)> {
+    read_line(line).map_err(|reason| Error::Playlist(reason.into()))
+}
+
 /// A playlist's line after the first (NFX-05 §3.1): its tag's name, empty when it is none, and
 /// the one address in it, for the caller to look up. An error says why the line is refused.
 fn read_line(line: &str) -> core::result::Result<(&str, Option<&str>), &'static str> {

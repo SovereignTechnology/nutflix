@@ -548,7 +548,10 @@ async function sessionChecks(): Promise<void> {
     s.attach(el);
     return { s, el };
   };
-  eq('session: playlist layout', playlistLayout(new TextDecoder().decode(v.playlist)), { init: v.initSha, segments: v.segShas });
+  const layout = { init: v.initSha, segments: v.segShas };
+  eq('session: playlist layout', playlistLayout(new TextDecoder().decode(v.playlist)), layout);
+  const plain = new TextDecoder().decode(v.playlist).replace(/URI="([^"]*)"/, 'URI=$1');
+  eq('session: playlist layout, the init named without quotes', [plain.includes(`URI=${v.initSha}`), playlistLayout(plain)], [true, layout]);
 
   // ---- a first play: under the minimum nothing is written ----
   const { s, el } = await session(30);

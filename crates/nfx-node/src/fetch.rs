@@ -387,11 +387,14 @@ fn held(dest: &dyn ContentStore, list: &HashList, entry: &FileEntry) -> Result<b
     let Some(bytes) = bytes else {
         return Ok(false);
     };
-    let checked = list.check_file(entry.role, &bytes);
-    if checked.is_err() && dest.get(sha).is_err() {
-        return Ok(false);
+    if list.check_file(entry.role, &bytes).is_err() {
+        // Another task may have repaired it since: what counts is what stands there now.
+        let Ok(now) = dest.get(sha) else {
+            return Ok(false);
+        };
+        list.check_file(entry.role, &now)
+            .map_err(NodeError::refused)?;
     }
-    checked.map_err(NodeError::refused)?;
     Ok(true)
 }
 
@@ -865,6 +868,38 @@ mod tests {
         }
         node.shutdown().await.unwrap();
         seed.shutdown().await.unwrap();
+    }
+
+    /// A store that finds a file damaged when its beginning is read, and repaired from then on.
+    struct Repaired(FsStore);
+
+    impl ContentStore for Repaired {
+        fn has(&self, sha: &str) -> bool {
+            self.0.has(sha)
+        }
+        fn raw_read(&self, sha: &str) -> Result<Vec<u8>> {
+            self.0.raw_read(sha)
+        }
+        fn raw_begin(&self, _: &str, _: usize) -> Result<Vec<u8>> {
+            Ok(b"#EXTM3U\n#EXTINF:2,\nx.ts\n".to_vec())
+        }
+        fn raw_write(&self, sha: &str, bytes: &[u8]) -> Result<()> {
+            self.0.raw_write(sha, bytes)
+        }
+        fn remove(&self, sha: &str) -> Result<()> {
+            self.0.remove(sha)
+        }
+        fn path_of(&self, sha: &str) -> Option<PathBuf> {
+            self.0.path_of(sha)
+        }
+    }
+
+    #[test]
+    fn a_file_repaired_while_it_is_looked_at_is_held() {
+        let (store, _, list) = vector(&tmp("repaired"));
+        let thumb = list.files.iter().find(|f| f.role == Role::Thumb).unwrap();
+        let held = held(&Repaired(store), &list, thumb);
+        assert!(matches!(held, Ok(true)), "{held:?}");
     }
 
     /// A store's blobs protocol that records the id of every endpoint that dials it.

@@ -30,7 +30,7 @@ use nfx_proto::hashlist::{HashList, Role};
 use nfx_proto::manifest::{License, Manifest};
 use nfx_proto::namespace::Namespace;
 use nostr_sdk::prelude::Keys;
-use nutflixd::daemon::{Config, Daemon, VideoState, default_state};
+use nutflixd::daemon::{Config, Daemon, StartError, VideoState, default_state};
 use nutflixd::key;
 use nutflixd::package::Package;
 use nutflixd::publish::{About, publish, sign_package};
@@ -2532,6 +2532,8 @@ async fn a_video_that_breaks_the_rules_is_given_up() {
         "list-kept",
         "list-pulled",
         "list-watched",
+        "list-added",
+        "thumb-added",
         "thumb-fetched",
         "thumb-pulled",
         "thumb-kept",
@@ -2648,10 +2650,29 @@ async fn a_video_that_breaks_the_rules_is_given_up() {
         let why = failed.unwrap_or_else(|_| panic!("{id}: {:?}", daemon.state().get(&a)));
         assert!(why.contains("refused: "), "{id}: {why}");
     }
-    // Its viewer is told so too, long before the end of the wait for a seeder.
-    let watched = tokio::time::timeout(SOON, daemon.watch(&of("list-watched"), 10 * SOON)).await;
+    // Its viewer is told so too, long before the end of the wait for a seeder, and so is whoever
+    // asks how the video stands.
+    let a = of("list-watched");
+    let watched = tokio::time::timeout(SOON, daemon.watch(&a, 10 * SOON)).await;
     let why = watched.expect("an answer").unwrap_err().to_string();
     assert!(why.contains("refused: "), "{why}");
+    assert_eq!(daemon.state().get(&a), Some(&VideoState::Failed(why)));
+    // One to add is refused before its size is weighed, and nothing of it stays.
+    for id in ["list-added", "thumb-added"] {
+        let a = of(id);
+        let asked = std::sync::atomic::AtomicBool::new(false);
+        let add = daemon.add(&a, 10 * SOON, |_, _| {
+            asked.store(true, std::sync::atomic::Ordering::Relaxed);
+            false
+        });
+        let added = tokio::time::timeout(SOON, add).await.expect("an answer");
+        assert!(
+            matches!(&added, Err(StartError::Broken(why)) if why.contains("refused: ")),
+            "{id}: {added:?}"
+        );
+        assert!(!asked.into_inner(), "{id}");
+        assert_eq!(daemon.state().get(&a), None, "{id}");
+    }
 
     announcing.abort();
     daemon.shutdown().await;

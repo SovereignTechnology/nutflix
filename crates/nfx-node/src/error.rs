@@ -32,9 +32,11 @@ impl NodeError {
         Self::Transport(e.to_string())
     }
 
-    /// What is wrong with bytes that are the ones the manifest or its hash list names.
+    /// What is wrong with bytes that are the ones the manifest or its hash list names. The text
+    /// may quote them, and their creator chose them: it is kept to one line of 200 characters.
     pub(crate) fn refused(e: impl std::fmt::Display) -> Self {
-        Self::Refused(e.to_string())
+        let shown = |c: char| if c.is_control() { ' ' } else { c };
+        Self::Refused(e.to_string().chars().take(200).map(shown).collect())
     }
 
     pub(crate) fn relay(e: impl std::fmt::Display) -> Self {
@@ -43,3 +45,19 @@ impl NodeError {
 }
 
 pub type Result<T> = core::result::Result<T, NodeError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refusal_is_one_short_line_whatever_it_quotes() {
+        let quoted = format!("unknown variant `a\nb{}`", "x".repeat(1_000_000));
+        let text = NodeError::refused(quoted).to_string();
+        assert!(
+            text.starts_with("refused: unknown variant `a bxxx"),
+            "{text}"
+        );
+        assert!(text.chars().count() < 220, "{} characters", text.len());
+    }
+}

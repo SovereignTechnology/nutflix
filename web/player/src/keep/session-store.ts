@@ -23,6 +23,7 @@
 import type { CommonCoreConfig, SegmentStorage, StreamConfig, StreamType } from 'p2p-media-loader-core';
 
 import type { KeepStats } from '../api';
+import { tagUri } from '../playlist';
 import type { FileProvider, FileRole, FileWant } from '../session-sources';
 import type { Keeper, PutResult } from './store';
 
@@ -115,8 +116,8 @@ export function playlistLayout(text: string): { init: string | null; segments: s
   for (const raw of text.split(/\r\n|\r|\n/)) {
     const line = raw.trim();
     if (line.startsWith('#EXT-X-MAP:')) {
-      const m = /URI="([^"]+)"/.exec(line);
-      init = m ? nameSha(m[1] ?? '') : init;
+      const uri = tagUri(line);
+      init = uri === null ? init : nameSha(uri);
     } else if (line !== '' && !line.startsWith('#')) {
       const sha = nameSha(line);
       if (sha !== null) segments.push(sha);

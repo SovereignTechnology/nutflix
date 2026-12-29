@@ -11,7 +11,7 @@
 
 use std::collections::BTreeSet;
 
-use nfx_proto::hashlist::{HashList, Role};
+use nfx_proto::hashlist::{HashList, Role, playlist_line};
 
 use crate::store::ContentStore;
 use crate::{NodeError, Result};
@@ -38,26 +38,26 @@ pub fn rendition_members(list: &HashList, playlist: &[u8]) -> Result<Vec<String>
         .map_err(|_| NodeError::Refused("playlist is not UTF-8".into()))?;
     let mut init = None;
     let mut segments = Vec::new();
-    for line in text.lines().map(|l| l.trim_end_matches('\r')) {
-        if let Some(rest) = line.strip_prefix("#EXT-X-MAP:") {
-            let uri = rest
-                .split_once("URI=\"")
-                .and_then(|(_, r)| r.split('"').next())
-                .unwrap_or("");
+    for line in text.lines() {
+        let (tag, name) = playlist_line(line).map_err(NodeError::refused)?;
+        if tag == "EXT-X-MAP" {
+            let uri = name.unwrap_or("");
             let f = list
                 .resolve(uri)
-                .ok_or_else(|| NodeError::Refused(format!("EXT-X-MAP {uri:?} not listed")))?;
+                .ok_or_else(|| NodeError::refused(format!("EXT-X-MAP {uri:?} not listed")))?;
             if f.role != Role::Init || init.replace(f.sha256.clone()).is_some() {
                 return Err(NodeError::Refused(
                     "playlist must name exactly one init".into(),
                 ));
             }
-        } else if !line.is_empty() && !line.starts_with('#') {
+        } else if tag.is_empty()
+            && let Some(name) = name
+        {
             let f = list
-                .resolve(line)
-                .ok_or_else(|| NodeError::Refused(format!("segment {line:?} not listed")))?;
+                .resolve(name)
+                .ok_or_else(|| NodeError::refused(format!("segment {name:?} not listed")))?;
             if f.role != Role::Segment {
-                return Err(NodeError::Refused(format!("{line:?} is not a segment")));
+                return Err(NodeError::refused(format!("{name:?} is not a segment")));
             }
             segments.push(f.sha256.clone());
         }
@@ -165,6 +165,39 @@ mod tests {
 
     fn ids(v: &[&str]) -> Vec<String> {
         v.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn the_files_of_a_rendition_are_read_from_every_playlist_the_check_accepts() {
+        let vectors = include_str!("../../../spec/test-vectors/hashlist.json");
+        let v: serde_json::Value = serde_json::from_str(vectors).unwrap();
+        let list: HashList = serde_json::from_value(v["hashlist"].clone()).unwrap();
+        let files: Vec<String> = ["init-720.mp4", "seg0.m4s", "seg1.m4s", "seg2.m4s"]
+            .iter()
+            .filter_map(|name| list.files.iter().find(|f| f.name == *name))
+            .map(|f| f.sha256.clone())
+            .collect();
+        let mut without_quotes = false;
+        for p in v["valid_playlists"].as_array().unwrap() {
+            let (name, text) = (p["name"].as_str().unwrap(), p["playlist"].as_str().unwrap());
+            list.check_playlist(text.as_bytes()).unwrap();
+            if text.contains("#EXT-X-MAP") {
+                let members = rendition_members(&list, text.as_bytes());
+                assert_eq!(members.unwrap(), files, "{name}");
+                without_quotes |= !text.contains("#EXT-X-MAP:URI=\"");
+            }
+        }
+        assert!(without_quotes);
+        // An init that is not named, or named beside what no player may read, is no init.
+        let init = &files[0];
+        for map in [
+            "#EXT-X-MAP:BYTERANGE=\"1@0\"".to_owned(),
+            format!("#EXT-X-MAP:URI = \"{init}.mp4\""),
+        ] {
+            let text = format!("#EXTM3U\n{map}\n#EXTINF:2,\n{}.m4s\n", files[1]);
+            let members = rendition_members(&list, text.as_bytes());
+            assert!(matches!(members, Err(NodeError::Refused(_))), "{members:?}");
+        }
     }
 
     #[test]
