@@ -101,18 +101,15 @@ impl Node {
             Ok(bytes)
         };
 
-        // Members are held by temporary tags until their collection is tagged by name.
+        // Members are held by temporary tags until their collection is tagged by name. No
+        // collection is before every file has been checked: one that is refused would leave a
+        // part of the video tagged.
         let mut meta_members_held = Vec::new();
         for sha in meta_members(root, &list) {
             let bytes = checked(&sha)?;
             meta_members_held.push(self.import(store, &sha, bytes).await?);
         }
-        let meta = self.ticket(
-            self.add_seq(&meta_members_held, &format!("{}meta", tag_prefix(root)))
-                .await?,
-        );
-
-        let mut renditions = BTreeMap::new();
+        let mut renditions_held = Vec::new();
         for r in &list.renditions {
             if only.is_some_and(|ids| !ids.contains(&r.id)) {
                 continue;
@@ -127,8 +124,17 @@ impl Node {
             for sha in &members {
                 held.push(self.import(store, sha, checked(sha)?).await?);
             }
-            let name = format!("{}r/{}", tag_prefix(root), r.id);
-            renditions.insert(r.id.clone(), self.ticket(self.add_seq(&held, &name).await?));
+            renditions_held.push((&r.id, held));
+        }
+
+        let meta = self.ticket(
+            self.add_seq(&meta_members_held, &format!("{}meta", tag_prefix(root)))
+                .await?,
+        );
+        let mut renditions = BTreeMap::new();
+        for (id, held) in renditions_held {
+            let name = format!("{}r/{id}", tag_prefix(root));
+            renditions.insert(id.clone(), self.ticket(self.add_seq(&held, &name).await?));
         }
         let chunks = if renditions.len() == list.renditions.len() {
             Chunks::All

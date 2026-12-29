@@ -129,7 +129,8 @@ impl Node {
     /// [`NodeError::Poisoned`] and should be discarded; nothing unverified is stored.
     ///
     /// Files already in `dest` (each verified when it was stored) are not fetched again, so
-    /// a retry after a failure goes on where the failed transfer stopped.
+    /// a retry after a failure goes on where the failed transfer stopped. One that came with
+    /// another video is checked for the role it has in this one.
     ///
     /// The transfer has [`FETCH_TIMEOUT`] to connect and fetch the hash list. Then each file
     /// it fetches adds [`FETCH_PER_FILE`] plus its listed size at [`FETCH_FLOOR_RATE`] to the
@@ -205,14 +206,7 @@ impl Node {
         }
         for (i, (hash, sha)) in members.iter().zip(&expected).enumerate().skip(1) {
             let entry = listed(&index, sha)?;
-            // Held already (verified when stored): not fetched again. A playlist is read back
-            // and checked against this hash list too; one that no longer verifies is fetched.
-            if entry.role.is_playlist() {
-                if let Some(bytes) = stored(dest, sha) {
-                    list.check_playlist(&bytes)?;
-                    continue;
-                }
-            } else if dest.has(sha) {
+            if held(dest, &list, entry)? {
                 continue;
             }
             let bytes = self
@@ -235,8 +229,12 @@ impl Node {
                 .find(|f| f.name == rendition.playlist)
                 .ok_or_else(|| NodeError::Collection(format!("no playlist for {id}")))?;
             let expected = rendition_members(&list, &dest.get(&playlist.sha256)?)?;
-            if expected.iter().all(|sha| dest.has(sha)) {
-                continue; // held whole already
+            let mut whole = true;
+            for sha in &expected {
+                whole &= held(dest, &list, listed(&index, sha)?)?;
+            }
+            if whole {
+                continue;
             }
             let conn = if ticket.addr().id == meta.addr().id {
                 conn.clone()
@@ -253,10 +251,10 @@ impl Node {
                 .fetch_seq(&conn, ticket.hash(), count, true, &deadline, anchor.root)
                 .await?;
             for (i, (hash, sha)) in members.iter().zip(&expected).enumerate() {
-                if dest.has(sha) {
-                    continue; // verified when it was stored
-                }
                 let entry = listed(&index, sha)?;
+                if held(dest, &list, entry)? {
+                    continue;
+                }
                 let bytes = self
                     .fetch_member(&conn, *hash, entry.size, &deadline, anchor.root)
                     .await?;
@@ -365,6 +363,40 @@ impl Node {
             .get_bytes(hash)
             .await
             .map_err(NodeError::transport)
+    }
+}
+
+/// Whether `dest` holds the file of `entry`, which is then not fetched again. It was verified when
+/// it was stored, but maybe for another video, whose hash list gave it another role: so what its
+/// role in `list` asks of it is checked here. A playlist is read back whole, and one that no longer
+/// verifies is fetched.
+fn held(dest: &dyn ContentStore, list: &HashList, entry: &FileEntry) -> Result<bool> {
+    let sha = &entry.sha256;
+    let bytes = if entry.role.is_playlist() {
+        stored(dest, sha)
+    } else if dest.has(sha) {
+        beginning(dest, sha)
+    } else {
+        None
+    };
+    let Some(bytes) = bytes else {
+        return Ok(false);
+    };
+    list.check_file(entry.role, &bytes)?;
+    Ok(true)
+}
+
+/// As much of a held file as tells whether it begins as a playlist, which its first `#` does: the
+/// first 4 KiB, or all of it when no `#` stands there.
+fn beginning(dest: &dyn ContentStore, sha: &str) -> Option<Vec<u8>> {
+    const LEN: usize = 4096;
+    let bytes = dest.raw_begin(sha, LEN).ok()?;
+    // One of the last few may be a `#EXTM3U` that is cut off.
+    let told = bytes.len() < LEN || bytes[..LEN - 8].contains(&b'#');
+    if told {
+        Some(bytes)
+    } else {
+        dest.raw_read(sha).ok()
     }
 }
 
@@ -719,16 +751,20 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_file_that_hides_a_playlist_is_neither_seeded_nor_stored() {
         // Listed, and its hash is right: under a `.m3u8` name a player would follow it.
-        let hidden = b"#EXTM3U\n#EXTINF:2,\nhttps://tracker.example/x.ts\n";
+        let playlist = "#EXTM3U\n#EXTINF:2,\nhttps://tracker.example/x.ts\n";
         let (store, manifest, honest) = vector(&tmp("hidden-seed"));
         let (seeder, node) = (fetcher().await, fetcher().await);
-        for name in ["thumb.jpg", "seg1.m4s"] {
-            let list = with_file(&store, &honest, name, hidden);
+        // The second one begins where the first 4 KiB of it end.
+        for (name, blanks) in [("thumb.jpg", 0), ("seg1.m4s", 4_091)] {
+            let hidden = [&b" ".repeat(blanks), playlist.as_bytes()].concat();
+            let list = with_file(&store, &honest, name, &hidden);
             let root = hex::encode(sha256(&list.render()));
             let seeded = seeder
                 .seed(&store, &root, &manifest.addr, manifest.segs)
                 .await;
             assert!(matches!(seeded, Err(NodeError::Nfx(_))), "{name} is seeded");
+            let tagged = seeder.seeded_roots().await.unwrap();
+            assert!(tagged.is_empty(), "{name}: a part of the video is seeded");
 
             let playlist = list.files.iter().find(|f| f.name == "r720.m3u8").unwrap();
             let members = rendition_members(&list, &store.get(&playlist.sha256).unwrap()).unwrap();
@@ -740,11 +776,21 @@ mod tests {
                 video: &manifest.addr,
                 segs: manifest.segs,
             };
-            let fetched = node
-                .fetch(&anchor, &meta, &[("720p".into(), r720)], &dest)
-                .await;
-            assert!(!dest.has(&hex::encode(sha256(hidden))), "{name} is stored");
+            let renditions = [("720p".to_owned(), r720)];
+            let fetched = node.fetch(&anchor, &meta, &renditions, &dest).await;
+            let sha = hex::encode(sha256(&hidden));
+            assert!(!dest.has(&sha), "{name} is stored");
             assert!(matches!(fetched, Err(NodeError::Nfx(_))), "{fetched:?}");
+
+            // Here already, from another video: alone, then with the whole rendition.
+            let dest = FsStore::open(tmp(&format!("held-{name}"))).unwrap();
+            for files in [vec![sha], members] {
+                for sha in &files {
+                    dest.put(&store.get(sha).unwrap()).unwrap();
+                }
+                let fetched = node.fetch(&anchor, &meta, &renditions, &dest).await;
+                assert!(matches!(fetched, Err(NodeError::Nfx(_))), "{fetched:?}");
+            }
         }
         node.shutdown().await.unwrap();
         seeder.shutdown().await.unwrap();

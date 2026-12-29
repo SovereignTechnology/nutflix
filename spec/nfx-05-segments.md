@@ -156,7 +156,8 @@ use or storage every consumer MUST also check a file with the role `playlist-mas
 does: with `#EXTM3U`, and before it nothing but white space (Unicode's `White_Space`), control
 characters and U+FEFF. Content is served under whatever extension is asked for (§6), so such a
 file could be handed to a player as a playlist that no one has checked.
-`hashlist-invalid.json` has some (`files`).
+`hashlist-invalid.json` has some (`files`). The role is the one this hash list gives the file: a
+consumer that holds the file already, from another video, checks it for this one all the same.
 
 Two digests exist in the system and each has one job (**ADR 0006 (e)**):
 
