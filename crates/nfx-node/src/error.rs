@@ -33,9 +33,11 @@ impl NodeError {
     }
 
     /// What is wrong with bytes that are the ones the manifest or its hash list names. The text
-    /// may quote them, and their creator chose them: it is kept to one line of 200 characters.
+    /// may quote them, and their creator chose them: it is kept to one line of 200 characters,
+    /// with a space for each that `Debug` would not print, such as one that turns the line round.
     pub(crate) fn refused(e: impl std::fmt::Display) -> Self {
-        let shown = |c: char| if c.is_control() { ' ' } else { c };
+        let plain = |c: char| c.escape_debug().len() == 1 || matches!(c, '\'' | '"' | '\\');
+        let shown = |c: char| if plain(c) { c } else { ' ' };
         Self::Refused(e.to_string().chars().take(200).map(shown).collect())
     }
 
@@ -52,10 +54,11 @@ mod tests {
 
     #[test]
     fn a_refusal_is_one_short_line_whatever_it_quotes() {
-        let quoted = format!("unknown variant `a\nb{}`", "x".repeat(1_000_000));
+        let odd = "a\nb\u{2028}c\u{202e}d\u{200b}'\"\\é";
+        let quoted = format!("unknown variant `{odd}{}`", "x".repeat(1_000_000));
         let text = NodeError::refused(quoted).to_string();
         assert!(
-            text.starts_with("refused: unknown variant `a bxxx"),
+            text.starts_with("refused: unknown variant `a b c d '\"\\éxxx"),
             "{text}"
         );
         assert!(text.chars().count() < 220, "{} characters", text.len());
