@@ -211,22 +211,18 @@ impl VerifiedHashList {
         Some(video.web_stream_swarm_id(&rendition.id))
     }
 
-    /// Check `bytes` fetched from `path`: the right sha256 and, for playlists, the
-    /// content-name rule (NFX-05 §3). Returns the sha256.
+    /// Check `bytes` fetched from `path`: the right sha256, and what the file's role asks of
+    /// it besides (NFX-05 §4). Returns the sha256.
     pub fn check(&self, path: &str, bytes: &[u8]) -> Result<String, String> {
         let want = self.expected_for_path(path)?;
         let got = sha256_hex(bytes);
         if got != want {
             return Err(format!("sha256 mismatch for {want}: got {got}"));
         }
-        let role = self
-            .list
-            .files
-            .iter()
-            .find(|f| f.sha256 == want)
-            .map(|f| f.role);
-        if matches!(role, Some(Role::PlaylistMaster | Role::Playlist)) {
-            self.list.check_playlist(bytes).map_err(|e| e.to_string())?;
+        if let Some(f) = self.list.files.iter().find(|f| f.sha256 == want) {
+            self.list
+                .check_file(f.role, bytes)
+                .map_err(|e| e.to_string())?;
         }
         Ok(want)
     }
@@ -815,6 +811,24 @@ mod tests {
         ] {
             assert_eq!(v.stream_swarm_id(&unmapped), None, "{unmapped}");
         }
+    }
+
+    #[test]
+    fn a_thumb_that_is_a_playlist_is_refused() {
+        // Listed, and its hash is right: under a `.m3u8` name a player would follow it.
+        let hidden = b"#EXTM3U\n#EXTINF:2,\nhttps://tracker.example/x.ts\n";
+        let sha = sha256_hex(hidden);
+        let mut list: HashList =
+            serde_json::from_value(vector("hashlist")["hashlist"].clone()).unwrap();
+        let thumb = list.files.iter_mut().find(|f| f.role == Role::Thumb);
+        thumb.unwrap().sha256.clone_from(&sha);
+        let bytes = list.render();
+        let v = VerifiedHashList::verify_root(&bytes, &sha256_hex(&bytes)).unwrap();
+        assert_eq!(
+            v.expected_for_path(&format!("/{sha}.m3u8")),
+            Ok(sha.clone())
+        );
+        assert!(v.check(&format!("/{sha}.m3u8"), hidden).is_err());
     }
 
     #[test]

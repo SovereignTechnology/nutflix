@@ -23,6 +23,7 @@
 import type { CommonCoreConfig, SegmentStorage, StreamConfig, StreamType } from 'p2p-media-loader-core';
 
 import type { KeepStats } from '../api';
+import { tagUri } from '../playlist';
 import type { FileProvider, FileRole, FileWant } from '../session-sources';
 import type { Keeper, PutResult } from './store';
 
@@ -108,15 +109,15 @@ function nameSha(uri: string): string | null {
   return SHA.test(sha) ? sha : null;
 }
 
-/** A verified media playlist's init and segments, in order, by sha256. */
+/** A verified media playlist's init, which its one `#EXT-X-MAP` names (NFX-05 §3.1), and segments, in order, by sha256. */
 export function playlistLayout(text: string): { init: string | null; segments: string[] } {
   let init: string | null = null;
   const segments: string[] = [];
   for (const raw of text.split(/\r\n|\r|\n/)) {
     const line = raw.trim();
     if (line.startsWith('#EXT-X-MAP:')) {
-      const m = /URI="([^"]+)"/.exec(line);
-      init = m ? nameSha(m[1] ?? '') : init;
+      const uri = tagUri(line);
+      if (uri !== null) init = nameSha(uri);
     } else if (line !== '' && !line.startsWith('#')) {
       const sha = nameSha(line);
       if (sha !== null) segments.push(sha);
@@ -218,13 +219,13 @@ export class KeepSession implements FileProvider {
   /** What the verified hash list says (before anything is written). */
   learnList(list: KeepList): void {
     this.#video = list.video;
-    const shared = [this.#root];
+    const shared = new Set([this.#root]);
     for (const f of list.files) {
       if (!SHA.test(f.sha256) || !ORDER.includes(f.role as FileRole) || f.role === 'hashlist') continue;
       this.#roles.set(f.sha256, f.role as FileRole);
-      if (f.role !== 'init' && f.role !== 'segment' && !shared.includes(f.sha256)) shared.push(f.sha256);
+      if (f.role !== 'init' && f.role !== 'segment') shared.add(f.sha256);
     }
-    this.#shared = shared;
+    this.#shared = [...shared];
     for (const r of list.renditions) {
       if (r.swarm === null) continue;
       this.#bySwarm.set(r.swarm, r.id);
@@ -462,22 +463,27 @@ export class KeepSession implements FileProvider {
   }
 
   /**
-   * The playlists of `renditions` the store holds (their text), each with the init it names when
-   * the store holds that too (its sha256): for the probes of `open()`, read before any origin is
-   * asked, and within `deadlineMs` altogether, so no origin has less time to answer for it.
+   * The playlists of `renditions` the store holds and `verify` accepts (their text), each with the
+   * init it names when the store holds that too (its sha256): for the probes of `open()`, read
+   * before any origin is asked, and within `deadlineMs` altogether, so no origin has less time to
+   * answer for it. A playlist kept by an older player may break a rule that player did not have.
    */
-  async startFiles(renditions: readonly { id: string; playlist: string }[], signal?: AbortSignal): Promise<Map<string, { text: string; init: string | null }>> {
+  async startFiles(
+    renditions: readonly { id: string; playlist: string }[],
+    verify: (playlist: string, bytes: Uint8Array) => boolean,
+    signal?: AbortSignal,
+  ): Promise<Map<string, { text: string; init: string | null }>> {
     const out = new Map<string, { text: string; init: string | null }>();
     const late = new AbortController();
     const stop = (): void => late.abort();
     if (signal?.aborted) return out;
     signal?.addEventListener('abort', stop, { once: true });
     const timer = setTimeout(stop, this.deadlineMs);
-    const read = (sha: string): Promise<Uint8Array | null> => until(this.readFile(sha, undefined, late.signal), late.signal);
+    const read = (sha: string, check?: (bytes: Uint8Array) => boolean): Promise<Uint8Array | null> => until(this.readFile(sha, check, late.signal), late.signal);
     try {
       await Promise.all(
         renditions.map(async ({ id, playlist }) => {
-          const bytes = await read(playlist);
+          const bytes = await read(playlist, (b) => verify(playlist, b));
           if (bytes === null) return;
           let text: string;
           try {

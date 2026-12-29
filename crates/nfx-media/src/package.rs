@@ -388,9 +388,7 @@ pub fn package(
     for f in &verified.files {
         let bytes = fs::read(store.join(&f.sha256))?;
         verify_file(&f.sha256, &bytes)?;
-        if matches!(f.role, Role::PlaylistMaster | Role::Playlist) {
-            verified.check_playlist(&bytes)?;
-        }
+        verified.check_file(f.role, &bytes)?;
     }
     Ok(Packaged {
         root,
