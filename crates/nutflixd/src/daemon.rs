@@ -2627,11 +2627,12 @@ impl Daemon {
     /// of the video that fails, before or after it is admitted, does not), and leaves the
     /// video's state as it would have (a plain watch's video served). An error too when the
     /// revision it resolved turns out withdrawn by a deletion by the time it is admitted (NFX-02
-    /// §6): nothing of it is served. And one at once when the video itself breaks NFX-05, whoever
+    /// §6): nothing of it is served. And one at once when its hash list breaks NFX-05, whoever
     /// serves it: unless something else here has the video in hand, its state then says so too
-    /// ([`VideoState::Failed`]). Once shutdown has started, nothing more is admitted. Watching
-    /// twice is harmless. A watch that a [`Daemon::release`] of the video overtakes commits
-    /// nothing: it lets go of what it held and fails.
+    /// ([`VideoState::Failed`]). A watch needs no other file: one that breaks the rules is only
+    /// not served. Once shutdown has started, nothing more is admitted. Watching twice is
+    /// harmless. A watch that a [`Daemon::release`] of the video overtakes commits nothing: it
+    /// lets go of what it held and fails.
     pub async fn watch(&self, a: &str, timeout: Duration) -> Result<Verified<Manifest>> {
         self.watch_from(a, None, timeout).await
     }

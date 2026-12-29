@@ -457,10 +457,10 @@ All take `{"a": "<address>"}`.
   `conflict`; held for another reason, it gains this one. Over the cap, or 100 videos held
   already: `over_cap`; nothing is evicted to make room. No relay has its manifest:
   `not_found`. No seeder served its hash list within the node's wait (60 s): `unavailable`.
-  Its hash list or a playlist breaks NFX-05: `denied`, at once, as every seeder has the same
-  bytes. With `seeding` off: `unavailable`. The inits and segments come only after the reply:
-  one that breaks NFX-05 stops the fetch, and the video's `state` is `failed` from then on
-  (§4.3).
+  Its hash list or a playlist breaks NFX-05, or a thumbnail or subtitle that is fetched with
+  them: `denied`, at once, as every seeder has the same bytes. With `seeding` off:
+  `unavailable`. What is fetched after the reply, such as every init and segment, stops the
+  fetch when it breaks NFX-05, and the video's `state` is `failed` from then on (§4.3).
 - `pause` stops fetching, announcing and seeding one video at once, and the node stops
   serving it from its origin and to browsers. Its iroh-blobs tags are dropped too, but its
   blobs leave the node's blob store only at the next garbage collection (one runs every
