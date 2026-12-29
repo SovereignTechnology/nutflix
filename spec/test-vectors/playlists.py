@@ -40,6 +40,7 @@ def playlist_vectors(media: str, master: str, *, init: str, segment: str, thumb:
     address = "no comment, title or value has what a player could take for an address"
     next_line = "the line after `#EXT-X-STREAM-INF` is the stream's name"
     a_playlist = "what a tag names as a stream or a rendition is listed as a playlist"
+    one_init = "a playlist has at most one `#EXT-X-MAP`, which names an init"
     invalid = [
         # 1. Text.
         changed("byte-order-mark", "there is no byte order mark", "#EXTM3U\n", "\ufeff#EXTM3U\n"),
@@ -95,10 +96,10 @@ def playlist_vectors(media: str, master: str, *, init: str, segment: str, thumb:
         in_media("space-after-a-comma", one_comma, "#EXT-X-KEY:METHOD=NONE, IV=0"),
         in_media("comma-at-the-end", one_comma, "#EXT-X-KEY:METHOD=NONE,"),
         in_media("long-plain-value", "a value that is no attribute list has at most 200 bytes, not characters",
-                 "#EXT-X-MAP:" + 100 * "é" + "a"),
+                 "#EXT-X-KEY:" + 100 * "é" + "a"),
         # 4. Addresses.
-        in_media("two-listed-uris", "a tag has at most one `URI`, whatever they name",
-                 f'#EXT-X-MAP:URI="{init}",URI="{init}"'),
+        changed("two-listed-uris", "a tag has at most one `URI`, whatever they name",
+                f'URI="{init}"', f'URI="{init}",URI="{init}"'),
         in_master("server-uri", only_uri, f'#EXT-X-CONTENT-STEERING:SERVER-URI="{thumb}.json"'),
         in_media("x-asset-uri", only_uri, f'#EXT-X-DATERANGE:ID="a",X-ASSET-URI="{variant}"'),
         in_media("x-asset-list", only_uri, f'#EXT-X-DATERANGE:ID="a",X-ASSET-LIST="{thumb}.json"'),
@@ -137,6 +138,11 @@ def playlist_vectors(media: str, master: str, *, init: str, segment: str, thumb:
                   f'#EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=9000,URI="{thumb}.m3u8"'),
         in_master("rendition-is-no-playlist", a_playlist,
                   f'#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="a",URI="{thumb}.m3u8"'),
+        # 6. The init segment.
+        in_media("second-map", f"{one_init}: a reader may keep the first or the last of two",
+                 f'#EXT-X-MAP:URI="{init}"'),
+        changed("map-names-a-segment", one_init, f'URI="{init}"', f'URI="{segment}"'),
+        changed("map-without-a-uri", one_init, f'URI="{init}"', 'BYTERANGE="8@0"'),
     ]
 
     titles = media

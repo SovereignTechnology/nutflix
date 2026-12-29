@@ -109,7 +109,7 @@ function nameSha(uri: string): string | null {
   return SHA.test(sha) ? sha : null;
 }
 
-/** A verified media playlist's init (the first map with a `URI` names it) and segments, in order, by sha256. */
+/** A verified media playlist's init, which its one `#EXT-X-MAP` names (NFX-05 §3.1), and segments, in order, by sha256. */
 export function playlistLayout(text: string): { init: string | null; segments: string[] } {
   let init: string | null = null;
   const segments: string[] = [];
@@ -117,7 +117,7 @@ export function playlistLayout(text: string): { init: string | null; segments: s
     const line = raw.trim();
     if (line.startsWith('#EXT-X-MAP:')) {
       const uri = tagUri(line);
-      if (uri !== null) init ??= nameSha(uri);
+      if (uri !== null) init = nameSha(uri);
     } else if (line !== '' && !line.startsWith('#')) {
       const sha = nameSha(line);
       if (sha !== null) segments.push(sha);
@@ -219,13 +219,13 @@ export class KeepSession implements FileProvider {
   /** What the verified hash list says (before anything is written). */
   learnList(list: KeepList): void {
     this.#video = list.video;
-    const shared = [this.#root];
+    const shared = new Set([this.#root]);
     for (const f of list.files) {
       if (!SHA.test(f.sha256) || !ORDER.includes(f.role as FileRole) || f.role === 'hashlist') continue;
       this.#roles.set(f.sha256, f.role as FileRole);
-      if (f.role !== 'init' && f.role !== 'segment' && !shared.includes(f.sha256)) shared.push(f.sha256);
+      if (f.role !== 'init' && f.role !== 'segment') shared.add(f.sha256);
     }
-    this.#shared = shared;
+    this.#shared = [...shared];
     for (const r of list.renditions) {
       if (r.swarm === null) continue;
       this.#bySwarm.set(r.swarm, r.id);

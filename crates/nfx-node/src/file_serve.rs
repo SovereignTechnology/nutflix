@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use nfx_proto::file_channel::{self as fc, Admit, Asked, Message, Read};
-use nfx_proto::hashlist::{self, HashList, Role};
+use nfx_proto::hashlist::{self, HashList, Role, playlist_line};
 
 use crate::store::ContentStore;
 
@@ -385,17 +385,14 @@ impl Holdings {
                     continue;
                 };
                 let playlist = std::mem::take(sha);
-                *held = match String::from_utf8(bytes) {
-                    Ok(text) => {
-                        let (init, segments) = media_files(&text);
-                        Held::Read {
-                            playlist,
-                            init,
-                            segments: segments.len(),
-                            missing: segments,
-                        }
-                    }
-                    Err(_) => Held::Never,
+                *held = match std::str::from_utf8(&bytes).ok().and_then(media_files) {
+                    Some((init, segments)) => Held::Read {
+                        playlist,
+                        init,
+                        segments: segments.len(),
+                        missing: segments,
+                    },
+                    None => Held::Never,
                 };
             }
             let Held::Read {
@@ -422,27 +419,20 @@ impl Holdings {
     }
 }
 
-/// A media playlist's init (the `#EXT-X-MAP` URI) and segments (the URI after each
-/// `#EXTINF`), as content-name hashes: the name before its first `.`.
-pub(crate) fn media_files(text: &str) -> (Option<String>, Vec<String>) {
+/// A media playlist's init (`#EXT-X-MAP` names it) and segments, as content-name hashes: the name
+/// before its first `.`. `None` when it is not written as NFX-05 §3.1 asks.
+pub(crate) fn media_files(text: &str) -> Option<(Option<String>, Vec<String>)> {
     let name = |uri: &str| uri.split('.').next().unwrap_or(uri).to_owned();
     let mut init = None;
     let mut segments = Vec::new();
-    let mut after_inf = false;
-    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        if let Some(attrs) = line.strip_prefix("#EXT-X-MAP:") {
-            init = attrs
-                .split(',')
-                .find_map(|a| a.trim().strip_prefix("URI="))
-                .map(|v| name(v.trim_matches('"')));
-        } else if line.starts_with("#EXTINF") {
-            after_inf = true;
-        } else if !line.starts_with('#') && after_inf {
-            segments.push(name(line));
-            after_inf = false;
+    for line in text.lines() {
+        match playlist_line(line).ok()? {
+            ("EXT-X-MAP", uri) => init = uri.map(name),
+            ("", Some(uri)) => segments.push(name(uri)),
+            _ => {}
         }
     }
-    (init, segments)
+    Some((init, segments))
 }
 
 /// The answer to `list` request `req` for hash list `root` now: its `have` while `files` serves
@@ -2760,10 +2750,16 @@ mod tests {
 
     #[test]
     fn media_files_reads_init_and_segments() {
-        let (init, segs) = media_files(
-            "#EXTM3U\n#EXT-X-MAP:URI=\"abc.mp4\",BYTERANGE=\"1@0\"\n#EXTINF:2,\nd.m4s\n",
-        );
-        assert_eq!(init.as_deref(), Some("abc"));
-        assert_eq!(segs, vec!["d".to_owned()]);
+        let read = |map: &str| media_files(&format!("#EXTM3U\n{map}\n#EXTINF:2,\nd.m4s\n"));
+        for map in [
+            "#EXT-X-MAP:URI=\"abc.mp4\",BYTERANGE=\"1@0\"",
+            "#EXT-X-MAP:URI=abc.mp4",
+            // What another attribute's value holds is no attribute.
+            "#EXT-X-MAP:NAME=\"a,URI=b.mp4\",URI=\"abc.mp4\"",
+        ] {
+            let found = (Some("abc".to_owned()), vec!["d".to_owned()]);
+            assert_eq!(read(map), Some(found), "{map}");
+        }
+        assert_eq!(read("#EXT-X-MAP: URI=\"abc.mp4\""), None, "§3.1");
     }
 }

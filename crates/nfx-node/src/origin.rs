@@ -36,7 +36,7 @@ use crate::fetch::Anchor;
 use crate::limit::ConnLimits;
 use crate::node::Node;
 use crate::store::ContentStore;
-use crate::video::{check_held, held_files, meta_members, rendition_members};
+use crate::video::{check_held, held_files, members_among, meta_members};
 use crate::{NodeError, Result, unix_now};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -827,6 +827,7 @@ impl SwarmPull {
             }
             return Ok(());
         }
+        let files = list.file_index();
         for r in &list.renditions {
             let Some(playlist) = list.files.iter().find(|f| f.name == r.playlist) else {
                 continue;
@@ -834,7 +835,7 @@ impl SwarmPull {
             if !store.has(&playlist.sha256) {
                 self.node.fetch(&anchor, &meta, &[], store).await?;
             }
-            if rendition_members(&list, &store.get(&playlist.sha256)?)?
+            if members_among(&files, &store.get(&playlist.sha256)?)?
                 .iter()
                 .any(|m| m == sha)
             {

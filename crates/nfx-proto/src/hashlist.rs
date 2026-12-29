@@ -198,17 +198,12 @@ impl HashList {
         self.files.iter().find(|f| f.sha256 == hash)
     }
 
-    /// [`HashList::resolve`] for all the names in a playlist: it goes through the list once, not
-    /// for each of them. Whoever wrote the video chose how long both are.
-    pub fn resolver<'a>(&'a self) -> impl Fn(&str) -> Option<&'a FileEntry> {
-        // Of files with one hash the first, as `resolve` has it.
-        let files: BTreeMap<&str, &FileEntry> = self
-            .files
-            .iter()
-            .rev()
-            .map(|f| (f.sha256.as_str(), f))
-            .collect();
-        move |content_name| files.get(content_hash(content_name)?).copied()
+    /// The files by sha256, to look up or check more than one of them.
+    #[must_use]
+    pub fn file_index(&self) -> FileIndex<'_> {
+        // Of entries with one hash the first, as `resolve` has it.
+        let files = self.files.iter().rev();
+        FileIndex(files.map(|f| (f.sha256.as_str(), f)).collect())
     }
 
     /// The rendition whose playlist has this content name (`<sha256>.m3u8`): how a web
@@ -223,23 +218,53 @@ impl HashList {
         self.renditions.iter().find(|r| r.playlist == file.name)
     }
 
+    /// [`FileIndex::check_playlist`], of one playlist alone.
+    pub fn check_playlist(&self, bytes: &[u8]) -> Result<()> {
+        self.file_index().check_playlist(bytes)
+    }
+
+    /// [`FileIndex::check_file`], of one file alone.
+    pub fn check_file(&self, role: Role, bytes: &[u8]) -> Result<()> {
+        if role.is_playlist() {
+            self.check_playlist(bytes)
+        } else {
+            check_no_playlist(bytes)
+        }
+    }
+}
+
+/// A hash list's files by their sha256 ([`HashList::file_index`]), for whoever looks up or checks
+/// more than one: the list is gone through once, not for each of them. Whoever wrote the video
+/// chose how many there are.
+#[derive(Debug, Clone)]
+pub struct FileIndex<'a>(BTreeMap<&'a str, &'a FileEntry>);
+
+impl<'a> FileIndex<'a> {
+    /// The file with this sha256; the first, when several entries have it.
+    #[must_use]
+    pub fn get(&self, sha256: &str) -> Option<&'a FileEntry> {
+        self.0.get(sha256).copied()
+    }
+
+    /// [`HashList::resolve`].
+    #[must_use]
+    pub fn resolve(&self, content_name: &str) -> Option<&'a FileEntry> {
+        self.get(content_hash(content_name)?)
+    }
+
     /// NFX-05 §3.1: every address in a playlist is a content name listed in `files`, and the
     /// text is written the one way all players read alike. They disagree on where a line ends,
     /// where a tag begins and which attribute counts, so anything else is refused: a player
     /// could find an address in it that this check does not see.
     pub fn check_playlist(&self, bytes: &[u8]) -> Result<()> {
         let text = core::str::from_utf8(bytes).map_err(|_| Error::Playlist("not UTF-8".into()))?;
-        let files: BTreeMap<&str, Role> = self
-            .files
-            .iter()
-            .map(|f| (f.sha256.as_str(), f.role))
-            .collect();
         let is_stream = |tag: &str| tag.starts_with("EXT-X-STREAM-INF");
         let mut lines = text.lines();
         if lines.next() != Some("#EXTM3U") {
             return Err(Error::Playlist("line 1 is not `#EXTM3U`".into()));
         }
         let mut before = "";
+        let mut init = false;
         for (n, line) in (2u64..).zip(lines) {
             let refused = |reason: &str| Error::Playlist(format!("line {n}: {reason}"));
             let (tag, name) = read_line(line).map_err(refused)?;
@@ -247,12 +272,21 @@ impl HashList {
             if stream && (name.is_none() || !tag.is_empty()) {
                 return Err(refused("a stream's content name belongs here"));
             }
-            if let Some(name) = name {
-                let role = content_hash(name).and_then(|hash| files.get(hash));
-                let role = role.ok_or_else(|| refused("not a listed content name"))?;
-                let playlist = tag.contains("STREAM-INF") || tag.starts_with("EXT-X-MEDIA");
-                if (stream || playlist) && !role.is_playlist() {
-                    return Err(refused("the file it names is not listed as a playlist"));
+            let listed = |name| {
+                let file = self.resolve(name);
+                file.ok_or_else(|| refused("not a listed content name"))
+            };
+            let role = name.map(listed).transpose()?.map(|f| f.role);
+            let playlist = stream || tag.contains("STREAM-INF") || tag.starts_with("EXT-X-MEDIA");
+            if playlist && role.is_some_and(|role| !role.is_playlist()) {
+                return Err(refused("the file it names is not listed as a playlist"));
+            }
+            if tag == "EXT-X-MAP" {
+                if role != Some(Role::Init) {
+                    return Err(refused("`#EXT-X-MAP` names no init"));
+                }
+                if core::mem::replace(&mut init, true) {
+                    return Err(refused("a second `#EXT-X-MAP`"));
                 }
             }
             before = tag;
@@ -265,16 +299,14 @@ impl HashList {
     }
 
     /// NFX-05 §4: what a file must be besides the bytes its hash names. A playlist keeps to
-    /// [`HashList::check_playlist`]. Any other file does not begin as a playlist: a seeder
+    /// [`FileIndex::check_playlist`]. Any other file does not begin as a playlist: a seeder
     /// serves it under any extension, so a player could be pointed at it as one.
     pub fn check_file(&self, role: Role, bytes: &[u8]) -> Result<()> {
         if role.is_playlist() {
-            return self.check_playlist(bytes);
+            self.check_playlist(bytes)
+        } else {
+            check_no_playlist(bytes)
         }
-        if begins_as_playlist(bytes) {
-            return Err(Error::Playlist("listed as another kind of file".into()));
-        }
-        Ok(())
     }
 }
 
@@ -300,7 +332,7 @@ fn content_hash(name: &str) -> Option<&str> {
     (ok && is_lower_hex(hash, 64)).then_some(hash)
 }
 
-/// A line of a playlist, read as [`HashList::check_playlist`] reads it (NFX-05 §3.1), so that
+/// A line of a playlist, read as [`FileIndex::check_playlist`] reads it (NFX-05 §3.1), so that
 /// whoever looks for a name in one finds what was checked, a `URI` without quotes too: its
 /// tag's name, empty when it is none, and the one address in it, which no hash list has
 /// confirmed here. An error when the line is not written as §3.1 asks.
@@ -413,6 +445,14 @@ fn no_address(text: &str) -> core::result::Result<(), &'static str> {
     Ok(())
 }
 
+/// What NFX-05 §4 asks of a file that is no playlist ([`FileIndex::check_file`]).
+fn check_no_playlist(bytes: &[u8]) -> Result<()> {
+    if begins_as_playlist(bytes) {
+        return Err(Error::Playlist("listed as another kind of file".into()));
+    }
+    Ok(())
+}
+
 /// Whether a player could read `bytes` as an HLS playlist: `#EXTM3U`, after nothing but white
 /// space, control characters or a byte order mark, which ExoPlayer skips.
 fn begins_as_playlist(bytes: &[u8]) -> bool {
@@ -484,15 +524,16 @@ mod tests {
             ],
             renditions: vec![],
         };
-        let resolve = list.resolver();
+        let index = list.file_index();
         for (name, found) in [
             (format!("{}.mp4", "aa".repeat(32)), Some("init")),
             (format!("{}.m4s", "bb".repeat(32)), Some("one")),
             (format!("{}.m4s", "cc".repeat(32)), None),
             ("bb".repeat(32), None),
         ] {
-            assert_eq!(resolve(&name).map(|f| f.name.as_str()), found, "{name}");
-            assert_eq!(resolve(&name), list.resolve(&name), "{name}");
+            let one = index.resolve(&name);
+            assert_eq!(one.map(|f| f.name.as_str()), found, "{name}");
+            assert_eq!(one, list.resolve(&name), "{name}");
         }
     }
 }

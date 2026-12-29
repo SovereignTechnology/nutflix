@@ -13,7 +13,7 @@
 //! A transfer's deadline grows with its work, so a long video fetches over a slow relay, and
 //! a member already in the store is not fetched again, so a failed transfer's retry resumes.
 
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -23,14 +23,14 @@ use iroh_blobs::hashseq::HashSeq;
 use iroh_blobs::protocol::{ChunkRanges, ChunkRangesExt as _, GetRequest};
 use iroh_blobs::ticket::BlobTicket;
 use iroh_blobs::{BlobFormat, Hash, HashAndFormat};
-use nfx_proto::hashlist::{FileEntry, HashList, Role};
+use nfx_proto::hashlist::{FileEntry, FileIndex, HashList, Role};
 use nfx_proto::manifest::Manifest;
 use nfx_proto::namespace::VideoAddr;
 use nfx_proto::sha256;
 
 use crate::node::Node;
 use crate::store::ContentStore;
-use crate::video::{meta_members, rendition_members};
+use crate::video::{members_among, meta_members};
 use crate::{NodeError, Result};
 
 /// A transfer's deadline before the hash list is known: connecting, the meta collection's
@@ -192,8 +192,7 @@ impl Node {
             .map_err(|_| NodeError::Collection("root is not hex".into()))?;
         let list = HashList::verify(&list_bytes, &root, anchor.video, anchor.segs)
             .map_err(NodeError::refused)?;
-        let index: BTreeMap<&str, &FileEntry> =
-            list.files.iter().map(|f| (f.sha256.as_str(), f)).collect();
+        let files = list.file_index();
 
         let expected = meta_members(anchor.root, &list);
         if members.len() != expected.len() {
@@ -205,20 +204,19 @@ impl Node {
         }
         dest.put_verified(anchor.root, &list_bytes)?;
         for sha in expected.iter().skip(1) {
-            deadline.add_file(listed(&index, sha)?.size);
+            deadline.add_file(listed(&files, sha)?.size);
         }
+        let mut held = Held::new(dest, &files);
         for (i, (hash, sha)) in members.iter().zip(&expected).enumerate().skip(1) {
-            let entry = listed(&index, sha)?;
-            if held(dest, &list, entry)? {
+            let entry = listed(&files, sha)?;
+            if held.has(entry)? {
                 continue;
             }
             let bytes = self
                 .fetch_member(&conn, *hash, entry.size, &deadline, anchor.root)
                 .await?;
             check_sha(&bytes, sha, &format!("meta member {i}"))?;
-            list.check_file(entry.role, &bytes)
-                .map_err(NodeError::refused)?;
-            dest.put_verified(sha, &bytes)?;
+            held.put(entry, &bytes)?;
         }
 
         for (id, ticket) in renditions {
@@ -232,10 +230,10 @@ impl Node {
                 .iter()
                 .find(|f| f.name == rendition.playlist)
                 .ok_or_else(|| NodeError::Collection(format!("no playlist for {id}")))?;
-            let expected = rendition_members(&list, &dest.get(&playlist.sha256)?)?;
+            let expected = members_among(&files, &dest.get(&playlist.sha256)?)?;
             let mut whole = true;
             for sha in &expected {
-                whole &= held(dest, &list, listed(&index, sha)?)?;
+                whole &= held.has(listed(&files, sha)?)?;
             }
             if whole {
                 continue;
@@ -248,24 +246,22 @@ impl Node {
                     .map_err(|_| timed_out())??
             };
             for sha in &expected {
-                deadline.add_file(listed(&index, sha)?.size);
+                deadline.add_file(listed(&files, sha)?.size);
             }
             let count = u64::try_from(expected.len()).map_err(NodeError::transport)?;
             let members = self
                 .fetch_seq(&conn, ticket.hash(), count, true, &deadline, anchor.root)
                 .await?;
             for (i, (hash, sha)) in members.iter().zip(&expected).enumerate() {
-                let entry = listed(&index, sha)?;
-                if held(dest, &list, entry)? {
+                let entry = listed(&files, sha)?;
+                if held.has(entry)? {
                     continue;
                 }
                 let bytes = self
                     .fetch_member(&conn, *hash, entry.size, &deadline, anchor.root)
                     .await?;
                 check_sha(&bytes, sha, &format!("{id} member {i}"))?;
-                list.check_file(entry.role, &bytes)
-                    .map_err(NodeError::refused)?;
-                dest.put_verified(sha, &bytes)?;
+                held.put(entry, &bytes)?;
             }
         }
         Ok(list)
@@ -379,40 +375,81 @@ pub fn holds_meta(store: &dyn ContentStore, manifest: &Manifest) -> Result<bool>
         return Ok(false);
     };
     let list = HashList::verify_for(&bytes, manifest).map_err(NodeError::refused)?;
+    let files = list.file_index();
+    let mut held = Held::new(store, &files);
     for entry in &list.files {
-        if !matches!(entry.role, Role::Init | Role::Segment) && !held(store, &list, entry)? {
+        if !matches!(entry.role, Role::Init | Role::Segment) && !held.has(entry)? {
             return Ok(false);
         }
     }
     Ok(true)
 }
 
-/// Whether `dest` holds the file of `entry`, which is then not fetched again. It was verified when
-/// it was stored, but maybe for another video, whose hash list gave it another role: so what its
-/// role in `list` asks of it is checked here. A playlist is read back whole, and one that no longer
-/// verifies is fetched. So is any other damaged file whose bytes are refused: they are not the
-/// listed ones, and say nothing about the video.
-fn held(dest: &dyn ContentStore, list: &HashList, entry: &FileEntry) -> Result<bool> {
-    let sha = &entry.sha256;
-    let bytes = if entry.role.is_playlist() {
-        stored(dest, sha)
-    } else if dest.has(sha) {
-        beginning(dest, sha)
-    } else {
-        None
-    };
-    let Some(bytes) = bytes else {
-        return Ok(false);
-    };
-    if list.check_file(entry.role, &bytes).is_err() {
-        // Another task may have repaired it since: what counts is what stands there now.
-        let Ok(now) = dest.get(sha) else {
+/// Which files of a video a store holds. Each is looked at once, however often the hash list or a
+/// playlist names it: whoever wrote them chose how often, and a look may read the whole file.
+struct Held<'a> {
+    store: &'a dyn ContentStore,
+    files: &'a FileIndex<'a>,
+    /// The sha256 values of those found held, or stored here since.
+    known: BTreeSet<&'a str>,
+}
+
+impl<'a> Held<'a> {
+    fn new(store: &'a dyn ContentStore, files: &'a FileIndex<'a>) -> Self {
+        Self {
+            store,
+            files,
+            known: BTreeSet::new(),
+        }
+    }
+
+    /// Whether the store holds the file of `entry`, which is then not fetched again.
+    fn has(&mut self, entry: &'a FileEntry) -> Result<bool> {
+        let held = self.known.contains(entry.sha256.as_str()) || self.look(entry)?;
+        if held {
+            self.known.insert(&entry.sha256);
+        }
+        Ok(held)
+    }
+
+    /// Store `bytes`, which are the file of `entry`, if they are what its role asks for.
+    fn put(&mut self, entry: &'a FileEntry, bytes: &[u8]) -> Result<()> {
+        self.files
+            .check_file(entry.role, bytes)
+            .map_err(NodeError::refused)?;
+        self.store.put_verified(&entry.sha256, bytes)?;
+        self.known.insert(&entry.sha256);
+        Ok(())
+    }
+
+    /// [`Held::has`], read from the store. The file was verified when it was stored, but maybe for
+    /// another video, whose hash list gave it another role: so what its role in this one asks of
+    /// it is checked here. A playlist is read back whole, and one that no longer verifies is
+    /// fetched. So is any other damaged file whose bytes are refused: they are not the listed
+    /// ones, and say nothing about the video.
+    fn look(&self, entry: &FileEntry) -> Result<bool> {
+        let sha = &entry.sha256;
+        let bytes = if entry.role.is_playlist() {
+            stored(self.store, sha)
+        } else if self.store.has(sha) {
+            beginning(self.store, sha)
+        } else {
+            None
+        };
+        let Some(bytes) = bytes else {
             return Ok(false);
         };
-        list.check_file(entry.role, &now)
-            .map_err(NodeError::refused)?;
+        if self.files.check_file(entry.role, &bytes).is_err() {
+            // Another task may have repaired it since: what counts is what stands there now.
+            let Ok(now) = self.store.get(sha) else {
+                return Ok(false);
+            };
+            self.files
+                .check_file(entry.role, &now)
+                .map_err(NodeError::refused)?;
+        }
+        Ok(true)
     }
-    Ok(true)
 }
 
 /// As much of a held file as tells whether it begins as a playlist, which its first `#` does: the
@@ -438,10 +475,9 @@ fn stored(dest: &dyn ContentStore, sha: &str) -> Option<Vec<u8>> {
     }
 }
 
-fn listed<'a>(index: &BTreeMap<&str, &'a FileEntry>, sha: &str) -> Result<&'a FileEntry> {
-    index
+fn listed<'a>(files: &FileIndex<'a>, sha: &str) -> Result<&'a FileEntry> {
+    files
         .get(sha)
-        .copied()
         .ok_or_else(|| NodeError::Collection(format!("{sha} is not listed")))
 }
 
@@ -461,8 +497,10 @@ fn check_sha(bytes: &[u8], expected: &str, what: &str) -> Result<()> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+    use std::collections::BTreeMap;
     use std::net::{Ipv4Addr, SocketAddr};
     use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
 
     use base64::Engine as _;
     use iroh::endpoint::presets;
@@ -471,12 +509,14 @@ mod tests {
     use iroh_blobs::api::blobs::AddBytesOptions;
     use nfx_proto::Verified;
     use nfx_proto::event::Event;
+    use nfx_proto::hashlist::Rendition;
     use serde_json::Value;
 
     use super::*;
     use crate::node::NodeConfig;
     use crate::seed::Seeded;
     use crate::store::FsStore;
+    use crate::video::rendition_members;
 
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("nfx-fetch-{}-{name}", std::process::id()));
@@ -913,7 +953,8 @@ mod tests {
     fn a_file_repaired_while_it_is_looked_at_is_held() {
         let (store, _, list) = vector(&tmp("repaired"));
         let thumb = list.files.iter().find(|f| f.role == Role::Thumb).unwrap();
-        let held = held(&Repaired(store), &list, thumb);
+        let (store, files) = (Repaired(store), list.file_index());
+        let held = Held::new(&store, &files).has(thumb);
         assert!(matches!(held, Ok(true)), "{held:?}");
     }
 
@@ -953,6 +994,139 @@ mod tests {
             let held = holds_meta(&store, &manifest);
             assert!(matches!(held, Err(NodeError::Refused(_))), "{held:?}");
         }
+    }
+
+    /// A store in memory that counts how often each file is read.
+    #[derive(Default)]
+    struct Memory {
+        files: Mutex<BTreeMap<String, Vec<u8>>>,
+        reads: Mutex<BTreeMap<String, usize>>,
+    }
+
+    impl Memory {
+        /// How often the file read most often was read, since this was last asked.
+        fn most_reads(&self) -> usize {
+            let reads = std::mem::take(&mut *self.reads.lock().unwrap());
+            reads.into_values().max().unwrap_or(0)
+        }
+
+        /// The manifest of a video of `files`, which are here, and its hash list with them. The
+        /// first is the playlist of its one rendition. All else is as in `manifest`.
+        fn video(&self, manifest: &Verified<Manifest>, files: &[(Role, &str)]) -> Manifest {
+            let entry = |(i, (role, sha)): (usize, &(Role, &str))| FileEntry {
+                name: i.to_string(),
+                role: *role,
+                sha256: (*sha).to_owned(),
+                size: self.files.lock().unwrap()[*sha].len() as u64,
+                dur_ms: None,
+            };
+            let list = HashList {
+                v: 1,
+                video: manifest.addr.to_string(),
+                files: files.iter().enumerate().map(entry).collect(),
+                renditions: vec![Rendition {
+                    id: "720p".into(),
+                    playlist: "0".into(),
+                    bandwidth: 1,
+                    codecs: None,
+                    resolution: None,
+                }],
+            };
+            self.put(&list.render()).unwrap();
+            Manifest {
+                root: sha256(&list.render()),
+                segs: files.len() as u64,
+                ..manifest.clone().into_inner()
+            }
+        }
+    }
+
+    impl ContentStore for Memory {
+        fn has(&self, sha: &str) -> bool {
+            self.files.lock().unwrap().contains_key(sha)
+        }
+        fn raw_read(&self, sha: &str) -> Result<Vec<u8>> {
+            *self.reads.lock().unwrap().entry(sha.into()).or_default() += 1;
+            let bytes = self.files.lock().unwrap().get(sha).cloned();
+            bytes.ok_or_else(|| NodeError::Collection(format!("no {sha}")))
+        }
+        fn raw_write(&self, sha: &str, bytes: &[u8]) -> Result<()> {
+            self.files.lock().unwrap().insert(sha.into(), bytes.into());
+            Ok(())
+        }
+        fn remove(&self, sha: &str) -> Result<()> {
+            self.files.lock().unwrap().remove(sha);
+            Ok(())
+        }
+        fn path_of(&self, _: &str) -> Option<PathBuf> {
+            None
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_is_read_once_however_often_a_video_names_it() {
+        const TIMES: usize = 20;
+        let (_, manifest, _) = vector(&tmp("named-often"));
+        let store = Memory::default();
+        let [init, segment, thumb] =
+            [&b"init"[..], b"segment", b"thumb"].map(|bytes| store.put(bytes).unwrap());
+        let segments = format!("#EXTINF:2,\n{segment}.m4s\n").repeat(TIMES);
+        let text = format!("#EXTM3U\n#EXT-X-MAP:URI=\"{init}.mp4\"\n{segments}");
+        let playlist = store.put(text.as_bytes()).unwrap();
+        let files: [(Role, &str); 4] = [
+            (Role::Playlist, &playlist),
+            (Role::Init, &init),
+            (Role::Segment, &segment),
+            (Role::Thumb, &thumb),
+        ];
+        let manifest = store.video(&manifest, &files.repeat(TIMES));
+        store.most_reads();
+        assert!(holds_meta(&store, &manifest).unwrap());
+        assert_eq!(store.most_reads(), 1, "looked at");
+
+        // The hash list and the playlist are read once more, for what they name.
+        let (seeder, node) = (fetcher().await, fetcher().await);
+        let root = manifest.root_hex();
+        let seeded = seeder
+            .seed(&store, &root, &manifest.addr, manifest.segs)
+            .await
+            .unwrap();
+        assert_eq!(store.most_reads(), 2, "seeded");
+        let addr = on_loopback(seeder.endpoint());
+        let local = |t: &BlobTicket| BlobTicket::new(addr.clone(), t.hash(), t.format());
+        let renditions = [("720p".to_owned(), local(&seeded.renditions["720p"]))];
+        let anchor = Anchor {
+            root: &root,
+            video: &manifest.addr,
+            segs: manifest.segs,
+        };
+        let dest = Memory::default();
+        for (reads, what) in [(1, "fetched"), (2, "fetched again")] {
+            let meta = local(&seeded.meta);
+            node.fetch(&anchor, &meta, &renditions, &dest)
+                .await
+                .unwrap();
+            assert_eq!(dest.most_reads(), reads, "{what}");
+        }
+        assert_eq!(*dest.files.lock().unwrap(), *store.files.lock().unwrap());
+        node.shutdown().await.unwrap();
+        seeder.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn many_playlists_are_checked_with_one_look_through_a_long_list() {
+        let (_, manifest, _) = vector(&tmp("many-playlists"));
+        let store = Memory::default();
+        let playlists: Vec<String> = (0..10_000)
+            .map(|i| store.put(format!("#EXTM3U\n# {i}\n").as_bytes()).unwrap())
+            .collect();
+        let files: Vec<_> = playlists.iter().map(|p| (Role::Playlist, &**p)).collect();
+        let manifest = store.video(&manifest, &files);
+        let started = std::time::Instant::now();
+        assert!(holds_meta(&store, &manifest).unwrap());
+        let took = started.elapsed();
+        // Many times what it takes, and a fraction of what a look for each playlist takes.
+        assert!(took < Duration::from_secs(5), "{took:?}");
     }
 
     /// A store's blobs protocol that records the id of every endpoint that dials it.

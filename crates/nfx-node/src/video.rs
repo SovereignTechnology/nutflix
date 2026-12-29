@@ -11,7 +11,7 @@
 
 use std::collections::BTreeSet;
 
-use nfx_proto::hashlist::{HashList, Role, playlist_line};
+use nfx_proto::hashlist::{FileIndex, HashList, Role, playlist_line};
 
 use crate::store::ContentStore;
 use crate::{NodeError, Result};
@@ -34,16 +34,21 @@ pub fn meta_members(root_hex: &str, list: &HashList) -> Vec<String> {
 /// order, read from that rendition's (already verified) playlist bytes. An error is the video's
 /// own fault.
 pub fn rendition_members(list: &HashList, playlist: &[u8]) -> Result<Vec<String>> {
+    members_among(&list.file_index(), playlist)
+}
+
+/// [`rendition_members`], for whoever reads more than one playlist of a list.
+pub(crate) fn members_among(files: &FileIndex<'_>, playlist: &[u8]) -> Result<Vec<String>> {
     let text = std::str::from_utf8(playlist)
         .map_err(|_| NodeError::Refused("playlist is not UTF-8".into()))?;
-    let resolve = list.resolver();
     let mut init = None;
     let mut segments = Vec::new();
     for line in text.lines() {
         let (tag, name) = playlist_line(line).map_err(NodeError::refused)?;
         if tag == "EXT-X-MAP" {
             let uri = name.unwrap_or("");
-            let f = resolve(uri)
+            let f = files
+                .resolve(uri)
                 .ok_or_else(|| NodeError::refused(format!("EXT-X-MAP {uri:?} not listed")))?;
             if f.role != Role::Init || init.replace(f.sha256.clone()).is_some() {
                 return Err(NodeError::Refused(
@@ -53,7 +58,8 @@ pub fn rendition_members(list: &HashList, playlist: &[u8]) -> Result<Vec<String>
         } else if tag.is_empty()
             && let Some(name) = name
         {
-            let f = resolve(name)
+            let f = files
+                .resolve(name)
                 .ok_or_else(|| NodeError::refused(format!("segment {name:?} not listed")))?;
             if f.role != Role::Segment {
                 return Err(NodeError::refused(format!("{name:?} is not a segment")));
@@ -124,6 +130,7 @@ pub fn held_files(
         .filter(|f| !matches!(f.role, Role::Init | Role::Segment))
         .map(|f| f.sha256.clone())
         .collect();
+    let files = list.file_index();
     for r in &list.renditions {
         if only.is_some_and(|ids| !ids.contains(&r.id)) {
             continue;
@@ -133,7 +140,7 @@ pub fn held_files(
             .iter()
             .find(|f| f.name == r.playlist)
             .ok_or_else(|| NodeError::Collection(format!("no playlist for {}", r.id)))?;
-        out.extend(rendition_members(list, &store.get(&playlist.sha256)?)?);
+        out.extend(members_among(&files, &store.get(&playlist.sha256)?)?);
     }
     Ok(out)
 }

@@ -138,7 +138,7 @@ export async function probeStatus(
 }
 
 /**
- * The URL of a media playlist's init (its first `#EXT-X-MAP` URI), resolved against the
+ * The URL of a media playlist's init (its `#EXT-X-MAP` URI), resolved against the
  * playlist's own URL; without one, its first media segment's, which is then what tells
  * whether the origin holds the rendition. Null when it names neither. `text` must be a
  * playlist that verified against the hash list (NFX-05 §3 makes its URIs content names).

@@ -136,13 +136,16 @@ know. Letters and digits are ASCII throughout.
    content name, and the file it names has the role `playlist-master` or `playlist`. So has
    the file that `URI` names on a tag whose name contains `STREAM-INF` or begins with
    `EXT-X-MEDIA`.
+6. **Init segment.** `#EXT-X-MAP` stands at most once in a playlist, and its `URI` names a file
+   with the role `init`: a rendition has one init segment (§1). Of several, one reader would keep
+   the first and another the last, and each would take the rendition for whole without the rest.
 
 This refuses some HLS that is valid elsewhere: keys and other files that are not in `files`,
-content steering, ad markers with lower-case names, an attribute list with spaces, a URL in a
-title or in the comment a packager signs its work with (VLC and Kodi read some comments as
-tags of their own). A packager SHOULD write no more than playback needs. `hashlist.json` has
-playlists that MUST be accepted (`playlists` and `valid_playlists`), and
-`hashlist-invalid.json` ones that MUST be refused (`playlists`).
+content steering, ad markers with lower-case names, an attribute list with spaces, a second
+init segment after a discontinuity, a URL in a title or in the comment a packager signs its
+work with (VLC and Kodi read some comments as tags of their own). A packager SHOULD write no
+more than playback needs. `hashlist.json` has playlists that MUST be accepted (`playlists` and
+`valid_playlists`), and `hashlist-invalid.json` ones that MUST be refused (`playlists`).
 
 ## 4. Verification (the "Blossom rule")
 
