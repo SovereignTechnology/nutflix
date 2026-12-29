@@ -5346,8 +5346,9 @@ mod tests {
     }
 
     /// A watch whose video breaks NFX-05 leaves the reason as the video's state, until the video
-    /// is looked for again: a later revision may keep the rules. A video that plays here keeps
-    /// its state when a later revision is refused, and so does the next life of an address.
+    /// is looked for again: a later revision may keep the rules. A video that a job or a watch
+    /// that played has in hand keeps its state when a later revision is refused, and so do one
+    /// withdrawn and the next life of an address.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_refused_watch_says_so_until_the_video_is_looked_for_again() {
         let s = Served::start("watch-refused", unix_now() - 40).await;
@@ -5396,6 +5397,14 @@ mod tests {
             Some(VideoState::Serving),
             "the one before plays on"
         );
+        let (generation, under_way) = s.daemon.enter(&a).unwrap();
+        for own in [VideoState::Fetching, VideoState::Failed("the job's".into())] {
+            s.daemon.shared.set(&a, own.clone());
+            s.daemon.give_up(&a, generation, &"a watch");
+            assert!(learn(generation).await.unwrap());
+            assert_eq!(state(), Some(own), "what a job says of it");
+        }
+        drop(under_way);
 
         let roots = s.daemon.held_roots();
         for root in &roots {
@@ -5409,6 +5418,9 @@ mod tests {
         assert_eq!(state(), Some(VideoState::Fetching));
         s.daemon.give_up(&a, next, &"in this life");
         assert_eq!(state(), Some(VideoState::Failed("in this life".into())));
+        s.daemon.shared.set(&a, VideoState::Deleted);
+        s.daemon.give_up(&a, next, &"once it was withdrawn");
+        assert_eq!(state(), Some(VideoState::Deleted));
         drop(under_way);
         s.relays.shutdown().await;
         s.daemon.shutdown().await;
