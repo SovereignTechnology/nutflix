@@ -45,6 +45,10 @@ pub const PUBLISH_REPLY: Duration = Duration::from_secs(3);
 /// (`docs/nfx/control.md` §2).
 pub const FRAME: Duration = Duration::from_secs(proto::FRAME_SECS);
 
+/// What to do about a socket this program may not reach.
+const ANEW: &str = "this window may not reach the socket there is now, which was made after the \
+window opened. Close the window and open it again";
+
 /// Why a request got no answer.
 #[derive(Debug)]
 pub enum Error {
@@ -79,6 +83,16 @@ impl fmt::Display for Error {
 impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Self {
         Self::Io(e)
+    }
+}
+
+/// Why a socket in its right place was not reached. It is this user's own, so what forbids it is
+/// this program's sandbox: where the socket's directory is not the node's alone, that lets it
+/// reach the socket there was when the window opened, and no later one.
+fn not_reached(e: std::io::Error) -> Error {
+    match e.kind() {
+        std::io::ErrorKind::PermissionDenied => Error::Place(ANEW.into()),
+        _ => Error::Io(e),
     }
 }
 
@@ -138,7 +152,7 @@ impl Client {
         if wait.is_zero() {
             return Err(Error::Unanswered);
         }
-        let stream = dial(path, wait)?;
+        let stream = dial(path, wait).map_err(not_reached)?;
         let peer = sockopt::socket_peercred(&stream).map_err(std::io::Error::from)?;
         if peer.uid != rustix::process::geteuid() {
             return Err(Error::Peer);
@@ -319,16 +333,36 @@ fn read_by(
     Ok(())
 }
 
-/// Refuse a socket another user could have put there: its directory must be a directory
-/// (not a symlink) of this user's, closed to group and others, and the socket a socket of
-/// this user's. This is what the node checks when it binds.
+/// Refuse a socket another user could have put there: its directory must pass
+/// ([`check_dir`]), and the socket be a socket of this user's. This is what the node checks
+/// when it binds.
 pub fn check_place(path: &Path) -> Result<(), Error> {
-    let refuse = |why: &str| {
-        Error::Place(format!(
-            "{}: {why}",
-            text::line(&path.display().to_string(), text::ADDRESS)
-        ))
-    };
+    check_dir(path)?;
+    let refuse = |why: &str| misplaced(path, why);
+    let me = rustix::process::geteuid().as_raw();
+    let s = std::fs::symlink_metadata(path).map_err(|_| refuse("there is no socket there"))?;
+    if !s.file_type().is_socket() {
+        return Err(refuse("it is not a socket"));
+    }
+    if s.uid() != me {
+        return Err(refuse("the socket belongs to another user"));
+    }
+    // Told from what this program's sandbox forbids ([`not_reached`]).
+    if s.mode() & 0o200 == 0 {
+        return Err(refuse("this user may not write to the socket"));
+    }
+    Ok(())
+}
+
+fn misplaced(path: &Path, why: &str) -> Error {
+    let path = text::line(&path.display().to_string(), text::ADDRESS);
+    Error::Place(format!("{path}: {why}"))
+}
+
+/// The directory of the socket at `path`: refused unless it is a directory (not a symlink) of
+/// this user's, closed to group and others.
+pub fn check_dir(path: &Path) -> Result<&Path, Error> {
+    let refuse = |why: &str| misplaced(path, why);
     if !path.is_absolute() {
         return Err(refuse("the socket's path must be absolute"));
     }
@@ -348,14 +382,7 @@ pub fn check_place(path: &Path) -> Result<(), Error> {
     if d.mode() & 0o077 != 0 {
         return Err(refuse("its directory is open to group or others"));
     }
-    let s = std::fs::symlink_metadata(path).map_err(|_| refuse("there is no socket there"))?;
-    if !s.file_type().is_socket() {
-        return Err(refuse("it is not a socket"));
-    }
-    if s.uid() != me {
-        return Err(refuse("the socket belongs to another user"));
-    }
-    Ok(())
+    Ok(dir)
 }
 
 #[cfg(test)]
@@ -492,6 +519,13 @@ mod tests {
     }
 
     #[test]
+    fn a_socket_its_sandbox_does_not_reach_is_not_a_node_that_is_gone() {
+        let said = |e: rustix::io::Errno| not_reached(e.into()).to_string();
+        assert!(said(rustix::io::Errno::ACCESS).ends_with("Close the window and open it again"));
+        assert!(said(rustix::io::Errno::CONNREFUSED).contains("refused"));
+    }
+
+    #[test]
     fn it_refuses_a_socket_another_user_could_reach() {
         let dir = scratch("place");
         let path = node(&dir, honest);
@@ -509,6 +543,10 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(e.contains("symlink is refused"), "{e}");
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let e = Client::connect(&path).err().unwrap().to_string();
+        assert!(e.contains("may not write to the socket"), "{e}");
 
         let file = dir.join("not-a-socket");
         std::fs::write(&file, b"").unwrap();

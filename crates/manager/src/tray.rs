@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use rustix::fs::{FlockOperation, OFlags, flock};
 use rustix::io::Errno;
+use rustix::process::{WaitOptions, wait};
 
 use crate::node::{self, Launched};
 
@@ -59,11 +60,24 @@ pub fn window_is_open(runtime: &Path) -> bool {
 }
 
 /// Start the icon's program, where it is installed beside this one. One that runs already
-/// keeps the icon, and the new one ends at once.
+/// keeps the icon, and the new one ends at once. This makes no thread, since the window goes
+/// into its sandbox as the only one; [`see_out`] is for after that.
 pub fn start_icon() {
     if let Ok(icon) = node::sibling("nutflix-tray") {
-        let _ = node::launch(apart(Command::new(icon)), || {});
+        let _ = apart(Command::new(icon)).spawn();
     }
+}
+
+/// Wait in the background for all that this process started to end, so that nothing is left of
+/// it then: the icon's program, and a node that the window before this one started, in this
+/// same process. For a window that starts nothing more itself.
+pub fn see_out() {
+    let wait = || {
+        while !matches!(wait(WaitOptions::empty()), Err(Errno::CHILD)) {}
+    };
+    let _ = std::thread::Builder::new()
+        .name("reaper".into())
+        .spawn(wait);
 }
 
 /// Start the window as its user does, with no option. `token` is the desktop's leave to come
