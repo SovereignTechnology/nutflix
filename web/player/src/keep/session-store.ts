@@ -463,22 +463,27 @@ export class KeepSession implements FileProvider {
   }
 
   /**
-   * The playlists of `renditions` the store holds (their text), each with the init it names when
-   * the store holds that too (its sha256): for the probes of `open()`, read before any origin is
-   * asked, and within `deadlineMs` altogether, so no origin has less time to answer for it.
+   * The playlists of `renditions` the store holds and `verify` accepts (their text), each with the
+   * init it names when the store holds that too (its sha256): for the probes of `open()`, read
+   * before any origin is asked, and within `deadlineMs` altogether, so no origin has less time to
+   * answer for it. A playlist kept by an older player may break a rule that player did not have.
    */
-  async startFiles(renditions: readonly { id: string; playlist: string }[], signal?: AbortSignal): Promise<Map<string, { text: string; init: string | null }>> {
+  async startFiles(
+    renditions: readonly { id: string; playlist: string }[],
+    verify: (playlist: string, bytes: Uint8Array) => boolean,
+    signal?: AbortSignal,
+  ): Promise<Map<string, { text: string; init: string | null }>> {
     const out = new Map<string, { text: string; init: string | null }>();
     const late = new AbortController();
     const stop = (): void => late.abort();
     if (signal?.aborted) return out;
     signal?.addEventListener('abort', stop, { once: true });
     const timer = setTimeout(stop, this.deadlineMs);
-    const read = (sha: string): Promise<Uint8Array | null> => until(this.readFile(sha, undefined, late.signal), late.signal);
+    const read = (sha: string, check?: (bytes: Uint8Array) => boolean): Promise<Uint8Array | null> => until(this.readFile(sha, check, late.signal), late.signal);
     try {
       await Promise.all(
         renditions.map(async ({ id, playlist }) => {
-          const bytes = await read(playlist);
+          const bytes = await read(playlist, (b) => verify(playlist, b));
           if (bytes === null) return;
           let text: string;
           try {

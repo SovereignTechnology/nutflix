@@ -1147,22 +1147,25 @@ async function stallChecks(): Promise<void> {
     const [be, k] = await filled();
     const { s } = await sessionOf(k, v, 60, { t: 0 }, { deadlineMs: 30 });
     const asked = [{ id: '360p', playlist: v.playlistSha }, { id: '720p', playlist: 'f'.repeat(64) }];
-    const here = await s.startFiles(asked);
+    const verify = (playlist: string, bytes: Uint8Array): boolean => playlist === sha(bytes);
+    const here = await s.startFiles(asked, verify);
     eq('start files: what the store holds', [[...here.keys()], here.get('360p')?.text === new TextDecoder().decode(v.playlist), here.get('360p')?.init], [['360p'], true, v.initSha]);
+    // As of a player that knew fewer rules: its bytes are right, so it stays in the store.
+    eq('start files: a playlist that is refused now is not one', [(await s.startFiles(asked, () => false)).size, s.stats().refused, (await s.startFiles(asked, verify)).size], [0, 0, 1]);
     let open: () => void = () => {};
     be.hold = new Promise<void>((r) => (open = r));
     const t0 = performance.now();
-    eq('start files: a store that does not answer holds nothing, in one deadline', [(await s.startFiles(asked)).size, performance.now() - t0 < 1_000], [0, true]);
+    eq('start files: a store that does not answer holds nothing, in one deadline', [(await s.startFiles(asked, verify)).size, performance.now() - t0 < 1_000], [0, true]);
     be.hold = null;
     open();
     await flush();
     const off = new AbortController();
     off.abort();
-    eq('start files: none once aborted', (await s.startFiles(asked, off.signal)).size, 0);
+    eq('start files: none once aborted', (await s.startFiles(asked, verify, off.signal)).size, 0);
     s.close();
     const [, k2] = await filled([v.hashList, v.master, v.playlist, ...v.segs]);
     const two = await sessionOf(k2, v, 60, { t: 0 });
-    eq('start files: a playlist without its init', (await two.s.startFiles(asked)).get('360p')?.init, null);
+    eq('start files: a playlist without its init', (await two.s.startFiles(asked, verify)).get('360p')?.init, null);
     two.s.close();
   }
 }

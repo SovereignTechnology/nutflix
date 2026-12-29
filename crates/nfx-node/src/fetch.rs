@@ -403,11 +403,13 @@ impl<'a> Held<'a> {
         }
     }
 
-    /// Whether the store holds the file of `entry`, which is then not fetched again.
+    /// Whether the store holds the file of `entry`, which is then not fetched again. One found
+    /// before is not read again, but it must still be there: another task may have removed it.
     fn has(&mut self, entry: &'a FileEntry) -> Result<bool> {
-        let held = self.known.contains(entry.sha256.as_str()) || self.look(entry)?;
+        let sha = entry.sha256.as_str();
+        let held = (self.known.contains(sha) && self.store.has(sha)) || self.look(entry)?;
         if held {
-            self.known.insert(&entry.sha256);
+            self.known.insert(sha);
         }
         Ok(held)
     }
@@ -956,6 +958,21 @@ mod tests {
         let (store, files) = (Repaired(store), list.file_index());
         let held = Held::new(&store, &files).has(thumb);
         assert!(matches!(held, Ok(true)), "{held:?}");
+    }
+
+    #[test]
+    fn a_file_removed_since_it_was_found_is_not_held() {
+        let (store, _, list) = vector(&tmp("removed-since"));
+        let thumb = list.files.iter().find(|f| f.role == Role::Thumb).unwrap();
+        let bytes = store.get(&thumb.sha256).unwrap();
+        let files = list.file_index();
+        let mut held = Held::new(&store, &files);
+        for how in ["found", "stored"] {
+            assert!(held.has(thumb).unwrap(), "{how}");
+            store.remove(&thumb.sha256).unwrap();
+            assert!(!held.has(thumb).unwrap(), "{how} before");
+            held.put(thumb, &bytes).unwrap();
+        }
     }
 
     /// What a store has of a video counts as a fetch would count it, with no seeder asked.
