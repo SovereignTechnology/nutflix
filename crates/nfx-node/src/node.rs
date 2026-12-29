@@ -607,16 +607,18 @@ mod tests {
         // nine bytes.
         let mut unfinished = vec![0; 1 << 20];
         unfinished[9..64].fill(7);
-        std::fs::write(&db, unfinished).unwrap();
+        std::fs::write(&db, &unfinished).unwrap();
+        // While another process has it open it may be in the making: left as it is.
+        let held = std::fs::File::open(&db).unwrap();
+        held.lock().unwrap();
+        clear_unfinished_db(&db).unwrap();
+        assert_eq!(std::fs::read(&db).unwrap(), unfinished);
+        drop(held);
         start().await.unwrap().shutdown().await.unwrap();
         let made = std::fs::read(&db).unwrap();
         assert!(made.starts_with(b"redb"));
 
-        // One another process has open is left alone, and so is a finished one.
-        let held = std::fs::File::open(&db).unwrap();
-        held.lock().unwrap();
-        clear_unfinished_db(&db).unwrap();
-        drop(held);
+        // A finished one is left alone.
         clear_unfinished_db(&db).unwrap();
         assert_eq!(std::fs::read(&db).unwrap(), made);
 
