@@ -8,7 +8,7 @@ use iroh_blobs::hashseq::HashSeq;
 use iroh_blobs::ticket::BlobTicket;
 use iroh_blobs::{BlobFormat, Hash, HashAndFormat};
 use nfx_proto::beacon::{Chunks, Endpoint as BeaconEndpoint};
-use nfx_proto::hashlist::HashList;
+use nfx_proto::hashlist::{HashList, Role};
 use nfx_proto::namespace::VideoAddr;
 
 use crate::node::Node;
@@ -54,8 +54,8 @@ impl Seeded {
 
 impl Node {
     /// Seed the video whose hash list sits in `store` under `root`. Everything is verified
-    /// first (NFX-05 §5): the hash list against `root`, the playlists against the
-    /// content-name rule, and every file against its sha256.
+    /// first (NFX-05 §5): the hash list against `root`, and every file against its sha256 and
+    /// what its role asks of it besides (NFX-05 §4).
     pub async fn seed(
         &self,
         store: &dyn ContentStore,
@@ -87,13 +87,25 @@ impl Node {
             check_held(&list, ids)?;
         }
 
+        let roles: BTreeMap<&str, Role> = list
+            .files
+            .iter()
+            .map(|f| (f.sha256.as_str(), f.role))
+            .collect();
+        let checked = |sha: &str| -> Result<Vec<u8>> {
+            let bytes = store.get(sha)?; // re-verifies against the name
+            // The hash list itself has no role.
+            if let Some(role) = roles.get(sha) {
+                list.check_file(*role, &bytes)?;
+            }
+            Ok(bytes)
+        };
+
         // Members are held by temporary tags until their collection is tagged by name.
         let mut meta_members_held = Vec::new();
         for sha in meta_members(root, &list) {
-            if sha != root {
-                list.check_playlist_or_other(&store.get(&sha)?, &sha)?;
-            }
-            meta_members_held.push(self.import(store, &sha).await?);
+            let bytes = checked(&sha)?;
+            meta_members_held.push(self.import(store, &sha, bytes).await?);
         }
         let meta = self.ticket(
             self.add_seq(&meta_members_held, &format!("{}meta", tag_prefix(root)))
@@ -113,7 +125,7 @@ impl Node {
             let members = rendition_members(&list, &store.get(&playlist.sha256)?)?;
             let mut held = Vec::with_capacity(members.len());
             for sha in &members {
-                held.push(self.import(store, sha).await?);
+                held.push(self.import(store, sha, checked(sha)?).await?);
             }
             let name = format!("{}r/{}", tag_prefix(root), r.id);
             renditions.insert(r.id.clone(), self.ticket(self.add_seq(&held, &name).await?));
@@ -214,12 +226,11 @@ impl Node {
         Ok(roots)
     }
 
-    /// Import a verified store file into iroh-blobs: by reference when the store has a
-    /// path (store files are content-addressed and never change), by copy otherwise. Only a
-    /// temporary tag holds it: what keeps it is the named tag of a collection it is in, so
-    /// [`Node::unseed`] can let it go.
-    async fn import(&self, store: &dyn ContentStore, sha: &str) -> Result<TempTag> {
-        let bytes = store.get(sha)?; // re-verifies against the name
+    /// Import a store file, verified as `bytes`, into iroh-blobs: by reference when the store
+    /// has a path (store files are content-addressed and never change), by copy otherwise.
+    /// Only a temporary tag holds it: what keeps it is the named tag of a collection it is in,
+    /// so [`Node::unseed`] can let it go.
+    async fn import(&self, store: &dyn ContentStore, sha: &str, bytes: Vec<u8>) -> Result<TempTag> {
         match store.path_of(sha) {
             Some(path) => {
                 self.blobs()
@@ -259,21 +270,5 @@ impl Node {
 
     fn ticket(&self, hash: Hash) -> BlobTicket {
         BlobTicket::new(self.addr(), hash, BlobFormat::HashSeq)
-    }
-}
-
-/// Meta members are playlists (content-name checked) or thumbs/subtitles (sha only).
-trait MetaCheck {
-    fn check_playlist_or_other(&self, bytes: &[u8], sha: &str) -> Result<()>;
-}
-
-impl MetaCheck for HashList {
-    fn check_playlist_or_other(&self, bytes: &[u8], sha: &str) -> Result<()> {
-        use nfx_proto::hashlist::Role;
-        match self.files.iter().find(|f| f.sha256 == sha).map(|f| f.role) {
-            Some(Role::PlaylistMaster | Role::Playlist) => Ok(self.check_playlist(bytes)?),
-            Some(_) => Ok(()),
-            None => Err(NodeError::Collection(format!("{sha} is not listed"))),
-        }
     }
 }

@@ -43,6 +43,7 @@ from meshsig import meshsig_vectors  # noqa: E402  (NFX-10 §6)
 from stunad import stunad_vectors  # noqa: E402  (NFX-10 §1, STUN servers named over Nostr)
 from lookup import lookup_vectors  # noqa: E402  (NFX-17)
 from filechan import filechan_vectors  # noqa: E402  (NFX-10 §6.10)
+from playlists import hidden_playlist_vectors, playlist_vectors  # noqa: E402  (NFX-05 §3.1)
 
 
 def uvarint(n: int) -> bytes:
@@ -532,6 +533,10 @@ def main() -> int:
                       lambda h: h["renditions"].append(dict(h["renditions"][0], id="480p", bandwidth=1_000_000))),
         hashlist_case("33-renditions", "at most 32 renditions (NFX-05 §2), otherwise valid",
                       thirty_three_renditions, segs=len(files) + 32),
+        hashlist_case("playlist-listed-as-a-segment",
+                      "a sha256 listed as a playlist is listed as nothing else (NFX-05 §2)",
+                      lambda h: h["files"].append(dict(h["files"][1], name="again.m4s", role="segment")),
+                      segs=len(files) + 1),
     ]
     path_like = r720.replace((fhash["seg-1"] + ".m4s").encode(), b"seg/0001.m4s")
     unlisted = r720.replace(fhash["seg-1"].encode(), ("ab" * 32).encode())
@@ -547,6 +552,10 @@ def main() -> int:
          "reason": "every URI attribute counts; a tag with two is invalid (NFX-05 §3)",
          "playlist": duplicate_uri.decode()},
     ]
+    more_invalid, playlist_valid = playlist_vectors(
+        r720.decode(), master.decode(), init=fhash["init-720.mp4"] + ".mp4",
+        segment=fhash["seg-1"] + ".m4s", thumb=fhash["thumb.jpg"], variant=sha256(r720) + ".m3u8")
+    playlist_invalid += more_invalid
 
     # ---- 5b. Deletion (NFX-02 §6): kind 5, `a` tags only, the author's own addresses ----
     deleted_at = CREATED_AT + 100
@@ -895,18 +904,23 @@ def main() -> int:
                            "Its exact byte content hashed with sha256 gives the manifest root.",
             "video": video,
             "rendered_bytes_sha256": root,
-            "note": "Vectors for fabricated bytes: 'fabricated' maps name -> base64 content.",
+            "note": "Vectors for fabricated bytes: 'fabricated' maps name -> base64 content. "
+                    "'valid_playlists' are more playlists a check against this hash list MUST "
+                    "accept (§3.1); they are not files of it.",
             "hashlist": hashlist,
             "fabricated": {k: base64.b64encode(v).decode() for k, v in fabricated.items()},
             "playlists": {"master.m3u8": master.decode(), "r720.m3u8": r720.decode()},
+            "valid_playlists": playlist_valid,
         },
         "hashlist-invalid.json": {
             "description": "NFX-05 hash lists and playlists every implementation MUST reject. "
                            "Each hash-list case gives the exact bytes (base64) and the manifest "
                            "context it is checked against (root, video, segs). Playlist cases are "
-                           "checked against the valid hash list in hashlist.json.",
+                           "checked against the valid hash list in hashlist.json. A 'files' case "
+                           "is a file whose hash is right and whose listed role is not (§4).",
             "hashlists": hashlist_invalid,
             "playlists": playlist_invalid,
+            "files": hidden_playlist_vectors(r720.decode()),
         },
         "manifest.json": {
             "description": "NFX-02 manifest (kind 38504), licensed mode. "

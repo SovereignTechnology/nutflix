@@ -2,7 +2,7 @@
   "description": "NFX-05 hash list for the 2026-09 test vector video. Its exact byte content hashed with sha256 gives the manifest root.",
   "video": "nfx:mainnet:1:salt-flats-dusk",
   "rendered_bytes_sha256": "f1100437515b27707bac1ac04219281227c459f405a4794eb8a917238d0298f3",
-  "note": "Vectors for fabricated bytes: 'fabricated' maps name -> base64 content.",
+  "note": "Vectors for fabricated bytes: 'fabricated' maps name -> base64 content. 'valid_playlists' are more playlists a check against this hash list MUST accept (§3.1); they are not files of it.",
   "hashlist": {
     "v": 1,
     "video": "nfx:mainnet:1:salt-flats-dusk",
@@ -73,5 +73,42 @@
   "playlists": {
     "master.m3u8": "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720,CODECS=\"avc1.64001f,mp4a.40.2\"\n024b287dd868144c1c66eb3bd5025f6a64f22418f27d455868d53c60b5f555b3.m3u8\n",
     "r720.m3u8": "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"0445210eb8755a75f545c3ae58de1162d6ec6490ad8d197ed613d7bbe17f3569.mp4\"\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXTINF:2.000,\n601d8df40fa7854d1e336a04eec641cdc705d0855c24060957072aa161f49f0b.m4s\n#EXTINF:2.000,\n8ef971da21a4d0c21e20be4e7b8c2ec90dcacff9f2c43947291625b062427a3d.m4s\n#EXTINF:2.000,\n37d3f6f65fcaff6b0a161c02f5e47930ddb109c381b23e1debda7a96fed33bd8.m4s\n#EXT-X-ENDLIST\n"
-  }
+  },
+  "valid_playlists": [
+    {
+      "name": "crlf",
+      "reason": "a line may end with CRLF (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\r\n#EXT-X-VERSION:7\r\n#EXT-X-TARGETDURATION:2\r\n#EXT-X-MAP:URI=\"0445210eb8755a75f545c3ae58de1162d6ec6490ad8d197ed613d7bbe17f3569.mp4\"\r\n#EXT-X-INDEPENDENT-SEGMENTS\r\n#EXTINF:2.000,\r\n601d8df40fa7854d1e336a04eec641cdc705d0855c24060957072aa161f49f0b.m4s\r\n#EXTINF:2.000,\r\n8ef971da21a4d0c21e20be4e7b8c2ec90dcacff9f2c43947291625b062427a3d.m4s\r\n#EXTINF:2.000,\r\n37d3f6f65fcaff6b0a161c02f5e47930ddb109c381b23e1debda7a96fed33bd8.m4s\r\n#EXT-X-ENDLIST\r\n"
+    },
+    {
+      "name": "no-final-line-end",
+      "reason": "the last line may end with the file (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"0445210eb8755a75f545c3ae58de1162d6ec6490ad8d197ed613d7bbe17f3569.mp4\"\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXTINF:2.000,\n601d8df40fa7854d1e336a04eec641cdc705d0855c24060957072aa161f49f0b.m4s\n#EXTINF:2.000,\n8ef971da21a4d0c21e20be4e7b8c2ec90dcacff9f2c43947291625b062427a3d.m4s\n#EXTINF:2.000,\n37d3f6f65fcaff6b0a161c02f5e47930ddb109c381b23e1debda7a96fed33bd8.m4s\n#EXT-X-ENDLIST"
+    },
+    {
+      "name": "titles",
+      "reason": "a title is any text, a TAB, as Apple's tools write it, or missing (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"0445210eb8755a75f545c3ae58de1162d6ec6490ad8d197ed613d7bbe17f3569.mp4\"\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXTINF:2.00000,\t\n601d8df40fa7854d1e336a04eec641cdc705d0855c24060957072aa161f49f0b.m4s\n#EXTINF:2,Part 1: a \"title\", 16:9\n8ef971da21a4d0c21e20be4e7b8c2ec90dcacff9f2c43947291625b062427a3d.m4s\n#EXTINF:2\n37d3f6f65fcaff6b0a161c02f5e47930ddb109c381b23e1debda7a96fed33bd8.m4s\n#EXT-X-ENDLIST\n"
+    },
+    {
+      "name": "comments",
+      "reason": "a comment is any text without an address, and a line may be empty (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n## Made with: a packager, version 1.0, 16:9, a/b\n#\n\n#\ta comment\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"0445210eb8755a75f545c3ae58de1162d6ec6490ad8d197ed613d7bbe17f3569.mp4\"\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXTINF:2.000,\n601d8df40fa7854d1e336a04eec641cdc705d0855c24060957072aa161f49f0b.m4s\n#EXTINF:2.000,\n8ef971da21a4d0c21e20be4e7b8c2ec90dcacff9f2c43947291625b062427a3d.m4s\n#EXTINF:2.000,\n37d3f6f65fcaff6b0a161c02f5e47930ddb109c381b23e1debda7a96fed33bd8.m4s\n#EXT-X-ENDLIST\n"
+    },
+    {
+      "name": "uri-without-quotes",
+      "reason": "`URI` may stand without quotes (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=0445210eb8755a75f545c3ae58de1162d6ec6490ad8d197ed613d7bbe17f3569.mp4\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXTINF:2.000,\n601d8df40fa7854d1e336a04eec641cdc705d0855c24060957072aa161f49f0b.m4s\n#EXTINF:2.000,\n8ef971da21a4d0c21e20be4e7b8c2ec90dcacff9f2c43947291625b062427a3d.m4s\n#EXTINF:2.000,\n37d3f6f65fcaff6b0a161c02f5e47930ddb109c381b23e1debda7a96fed33bd8.m4s\n#EXT-X-ENDLIST\n"
+    },
+    {
+      "name": "media-tags",
+      "reason": "tags no packager here writes, known and unknown (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-DISCONTINUITY-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-START:TIME-OFFSET=-4.5,PRECISE=YES\n#EXT-X-DEFINE:NAME=\"a\",VALUE=\"b\"\n#EXT-X-KEY:METHOD=NONE\n#EXT-X-DISCONTINUITY\n#EXT-X-GAP\n#EXT-X-BITRATE:5000\n#EXT-X-PROGRAM-DATE-TIME:2026-09-21T14:13:20.000+00:00\n#EXT-X-DATERANGE:ID=\"a\",START-DATE=\"2026-09-21T14:13:20Z\",SCTE35-OUT=0xFC30,X-RATIO=\"16:9\"\n#EXT-X-PART:DURATION=0.5,URI=\"8ef971da21a4d0c21e20be4e7b8c2ec90dcacff9f2c43947291625b062427a3d.m4s\",BYTERANGE=\"8@0\"\n#EXT-X-BYTERANGE:8@0\n#EXT-X-CUE-OUT:30\n#EXT-NOTE_1:plain text, a/b\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"0445210eb8755a75f545c3ae58de1162d6ec6490ad8d197ed613d7bbe17f3569.mp4\"\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXTINF:2.000,\n601d8df40fa7854d1e336a04eec641cdc705d0855c24060957072aa161f49f0b.m4s\n#EXTINF:2.000,\n8ef971da21a4d0c21e20be4e7b8c2ec90dcacff9f2c43947291625b062427a3d.m4s\n#EXTINF:2.000,\n37d3f6f65fcaff6b0a161c02f5e47930ddb109c381b23e1debda7a96fed33bd8.m4s\n#EXT-X-ENDLIST\n"
+    },
+    {
+      "name": "master-tags",
+      "reason": "tags no packager here writes (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"English: stereo\",LANGUAGE=\"en\",DEFAULT=YES,CHANNELS=\"2\",URI=\"024b287dd868144c1c66eb3bd5025f6a64f22418f27d455868d53c60b5f555b3.m3u8\"\n#EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=9000,URI=\"024b287dd868144c1c66eb3bd5025f6a64f22418f27d455868d53c60b5f555b3.m3u8\"\n#EXT-X-SESSION-DATA:DATA-ID=\"com.example.title\",VALUE=\"Kill Bill: Vol. 1\",LANGUAGE=\"en\"\n#EXT-X-SESSION-DATA:VALUE=\"Title:\",DATA-ID=\"com.example.label\"\n#EXT-X-STREAM-INF:BANDWIDTH=9000,FRAME-RATE=29.970,CLOSED-CAPTIONS=NONE,AUDIO=\"a\",SUPPLEMENTAL-CODECS=\"dvh1.08.07/db4h\"\n024b287dd868144c1c66eb3bd5025f6a64f22418f27d455868d53c60b5f555b3.m3u8\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720,CODECS=\"avc1.64001f,mp4a.40.2\"\n024b287dd868144c1c66eb3bd5025f6a64f22418f27d455868d53c60b5f555b3.m3u8\n"
+    }
+  ]
 }

@@ -1,5 +1,5 @@
 {
-  "description": "NFX-05 hash lists and playlists every implementation MUST reject. Each hash-list case gives the exact bytes (base64) and the manifest context it is checked against (root, video, segs). Playlist cases are checked against the valid hash list in hashlist.json.",
+  "description": "NFX-05 hash lists and playlists every implementation MUST reject. Each hash-list case gives the exact bytes (base64) and the manifest context it is checked against (root, video, segs). Playlist cases are checked against the valid hash list in hashlist.json. A 'files' case is a file whose hash is right and whose listed role is not (§4).",
   "hashlists": [
     {
       "name": "root-mismatch",
@@ -96,6 +96,14 @@
       "root": "a992ace85f6dce8161f4ca7ec8df1f9ea120e4c2fd3f945f4655d40e825eda63",
       "video": "nfx:mainnet:1:salt-flats-dusk",
       "segs": 39
+    },
+    {
+      "name": "playlist-listed-as-a-segment",
+      "reason": "a sha256 listed as a playlist is listed as nothing else (NFX-05 §2)",
+      "bytes_b64": "ewogICJ2IjogMSwKICAidmlkZW8iOiAibmZ4Om1haW5uZXQ6MTpzYWx0LWZsYXRzLWR1c2siLAogICJmaWxlcyI6IFsKICAgIHsKICAgICAgIm5hbWUiOiAibWFzdGVyLm0zdTgiLAogICAgICAicm9sZSI6ICJwbGF5bGlzdC1tYXN0ZXIiLAogICAgICAic2hhMjU2IjogIjUyZmFjN2Y2YTQyYTNkZjA2ODJjODcwZTA0MjRjODVjYWRiNzBjMWMwMmQxMDkzMWFhNjkyMjVhYjY5NzUzOGMiLAogICAgICAic2l6ZSI6IDIxMAogICAgfSwKICAgIHsKICAgICAgIm5hbWUiOiAicjcyMC5tM3U4IiwKICAgICAgInJvbGUiOiAicGxheWxpc3QiLAogICAgICAic2hhMjU2IjogIjAyNGIyODdkZDg2ODE0NGMxYzY2ZWIzYmQ1MDI1ZjZhNjRmMjI0MThmMjdkNDU1ODY4ZDUzYzYwYjVmNTU1YjMiLAogICAgICAic2l6ZSI6IDQzMAogICAgfSwKICAgIHsKICAgICAgIm5hbWUiOiAiaW5pdC03MjAubXA0IiwKICAgICAgInJvbGUiOiAiaW5pdCIsCiAgICAgICJzaGEyNTYiOiAiMDQ0NTIxMGViODc1NWE3NWY1NDVjM2FlNThkZTExNjJkNmVjNjQ5MGFkOGQxOTdlZDYxM2Q3YmJlMTdmMzU2OSIsCiAgICAgICJzaXplIjogNTMKICAgIH0sCiAgICB7CiAgICAgICJuYW1lIjogInNlZzAubTRzIiwKICAgICAgInJvbGUiOiAic2VnbWVudCIsCiAgICAgICJzaGEyNTYiOiAiNjAxZDhkZjQwZmE3ODU0ZDFlMzM2YTA0ZWVjNjQxY2RjNzA1ZDA4NTVjMjQwNjA5NTcwNzJhYTE2MWY0OWYwYiIsCiAgICAgICJzaXplIjogMjcsCiAgICAgICJkdXJfbXMiOiAyMDAwCiAgICB9LAogICAgewogICAgICAibmFtZSI6ICJzZWcxLm00cyIsCiAgICAgICJyb2xlIjogInNlZ21lbnQiLAogICAgICAic2hhMjU2IjogIjhlZjk3MWRhMjFhNGQwYzIxZTIwYmU0ZTdiOGMyZWM5MGRjYWNmZjlmMmM0Mzk0NzI5MTYyNWIwNjI0MjdhM2QiLAogICAgICAic2l6ZSI6IDI3LAogICAgICAiZHVyX21zIjogMjAwMAogICAgfSwKICAgIHsKICAgICAgIm5hbWUiOiAic2VnMi5tNHMiLAogICAgICAicm9sZSI6ICJzZWdtZW50IiwKICAgICAgInNoYTI1NiI6ICIzN2QzZjZmNjVmY2FmZjZiMGExNjFjMDJmNWU0NzkzMGRkYjEwOWMzODFiMjNlMWRlYmRhN2E5NmZlZDMzYmQ4IiwKICAgICAgInNpemUiOiAyNywKICAgICAgImR1cl9tcyI6IDIwMDAKICAgIH0sCiAgICB7CiAgICAgICJuYW1lIjogInRodW1iLmpwZyIsCiAgICAgICJyb2xlIjogInRodW1iIiwKICAgICAgInNoYTI1NiI6ICI4NzkxMmNkNGM0MTg5MjkwODRlMTIwZDZjMzdmYzgxMTVhYTZkZTI4Mjg0NDBhY2Y2OGY0MzMxMDIyYzg3MzQ5IiwKICAgICAgInNpemUiOiAyNwogICAgfSwKICAgIHsKICAgICAgIm5hbWUiOiAiYWdhaW4ubTRzIiwKICAgICAgInJvbGUiOiAic2VnbWVudCIsCiAgICAgICJzaGEyNTYiOiAiMDI0YjI4N2RkODY4MTQ0YzFjNjZlYjNiZDUwMjVmNmE2NGYyMjQxOGYyN2Q0NTU4NjhkNTNjNjBiNWY1NTViMyIsCiAgICAgICJzaXplIjogNDMwCiAgICB9CiAgXSwKICAicmVuZGl0aW9ucyI6IFsKICAgIHsKICAgICAgImlkIjogIjcyMHAiLAogICAgICAicGxheWxpc3QiOiAicjcyMC5tM3U4IiwKICAgICAgImJhbmR3aWR0aCI6IDI1MDAwMDAsCiAgICAgICJjb2RlY3MiOiAiYXZjMS42NDAwMWYsbXA0YS40MC4yIiwKICAgICAgInJlc29sdXRpb24iOiAiMTI4MHg3MjAiCiAgICB9CiAgXQp9Cg==",
+      "root": "2272fe549d195d680ac45e6b241fd870760e7d212a5c11d5a9a8f6efc033a78c",
+      "video": "nfx:mainnet:1:salt-flats-dusk",
+      "segs": 8
     }
   ],
   "playlists": [
@@ -113,6 +121,301 @@
       "name": "duplicate-uri-attribute",
       "reason": "every URI attribute counts; a tag with two is invalid (NFX-05 §3)",
       "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"0445210eb8755a75f545c3ae58de1162d6ec6490ad8d197ed613d7bbe17f3569.mp4\",URI=\"https://tracker.example/x.mp4\"\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXTINF:2.000,\n601d8df40fa7854d1e336a04eec641cdc705d0855c24060957072aa161f49f0b.m4s\n#EXTINF:2.000,\n8ef971da21a4d0c21e20be4e7b8c2ec90dcacff9f2c43947291625b062427a3d.m4s\n#EXTINF:2.000,\n37d3f6f65fcaff6b0a161c02f5e47930ddb109c381b23e1debda7a96fed33bd8.m4s\n#EXT-X-ENDLIST\n"
+    },
+    {
+      "name": "byte-order-mark",
+      "reason": "there is no byte order mark (NFX-05 §3.1)",
+      "playlist": "﻿#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"0445210eb8755a75f545c3ae58de1162d6ec6490ad8d197ed613d7bbe17f3569.mp4\"\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXTINF:2.000,\n601d8df40fa7854d1e336a04eec641cdc705d0855c24060957072aa161f49f0b.m4s\n#EXTINF:2.000,\n8ef971da21a4d0c21e20be4e7b8c2ec90dcacff9f2c43947291625b062427a3d.m4s\n#EXTINF:2.000,\n37d3f6f65fcaff6b0a161c02f5e47930ddb109c381b23e1debda7a96fed33bd8.m4s\n#EXT-X-ENDLIST\n"
+    },
+    {
+      "name": "cr-in-a-line",
+      "reason": "a line ends with LF or CRLF, and holds no other control character: FFmpeg ends one at a CR (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"0445210eb8755a75f545c3ae58de1162d6ec6490ad8d197ed613d7bbe17f3569.mp4\"\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXTINF:2.000,\rother.m4s\n601d8df40fa7854d1e336a04eec641cdc705d0855c24060957072aa161f49f0b.m4s\n#EXTINF:2.000,\n8ef971da21a4d0c21e20be4e7b8c2ec90dcacff9f2c43947291625b062427a3d.m4s\n#EXTINF:2.000,\n37d3f6f65fcaff6b0a161c02f5e47930ddb109c381b23e1debda7a96fed33bd8.m4s\n#EXT-X-ENDLIST\n"
+    },
+    {
+      "name": "cr-before-crlf",
+      "reason": "a line ends with LF or CRLF, and holds no other control character (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"0445210eb8755a75f545c3ae58de1162d6ec6490ad8d197ed613d7bbe17f3569.mp4\"\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXTINF:2.000,\r\r\n601d8df40fa7854d1e336a04eec641cdc705d0855c24060957072aa161f49f0b.m4s\n#EXTINF:2.000,\n8ef971da21a4d0c21e20be4e7b8c2ec90dcacff9f2c43947291625b062427a3d.m4s\n#EXTINF:2.000,\n37d3f6f65fcaff6b0a161c02f5e47930ddb109c381b23e1debda7a96fed33bd8.m4s\n#EXT-X-ENDLIST\n"
+    },
+    {
+      "name": "cr-at-the-end",
+      "reason": "a line ends with LF or CRLF, and holds no other control character (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"0445210eb8755a75f545c3ae58de1162d6ec6490ad8d197ed613d7bbe17f3569.mp4\"\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXTINF:2.000,\n601d8df40fa7854d1e336a04eec641cdc705d0855c24060957072aa161f49f0b.m4s\n#EXTINF:2.000,\n8ef971da21a4d0c21e20be4e7b8c2ec90dcacff9f2c43947291625b062427a3d.m4s\n#EXTINF:2.000,\n37d3f6f65fcaff6b0a161c02f5e47930ddb109c381b23e1debda7a96fed33bd8.m4s\n#EXT-X-ENDLIST\n#\r"
+    },
+    {
+      "name": "nul-in-a-line",
+      "reason": "a line ends with LF or CRLF, and holds no other control character: FFmpeg ends one at a NUL (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"0445210eb8755a75f545c3ae58de1162d6ec6490ad8d197ed613d7bbe17f3569.mp4\"\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXTINF:2.000,\u0000other.m4s\n601d8df40fa7854d1e336a04eec641cdc705d0855c24060957072aa161f49f0b.m4s\n#EXTINF:2.000,\n8ef971da21a4d0c21e20be4e7b8c2ec90dcacff9f2c43947291625b062427a3d.m4s\n#EXTINF:2.000,\n37d3f6f65fcaff6b0a161c02f5e47930ddb109c381b23e1debda7a96fed33bd8.m4s\n#EXT-X-ENDLIST\n"
+    },
+    {
+      "name": "vertical-tab-in-a-line",
+      "reason": "a line ends with LF or CRLF, and holds no other control character: Python ends one at a vertical tab (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"0445210eb8755a75f545c3ae58de1162d6ec6490ad8d197ed613d7bbe17f3569.mp4\"\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXTINF:2.000,\u000bother.m4s\n601d8df40fa7854d1e336a04eec641cdc705d0855c24060957072aa161f49f0b.m4s\n#EXTINF:2.000,\n8ef971da21a4d0c21e20be4e7b8c2ec90dcacff9f2c43947291625b062427a3d.m4s\n#EXTINF:2.000,\n37d3f6f65fcaff6b0a161c02f5e47930ddb109c381b23e1debda7a96fed33bd8.m4s\n#EXT-X-ENDLIST\n"
+    },
+    {
+      "name": "u0085-in-a-line",
+      "reason": "a line ends with LF or CRLF, and holds no other control character: Python ends one at U+0085 (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"0445210eb8755a75f545c3ae58de1162d6ec6490ad8d197ed613d7bbe17f3569.mp4\"\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXTINF:2.000,other.m4s\n601d8df40fa7854d1e336a04eec641cdc705d0855c24060957072aa161f49f0b.m4s\n#EXTINF:2.000,\n8ef971da21a4d0c21e20be4e7b8c2ec90dcacff9f2c43947291625b062427a3d.m4s\n#EXTINF:2.000,\n37d3f6f65fcaff6b0a161c02f5e47930ddb109c381b23e1debda7a96fed33bd8.m4s\n#EXT-X-ENDLIST\n"
+    },
+    {
+      "name": "u2028-in-a-line",
+      "reason": "there is no U+2028: JavaScript ends a line at it (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"0445210eb8755a75f545c3ae58de1162d6ec6490ad8d197ed613d7bbe17f3569.mp4\"\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXTINF:2.000, other.m4s\n601d8df40fa7854d1e336a04eec641cdc705d0855c24060957072aa161f49f0b.m4s\n#EXTINF:2.000,\n8ef971da21a4d0c21e20be4e7b8c2ec90dcacff9f2c43947291625b062427a3d.m4s\n#EXTINF:2.000,\n37d3f6f65fcaff6b0a161c02f5e47930ddb109c381b23e1debda7a96fed33bd8.m4s\n#EXT-X-ENDLIST\n"
+    },
+    {
+      "name": "u2029-in-a-line",
+      "reason": "there is no U+2029: JavaScript ends a line at it (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"0445210eb8755a75f545c3ae58de1162d6ec6490ad8d197ed613d7bbe17f3569.mp4\"\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXTINF:2.000, other.m4s\n601d8df40fa7854d1e336a04eec641cdc705d0855c24060957072aa161f49f0b.m4s\n#EXTINF:2.000,\n8ef971da21a4d0c21e20be4e7b8c2ec90dcacff9f2c43947291625b062427a3d.m4s\n#EXTINF:2.000,\n37d3f6f65fcaff6b0a161c02f5e47930ddb109c381b23e1debda7a96fed33bd8.m4s\n#EXT-X-ENDLIST\n"
+    },
+    {
+      "name": "tab-in-a-tag",
+      "reason": "TAB stands only in a comment or a title (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:\t7\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"0445210eb8755a75f545c3ae58de1162d6ec6490ad8d197ed613d7bbe17f3569.mp4\"\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXTINF:2.000,\n601d8df40fa7854d1e336a04eec641cdc705d0855c24060957072aa161f49f0b.m4s\n#EXTINF:2.000,\n8ef971da21a4d0c21e20be4e7b8c2ec90dcacff9f2c43947291625b062427a3d.m4s\n#EXTINF:2.000,\n37d3f6f65fcaff6b0a161c02f5e47930ddb109c381b23e1debda7a96fed33bd8.m4s\n#EXT-X-ENDLIST\n"
+    },
+    {
+      "name": "no-extm3u",
+      "reason": "the first line is `#EXTM3U` (NFX-05 §3.1)",
+      "playlist": "#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"0445210eb8755a75f545c3ae58de1162d6ec6490ad8d197ed613d7bbe17f3569.mp4\"\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXTINF:2.000,\n601d8df40fa7854d1e336a04eec641cdc705d0855c24060957072aa161f49f0b.m4s\n#EXTINF:2.000,\n8ef971da21a4d0c21e20be4e7b8c2ec90dcacff9f2c43947291625b062427a3d.m4s\n#EXTINF:2.000,\n37d3f6f65fcaff6b0a161c02f5e47930ddb109c381b23e1debda7a96fed33bd8.m4s\n#EXT-X-ENDLIST\n"
+    },
+    {
+      "name": "text-after-extm3u",
+      "reason": "the first line is `#EXTM3U` and nothing else (NFX-05 §3.1)",
+      "playlist": "#EXTM3U a\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"0445210eb8755a75f545c3ae58de1162d6ec6490ad8d197ed613d7bbe17f3569.mp4\"\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXTINF:2.000,\n601d8df40fa7854d1e336a04eec641cdc705d0855c24060957072aa161f49f0b.m4s\n#EXTINF:2.000,\n8ef971da21a4d0c21e20be4e7b8c2ec90dcacff9f2c43947291625b062427a3d.m4s\n#EXTINF:2.000,\n37d3f6f65fcaff6b0a161c02f5e47930ddb109c381b23e1debda7a96fed33bd8.m4s\n#EXT-X-ENDLIST\n"
+    },
+    {
+      "name": "line-of-spaces",
+      "reason": "an empty line has no spaces: VLC takes this one for an address (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"0445210eb8755a75f545c3ae58de1162d6ec6490ad8d197ed613d7bbe17f3569.mp4\"\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXTINF:2.000,\n  \n601d8df40fa7854d1e336a04eec641cdc705d0855c24060957072aa161f49f0b.m4s\n#EXTINF:2.000,\n8ef971da21a4d0c21e20be4e7b8c2ec90dcacff9f2c43947291625b062427a3d.m4s\n#EXTINF:2.000,\n37d3f6f65fcaff6b0a161c02f5e47930ddb109c381b23e1debda7a96fed33bd8.m4s\n#EXT-X-ENDLIST\n"
+    },
+    {
+      "name": "space-after-a-name",
+      "reason": "a content name stands alone on its line (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"0445210eb8755a75f545c3ae58de1162d6ec6490ad8d197ed613d7bbe17f3569.mp4\"\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXTINF:2.000,\n601d8df40fa7854d1e336a04eec641cdc705d0855c24060957072aa161f49f0b.m4s\n#EXTINF:2.000,\n8ef971da21a4d0c21e20be4e7b8c2ec90dcacff9f2c43947291625b062427a3d.m4s \n#EXTINF:2.000,\n37d3f6f65fcaff6b0a161c02f5e47930ddb109c381b23e1debda7a96fed33bd8.m4s\n#EXT-X-ENDLIST\n"
+    },
+    {
+      "name": "path-after-a-name",
+      "reason": "a content name ends in ASCII letters and digits (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"0445210eb8755a75f545c3ae58de1162d6ec6490ad8d197ed613d7bbe17f3569.mp4\"\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXTINF:2.000,\n601d8df40fa7854d1e336a04eec641cdc705d0855c24060957072aa161f49f0b.m4s\n#EXTINF:2.000,\n8ef971da21a4d0c21e20be4e7b8c2ec90dcacff9f2c43947291625b062427a3d.m4s/../other.m4s\n#EXTINF:2.000,\n37d3f6f65fcaff6b0a161c02f5e47930ddb109c381b23e1debda7a96fed33bd8.m4s\n#EXT-X-ENDLIST\n"
+    },
+    {
+      "name": "query-after-a-name",
+      "reason": "a content name ends in ASCII letters and digits (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"0445210eb8755a75f545c3ae58de1162d6ec6490ad8d197ed613d7bbe17f3569.mp4\"\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXTINF:2.000,\n601d8df40fa7854d1e336a04eec641cdc705d0855c24060957072aa161f49f0b.m4s\n#EXTINF:2.000,\n8ef971da21a4d0c21e20be4e7b8c2ec90dcacff9f2c43947291625b062427a3d.m4s?a=1\n#EXTINF:2.000,\n37d3f6f65fcaff6b0a161c02f5e47930ddb109c381b23e1debda7a96fed33bd8.m4s\n#EXT-X-ENDLIST\n"
+    },
+    {
+      "name": "variable-in-a-name",
+      "reason": "a content name ends in ASCII letters and digits (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"0445210eb8755a75f545c3ae58de1162d6ec6490ad8d197ed613d7bbe17f3569.{$a}\"\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXTINF:2.000,\n601d8df40fa7854d1e336a04eec641cdc705d0855c24060957072aa161f49f0b.m4s\n#EXTINF:2.000,\n8ef971da21a4d0c21e20be4e7b8c2ec90dcacff9f2c43947291625b062427a3d.m4s\n#EXTINF:2.000,\n37d3f6f65fcaff6b0a161c02f5e47930ddb109c381b23e1debda7a96fed33bd8.m4s\n#EXT-X-ENDLIST\n"
+    },
+    {
+      "name": "tag-in-a-comment",
+      "reason": "`#EXT` stands only at the start of a line: hls.js reads this tag (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n# #EXT-X-MEDIA: TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"a\",URI=\"other.m3u8\"\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720,CODECS=\"avc1.64001f,mp4a.40.2\"\n024b287dd868144c1c66eb3bd5025f6a64f22418f27d455868d53c60b5f555b3.m3u8\n"
+    },
+    {
+      "name": "tag-in-a-value",
+      "reason": "`#EXT` stands only at the start of a line: hls.js reads this tag (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-SESSION-DATA:DATA-ID=\"a\",VALUE=\"#EXT-X-MEDIA: TYPE=AUDIO,GROUP-ID=a,NAME=a,URI=other.m3u8\"\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720,CODECS=\"avc1.64001f,mp4a.40.2\"\n024b287dd868144c1c66eb3bd5025f6a64f22418f27d455868d53c60b5f555b3.m3u8\n"
+    },
+    {
+      "name": "space-in-a-tag",
+      "reason": "a tag's name is letters, digits, `-` and `_`: ExoPlayer reads EXT-X-KEY (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-KEY METHOD=AES-128,URI=\"other.key\"\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"0445210eb8755a75f545c3ae58de1162d6ec6490ad8d197ed613d7bbe17f3569.mp4\"\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXTINF:2.000,\n601d8df40fa7854d1e336a04eec641cdc705d0855c24060957072aa161f49f0b.m4s\n#EXTINF:2.000,\n8ef971da21a4d0c21e20be4e7b8c2ec90dcacff9f2c43947291625b062427a3d.m4s\n#EXTINF:2.000,\n37d3f6f65fcaff6b0a161c02f5e47930ddb109c381b23e1debda7a96fed33bd8.m4s\n#EXT-X-ENDLIST\n"
+    },
+    {
+      "name": "extinf-then-a-name",
+      "reason": "a number, then nothing or a comma and a title: hls.js reads an address (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"0445210eb8755a75f545c3ae58de1162d6ec6490ad8d197ed613d7bbe17f3569.mp4\"\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXTINF:2.000 other.m4s\n601d8df40fa7854d1e336a04eec641cdc705d0855c24060957072aa161f49f0b.m4s\n#EXTINF:2.000,\n8ef971da21a4d0c21e20be4e7b8c2ec90dcacff9f2c43947291625b062427a3d.m4s\n#EXTINF:2.000,\n37d3f6f65fcaff6b0a161c02f5e47930ddb109c381b23e1debda7a96fed33bd8.m4s\n#EXT-X-ENDLIST\n"
+    },
+    {
+      "name": "extinf-then-text",
+      "reason": "a number, then nothing or a comma and a title: hls.js reads an address (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"0445210eb8755a75f545c3ae58de1162d6ec6490ad8d197ed613d7bbe17f3569.mp4\"\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXTINF:2.000other.m4s\n601d8df40fa7854d1e336a04eec641cdc705d0855c24060957072aa161f49f0b.m4s\n#EXTINF:2.000,\n8ef971da21a4d0c21e20be4e7b8c2ec90dcacff9f2c43947291625b062427a3d.m4s\n#EXTINF:2.000,\n37d3f6f65fcaff6b0a161c02f5e47930ddb109c381b23e1debda7a96fed33bd8.m4s\n#EXT-X-ENDLIST\n"
+    },
+    {
+      "name": "extinf-at-the-end",
+      "reason": "the line of an `#EXTINF` does not end with the file: hls.js reads an address in its title (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"0445210eb8755a75f545c3ae58de1162d6ec6490ad8d197ed613d7bbe17f3569.mp4\"\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXTINF:2.000,\n601d8df40fa7854d1e336a04eec641cdc705d0855c24060957072aa161f49f0b.m4s\n#EXTINF:2.000,\n8ef971da21a4d0c21e20be4e7b8c2ec90dcacff9f2c43947291625b062427a3d.m4s\n#EXTINF:2.000,\n37d3f6f65fcaff6b0a161c02f5e47930ddb109c381b23e1debda7a96fed33bd8.m4s\n#EXTINF:2.000,a other.m4s"
+    },
+    {
+      "name": "space-before-equals",
+      "reason": "an attribute's name is upper-case letters, digits and `-`: hls.js drops the space (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-KEY:METHOD=AES-128,URI =\"other.key\"\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"0445210eb8755a75f545c3ae58de1162d6ec6490ad8d197ed613d7bbe17f3569.mp4\"\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXTINF:2.000,\n601d8df40fa7854d1e336a04eec641cdc705d0855c24060957072aa161f49f0b.m4s\n#EXTINF:2.000,\n8ef971da21a4d0c21e20be4e7b8c2ec90dcacff9f2c43947291625b062427a3d.m4s\n#EXTINF:2.000,\n37d3f6f65fcaff6b0a161c02f5e47930ddb109c381b23e1debda7a96fed33bd8.m4s\n#EXT-X-ENDLIST\n"
+    },
+    {
+      "name": "lower-case-attribute",
+      "reason": "an attribute's name is upper-case letters, digits and `-`: Android's own player reads any case (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-KEY:METHOD=AES-128,uri=\"other.key\"\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"0445210eb8755a75f545c3ae58de1162d6ec6490ad8d197ed613d7bbe17f3569.mp4\"\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXTINF:2.000,\n601d8df40fa7854d1e336a04eec641cdc705d0855c24060957072aa161f49f0b.m4s\n#EXTINF:2.000,\n8ef971da21a4d0c21e20be4e7b8c2ec90dcacff9f2c43947291625b062427a3d.m4s\n#EXTINF:2.000,\n37d3f6f65fcaff6b0a161c02f5e47930ddb109c381b23e1debda7a96fed33bd8.m4s\n#EXT-X-ENDLIST\n"
+    },
+    {
+      "name": "space-in-a-value",
+      "reason": "a value without quotes is letters, digits, `-`, `.` and `_`: FFmpeg ends one at a space (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-KEY:METHOD=AES-128 URI=other.key\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"0445210eb8755a75f545c3ae58de1162d6ec6490ad8d197ed613d7bbe17f3569.mp4\"\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXTINF:2.000,\n601d8df40fa7854d1e336a04eec641cdc705d0855c24060957072aa161f49f0b.m4s\n#EXTINF:2.000,\n8ef971da21a4d0c21e20be4e7b8c2ec90dcacff9f2c43947291625b062427a3d.m4s\n#EXTINF:2.000,\n37d3f6f65fcaff6b0a161c02f5e47930ddb109c381b23e1debda7a96fed33bd8.m4s\n#EXT-X-ENDLIST\n"
+    },
+    {
+      "name": "empty-value",
+      "reason": "a value without quotes is at least one character (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-KEY:METHOD=NONE,KEYFORMAT=\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"0445210eb8755a75f545c3ae58de1162d6ec6490ad8d197ed613d7bbe17f3569.mp4\"\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXTINF:2.000,\n601d8df40fa7854d1e336a04eec641cdc705d0855c24060957072aa161f49f0b.m4s\n#EXTINF:2.000,\n8ef971da21a4d0c21e20be4e7b8c2ec90dcacff9f2c43947291625b062427a3d.m4s\n#EXTINF:2.000,\n37d3f6f65fcaff6b0a161c02f5e47930ddb109c381b23e1debda7a96fed33bd8.m4s\n#EXT-X-ENDLIST\n"
+    },
+    {
+      "name": "unclosed-quote",
+      "reason": "a value that begins with a quote ends with one (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-KEY:METHOD=NONE,KEYFORMAT=\"a\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"0445210eb8755a75f545c3ae58de1162d6ec6490ad8d197ed613d7bbe17f3569.mp4\"\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXTINF:2.000,\n601d8df40fa7854d1e336a04eec641cdc705d0855c24060957072aa161f49f0b.m4s\n#EXTINF:2.000,\n8ef971da21a4d0c21e20be4e7b8c2ec90dcacff9f2c43947291625b062427a3d.m4s\n#EXTINF:2.000,\n37d3f6f65fcaff6b0a161c02f5e47930ddb109c381b23e1debda7a96fed33bd8.m4s\n#EXT-X-ENDLIST\n"
+    },
+    {
+      "name": "no-comma-between-attributes",
+      "reason": "one comma, and nothing else, stands between attributes (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-KEY:KEYFORMAT=\"a\"METHOD=NONE\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"0445210eb8755a75f545c3ae58de1162d6ec6490ad8d197ed613d7bbe17f3569.mp4\"\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXTINF:2.000,\n601d8df40fa7854d1e336a04eec641cdc705d0855c24060957072aa161f49f0b.m4s\n#EXTINF:2.000,\n8ef971da21a4d0c21e20be4e7b8c2ec90dcacff9f2c43947291625b062427a3d.m4s\n#EXTINF:2.000,\n37d3f6f65fcaff6b0a161c02f5e47930ddb109c381b23e1debda7a96fed33bd8.m4s\n#EXT-X-ENDLIST\n"
+    },
+    {
+      "name": "space-after-a-comma",
+      "reason": "one comma, and nothing else, stands between attributes (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-KEY:METHOD=NONE, IV=0\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"0445210eb8755a75f545c3ae58de1162d6ec6490ad8d197ed613d7bbe17f3569.mp4\"\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXTINF:2.000,\n601d8df40fa7854d1e336a04eec641cdc705d0855c24060957072aa161f49f0b.m4s\n#EXTINF:2.000,\n8ef971da21a4d0c21e20be4e7b8c2ec90dcacff9f2c43947291625b062427a3d.m4s\n#EXTINF:2.000,\n37d3f6f65fcaff6b0a161c02f5e47930ddb109c381b23e1debda7a96fed33bd8.m4s\n#EXT-X-ENDLIST\n"
+    },
+    {
+      "name": "comma-at-the-end",
+      "reason": "one comma, and nothing else, stands between attributes (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-KEY:METHOD=NONE,\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"0445210eb8755a75f545c3ae58de1162d6ec6490ad8d197ed613d7bbe17f3569.mp4\"\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXTINF:2.000,\n601d8df40fa7854d1e336a04eec641cdc705d0855c24060957072aa161f49f0b.m4s\n#EXTINF:2.000,\n8ef971da21a4d0c21e20be4e7b8c2ec90dcacff9f2c43947291625b062427a3d.m4s\n#EXTINF:2.000,\n37d3f6f65fcaff6b0a161c02f5e47930ddb109c381b23e1debda7a96fed33bd8.m4s\n#EXT-X-ENDLIST\n"
+    },
+    {
+      "name": "two-listed-uris",
+      "reason": "a tag has at most one `URI`, whatever they name (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-MAP:URI=\"0445210eb8755a75f545c3ae58de1162d6ec6490ad8d197ed613d7bbe17f3569.mp4\",URI=\"0445210eb8755a75f545c3ae58de1162d6ec6490ad8d197ed613d7bbe17f3569.mp4\"\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"0445210eb8755a75f545c3ae58de1162d6ec6490ad8d197ed613d7bbe17f3569.mp4\"\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXTINF:2.000,\n601d8df40fa7854d1e336a04eec641cdc705d0855c24060957072aa161f49f0b.m4s\n#EXTINF:2.000,\n8ef971da21a4d0c21e20be4e7b8c2ec90dcacff9f2c43947291625b062427a3d.m4s\n#EXTINF:2.000,\n37d3f6f65fcaff6b0a161c02f5e47930ddb109c381b23e1debda7a96fed33bd8.m4s\n#EXT-X-ENDLIST\n"
+    },
+    {
+      "name": "server-uri",
+      "reason": "only `URI` names a file, whatever the other attribute's value is (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-CONTENT-STEERING:SERVER-URI=\"87912cd4c418929084e120d6c37fc8115aa6de2828440acf68f4331022c87349.json\"\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720,CODECS=\"avc1.64001f,mp4a.40.2\"\n024b287dd868144c1c66eb3bd5025f6a64f22418f27d455868d53c60b5f555b3.m3u8\n"
+    },
+    {
+      "name": "x-asset-uri",
+      "reason": "only `URI` names a file, whatever the other attribute's value is (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-DATERANGE:ID=\"a\",X-ASSET-URI=\"024b287dd868144c1c66eb3bd5025f6a64f22418f27d455868d53c60b5f555b3.m3u8\"\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"0445210eb8755a75f545c3ae58de1162d6ec6490ad8d197ed613d7bbe17f3569.mp4\"\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXTINF:2.000,\n601d8df40fa7854d1e336a04eec641cdc705d0855c24060957072aa161f49f0b.m4s\n#EXTINF:2.000,\n8ef971da21a4d0c21e20be4e7b8c2ec90dcacff9f2c43947291625b062427a3d.m4s\n#EXTINF:2.000,\n37d3f6f65fcaff6b0a161c02f5e47930ddb109c381b23e1debda7a96fed33bd8.m4s\n#EXT-X-ENDLIST\n"
+    },
+    {
+      "name": "x-asset-list",
+      "reason": "only `URI` names a file, whatever the other attribute's value is (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-DATERANGE:ID=\"a\",X-ASSET-LIST=\"87912cd4c418929084e120d6c37fc8115aa6de2828440acf68f4331022c87349.json\"\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"0445210eb8755a75f545c3ae58de1162d6ec6490ad8d197ed613d7bbe17f3569.mp4\"\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXTINF:2.000,\n601d8df40fa7854d1e336a04eec641cdc705d0855c24060957072aa161f49f0b.m4s\n#EXTINF:2.000,\n8ef971da21a4d0c21e20be4e7b8c2ec90dcacff9f2c43947291625b062427a3d.m4s\n#EXTINF:2.000,\n37d3f6f65fcaff6b0a161c02f5e47930ddb109c381b23e1debda7a96fed33bd8.m4s\n#EXT-X-ENDLIST\n"
+    },
+    {
+      "name": "digit-before-x-asset-list",
+      "reason": "only `URI` names a file, whatever the other attribute's value is: ExoPlayer reads this one as `X-ASSET-LIST` (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-DATERANGE:ID=\"a\",0X-ASSET-LIST=\"87912cd4c418929084e120d6c37fc8115aa6de2828440acf68f4331022c87349.json\"\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"0445210eb8755a75f545c3ae58de1162d6ec6490ad8d197ed613d7bbe17f3569.mp4\"\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXTINF:2.000,\n601d8df40fa7854d1e336a04eec641cdc705d0855c24060957072aa161f49f0b.m4s\n#EXTINF:2.000,\n8ef971da21a4d0c21e20be4e7b8c2ec90dcacff9f2c43947291625b062427a3d.m4s\n#EXTINF:2.000,\n37d3f6f65fcaff6b0a161c02f5e47930ddb109c381b23e1debda7a96fed33bd8.m4s\n#EXT-X-ENDLIST\n"
+    },
+    {
+      "name": "digit-in-uri",
+      "reason": "only `URI` names a file, whatever the other attribute's value is: VLC reads this one as `URI` (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-KEY:METHOD=AES-128,U1RI=\"other.key\"\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"0445210eb8755a75f545c3ae58de1162d6ec6490ad8d197ed613d7bbe17f3569.mp4\"\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXTINF:2.000,\n601d8df40fa7854d1e336a04eec641cdc705d0855c24060957072aa161f49f0b.m4s\n#EXTINF:2.000,\n8ef971da21a4d0c21e20be4e7b8c2ec90dcacff9f2c43947291625b062427a3d.m4s\n#EXTINF:2.000,\n37d3f6f65fcaff6b0a161c02f5e47930ddb109c381b23e1debda7a96fed33bd8.m4s\n#EXT-X-ENDLIST\n"
+    },
+    {
+      "name": "address-in-an-attribute",
+      "reason": "no comment, title or value has what a player could take for an address (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-SESSION-DATA:DATA-ID=\"a\",VALUE=\"https://tracker.example/x\"\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720,CODECS=\"avc1.64001f,mp4a.40.2\"\n024b287dd868144c1c66eb3bd5025f6a64f22418f27d455868d53c60b5f555b3.m3u8\n"
+    },
+    {
+      "name": "address-without-slashes",
+      "reason": "no comment, title or value has what a player could take for an address: from an http address, a browser reads https://tracker.example/x (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-SESSION-DATA:DATA-ID=\"a\",VALUE=\"https:tracker.example/x\"\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720,CODECS=\"avc1.64001f,mp4a.40.2\"\n024b287dd868144c1c66eb3bd5025f6a64f22418f27d455868d53c60b5f555b3.m3u8\n"
+    },
+    {
+      "name": "address-without-a-scheme",
+      "reason": "no comment, title or value has what a player could take for an address (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-SESSION-DATA:DATA-ID=\"a\",VALUE=\"//tracker.example/x\"\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720,CODECS=\"avc1.64001f,mp4a.40.2\"\n024b287dd868144c1c66eb3bd5025f6a64f22418f27d455868d53c60b5f555b3.m3u8\n"
+    },
+    {
+      "name": "backslashes",
+      "reason": "no comment, title or value has what a player could take for an address: a browser reads a backslash as `/` (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-SESSION-DATA:DATA-ID=\"a\",VALUE=\"\\\\tracker.example\\x\"\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720,CODECS=\"avc1.64001f,mp4a.40.2\"\n024b287dd868144c1c66eb3bd5025f6a64f22418f27d455868d53c60b5f555b3.m3u8\n"
+    },
+    {
+      "name": "escaped-quote",
+      "reason": "no comment, title or value has what a player could take for an address: FFmpeg reads `\\\"` as a quote inside the value, then a `URI` (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-KEY:METHOD=AES-128,A=\"\\\",B=\",URI=other.key,C=\"\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"0445210eb8755a75f545c3ae58de1162d6ec6490ad8d197ed613d7bbe17f3569.mp4\"\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXTINF:2.000,\n601d8df40fa7854d1e336a04eec641cdc705d0855c24060957072aa161f49f0b.m4s\n#EXTINF:2.000,\n8ef971da21a4d0c21e20be4e7b8c2ec90dcacff9f2c43947291625b062427a3d.m4s\n#EXTINF:2.000,\n37d3f6f65fcaff6b0a161c02f5e47930ddb109c381b23e1debda7a96fed33bd8.m4s\n#EXT-X-ENDLIST\n"
+    },
+    {
+      "name": "address-in-an-unknown-tag",
+      "reason": "no comment, title or value has what a player could take for an address (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n#EXTALBUMARTURL:https://tracker.example/x.jpg\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"0445210eb8755a75f545c3ae58de1162d6ec6490ad8d197ed613d7bbe17f3569.mp4\"\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXTINF:2.000,\n601d8df40fa7854d1e336a04eec641cdc705d0855c24060957072aa161f49f0b.m4s\n#EXTINF:2.000,\n8ef971da21a4d0c21e20be4e7b8c2ec90dcacff9f2c43947291625b062427a3d.m4s\n#EXTINF:2.000,\n37d3f6f65fcaff6b0a161c02f5e47930ddb109c381b23e1debda7a96fed33bd8.m4s\n#EXT-X-ENDLIST\n"
+    },
+    {
+      "name": "address-in-a-comment",
+      "reason": "no comment, title or value has what a player could take for an address: VLC takes this comment for that tag (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n# extalbumarturl:https://tracker.example/x.jpg\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"0445210eb8755a75f545c3ae58de1162d6ec6490ad8d197ed613d7bbe17f3569.mp4\"\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXTINF:2.000,\n601d8df40fa7854d1e336a04eec641cdc705d0855c24060957072aa161f49f0b.m4s\n#EXTINF:2.000,\n8ef971da21a4d0c21e20be4e7b8c2ec90dcacff9f2c43947291625b062427a3d.m4s\n#EXTINF:2.000,\n37d3f6f65fcaff6b0a161c02f5e47930ddb109c381b23e1debda7a96fed33bd8.m4s\n#EXT-X-ENDLIST\n"
+    },
+    {
+      "name": "url-in-a-comment",
+      "reason": "no comment, title or value has what a player could take for an address, though none takes this one (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n## Made with https://packager.example 1.0\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"0445210eb8755a75f545c3ae58de1162d6ec6490ad8d197ed613d7bbe17f3569.mp4\"\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXTINF:2.000,\n601d8df40fa7854d1e336a04eec641cdc705d0855c24060957072aa161f49f0b.m4s\n#EXTINF:2.000,\n8ef971da21a4d0c21e20be4e7b8c2ec90dcacff9f2c43947291625b062427a3d.m4s\n#EXTINF:2.000,\n37d3f6f65fcaff6b0a161c02f5e47930ddb109c381b23e1debda7a96fed33bd8.m4s\n#EXT-X-ENDLIST\n"
+    },
+    {
+      "name": "address-in-a-title",
+      "reason": "no comment, title or value has what a player could take for an address (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"0445210eb8755a75f545c3ae58de1162d6ec6490ad8d197ed613d7bbe17f3569.mp4\"\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXTINF:2.000,https://tracker.example/x.m4s\n601d8df40fa7854d1e336a04eec641cdc705d0855c24060957072aa161f49f0b.m4s\n#EXTINF:2.000,\n8ef971da21a4d0c21e20be4e7b8c2ec90dcacff9f2c43947291625b062427a3d.m4s\n#EXTINF:2.000,\n37d3f6f65fcaff6b0a161c02f5e47930ddb109c381b23e1debda7a96fed33bd8.m4s\n#EXT-X-ENDLIST\n"
+    },
+    {
+      "name": "address-with-a-quote",
+      "reason": "no comment, title or value has what a player could take for an address: from an http address, a browser takes the quote into the host's name (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"0445210eb8755a75f545c3ae58de1162d6ec6490ad8d197ed613d7bbe17f3569.mp4\"\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXTINF:2.000,https:\"x.tracker.example/x.m4s\n601d8df40fa7854d1e336a04eec641cdc705d0855c24060957072aa161f49f0b.m4s\n#EXTINF:2.000,\n8ef971da21a4d0c21e20be4e7b8c2ec90dcacff9f2c43947291625b062427a3d.m4s\n#EXTINF:2.000,\n37d3f6f65fcaff6b0a161c02f5e47930ddb109c381b23e1debda7a96fed33bd8.m4s\n#EXT-X-ENDLIST\n"
+    },
+    {
+      "name": "comment-after-a-stream-tag",
+      "reason": "the line after `#EXT-X-STREAM-INF` is the stream's name: ExoPlayer takes any line for it (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-STREAM-INF:BANDWIDTH=9000\n# a comment\n024b287dd868144c1c66eb3bd5025f6a64f22418f27d455868d53c60b5f555b3.m3u8\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720,CODECS=\"avc1.64001f,mp4a.40.2\"\n024b287dd868144c1c66eb3bd5025f6a64f22418f27d455868d53c60b5f555b3.m3u8\n"
+    },
+    {
+      "name": "stream-tag-at-the-end",
+      "reason": "the line after `#EXT-X-STREAM-INF` is the stream's name: hls.js takes a character of the tag for it (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720,CODECS=\"avc1.64001f,mp4a.40.2\"\n024b287dd868144c1c66eb3bd5025f6a64f22418f27d455868d53c60b5f555b3.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=9000\n"
+    },
+    {
+      "name": "stream-tag-ends-the-file",
+      "reason": "the line after `#EXT-X-STREAM-INF` is the stream's name: hls.js takes a character of the tag for it (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720,CODECS=\"avc1.64001f,mp4a.40.2\"\n024b287dd868144c1c66eb3bd5025f6a64f22418f27d455868d53c60b5f555b3.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=9000"
+    },
+    {
+      "name": "stream-is-no-playlist",
+      "reason": "what a tag names as a stream or a rendition is listed as a playlist: VLC reads any file as one here (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720,CODECS=\"avc1.64001f,mp4a.40.2\"\n87912cd4c418929084e120d6c37fc8115aa6de2828440acf68f4331022c87349.m3u8\n"
+    },
+    {
+      "name": "stream-tag-with-a-uri",
+      "reason": "what a tag names as a stream or a rendition is listed as a playlist: VLC takes this `URI`, not the next line (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-STREAM-INF:URI=87912cd4c418929084e120d6c37fc8115aa6de2828440acf68f4331022c87349.m3u8,BANDWIDTH=2500000,RESOLUTION=1280x720,CODECS=\"avc1.64001f,mp4a.40.2\"\n024b287dd868144c1c66eb3bd5025f6a64f22418f27d455868d53c60b5f555b3.m3u8\n"
+    },
+    {
+      "name": "stream-tag-alone",
+      "reason": "what a tag names as a stream or a rendition is listed as a playlist: VLC needs no value on the tag (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-STREAM-INF\n87912cd4c418929084e120d6c37fc8115aa6de2828440acf68f4331022c87349.m3u8\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720,CODECS=\"avc1.64001f,mp4a.40.2\"\n024b287dd868144c1c66eb3bd5025f6a64f22418f27d455868d53c60b5f555b3.m3u8\n"
+    },
+    {
+      "name": "i-frame-stream-is-no-playlist",
+      "reason": "what a tag names as a stream or a rendition is listed as a playlist (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=9000,URI=\"87912cd4c418929084e120d6c37fc8115aa6de2828440acf68f4331022c87349.m3u8\"\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720,CODECS=\"avc1.64001f,mp4a.40.2\"\n024b287dd868144c1c66eb3bd5025f6a64f22418f27d455868d53c60b5f555b3.m3u8\n"
+    },
+    {
+      "name": "rendition-is-no-playlist",
+      "reason": "what a tag names as a stream or a rendition is listed as a playlist (NFX-05 §3.1)",
+      "playlist": "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"a\",URI=\"87912cd4c418929084e120d6c37fc8115aa6de2828440acf68f4331022c87349.m3u8\"\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720,CODECS=\"avc1.64001f,mp4a.40.2\"\n024b287dd868144c1c66eb3bd5025f6a64f22418f27d455868d53c60b5f555b3.m3u8\n"
+    }
+  ],
+  "files": [
+    {
+      "name": "playlist-as-a-thumb",
+      "reason": "only a file listed as a playlist begins as one (NFX-05 §4)",
+      "role": "thumb",
+      "bytes_b64": "I0VYVE0zVQojRVhULVgtVkVSU0lPTjo3CiNFWFQtWC1UQVJHRVREVVJBVElPTjoyCiNFWFQtWC1NQVA6VVJJPSIwNDQ1MjEwZWI4NzU1YTc1ZjU0NWMzYWU1OGRlMTE2MmQ2ZWM2NDkwYWQ4ZDE5N2VkNjEzZDdiYmUxN2YzNTY5Lm1wNCIKI0VYVC1YLUlOREVQRU5ERU5ULVNFR01FTlRTCiNFWFRJTkY6Mi4wMDAsCjYwMWQ4ZGY0MGZhNzg1NGQxZTMzNmEwNGVlYzY0MWNkYzcwNWQwODU1YzI0MDYwOTU3MDcyYWExNjFmNDlmMGIubTRzCiNFWFRJTkY6Mi4wMDAsCjhlZjk3MWRhMjFhNGQwYzIxZTIwYmU0ZTdiOGMyZWM5MGRjYWNmZjlmMmM0Mzk0NzI5MTYyNWIwNjI0MjdhM2QubTRzCiNFWFRJTkY6Mi4wMDAsCjM3ZDNmNmY2NWZjYWZmNmIwYTE2MWMwMmY1ZTQ3OTMwZGRiMTA5YzM4MWIyM2UxZGViZGE3YTk2ZmVkMzNiZDgubTRzCiNFWFQtWC1FTkRMSVNUCg=="
+    },
+    {
+      "name": "playlist-as-a-segment",
+      "reason": "only a file listed as a playlist begins as one: ExoPlayer skips a byte order mark (NFX-05 §4)",
+      "role": "segment",
+      "bytes_b64": "77u/I0VYVE0zVQojRVhULVgtVkVSU0lPTjo3CiNFWFQtWC1UQVJHRVREVVJBVElPTjoyCiNFWFQtWC1NQVA6VVJJPSIwNDQ1MjEwZWI4NzU1YTc1ZjU0NWMzYWU1OGRlMTE2MmQ2ZWM2NDkwYWQ4ZDE5N2VkNjEzZDdiYmUxN2YzNTY5Lm1wNCIKI0VYVC1YLUlOREVQRU5ERU5ULVNFR01FTlRTCiNFWFRJTkY6Mi4wMDAsCjYwMWQ4ZGY0MGZhNzg1NGQxZTMzNmEwNGVlYzY0MWNkYzcwNWQwODU1YzI0MDYwOTU3MDcyYWExNjFmNDlmMGIubTRzCiNFWFRJTkY6Mi4wMDAsCjhlZjk3MWRhMjFhNGQwYzIxZTIwYmU0ZTdiOGMyZWM5MGRjYWNmZjlmMmM0Mzk0NzI5MTYyNWIwNjI0MjdhM2QubTRzCiNFWFRJTkY6Mi4wMDAsCjM3ZDNmNmY2NWZjYWZmNmIwYTE2MWMwMmY1ZTQ3OTMwZGRiMTA5YzM4MWIyM2UxZGViZGE3YTk2ZmVkMzNiZDgubTRzCiNFWFQtWC1FTkRMSVNUCg=="
+    },
+    {
+      "name": "playlist-as-a-subtitle",
+      "reason": "only a file listed as a playlist begins as one: ExoPlayer skips white space (NFX-05 §4)",
+      "role": "subtitle",
+      "bytes_b64": "DQoJ4oCDI0VYVE0zVQojRVhULVgtVkVSU0lPTjo3CiNFWFQtWC1UQVJHRVREVVJBVElPTjoyCiNFWFQtWC1NQVA6VVJJPSIwNDQ1MjEwZWI4NzU1YTc1ZjU0NWMzYWU1OGRlMTE2MmQ2ZWM2NDkwYWQ4ZDE5N2VkNjEzZDdiYmUxN2YzNTY5Lm1wNCIKI0VYVC1YLUlOREVQRU5ERU5ULVNFR01FTlRTCiNFWFRJTkY6Mi4wMDAsCjYwMWQ4ZGY0MGZhNzg1NGQxZTMzNmEwNGVlYzY0MWNkYzcwNWQwODU1YzI0MDYwOTU3MDcyYWExNjFmNDlmMGIubTRzCiNFWFRJTkY6Mi4wMDAsCjhlZjk3MWRhMjFhNGQwYzIxZTIwYmU0ZTdiOGMyZWM5MGRjYWNmZjlmMmM0Mzk0NzI5MTYyNWIwNjI0MjdhM2QubTRzCiNFWFRJTkY6Mi4wMDAsCjM3ZDNmNmY2NWZjYWZmNmIwYTE2MWMwMmY1ZTQ3OTMwZGRiMTA5YzM4MWIyM2UxZGViZGE3YTk2ZmVkMzNiZDgubTRzCiNFWFQtWC1FTkRMSVNUCg=="
     }
   ]
 }

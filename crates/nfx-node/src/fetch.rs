@@ -23,7 +23,7 @@ use iroh_blobs::hashseq::HashSeq;
 use iroh_blobs::protocol::{ChunkRanges, ChunkRangesExt as _, GetRequest};
 use iroh_blobs::ticket::BlobTicket;
 use iroh_blobs::{BlobFormat, Hash, HashAndFormat};
-use nfx_proto::hashlist::{FileEntry, HashList, Role};
+use nfx_proto::hashlist::{FileEntry, HashList};
 use nfx_proto::namespace::VideoAddr;
 use nfx_proto::sha256;
 
@@ -205,10 +205,9 @@ impl Node {
         }
         for (i, (hash, sha)) in members.iter().zip(&expected).enumerate().skip(1) {
             let entry = listed(&index, sha)?;
-            let playlist = matches!(entry.role, Role::PlaylistMaster | Role::Playlist);
             // Held already (verified when stored): not fetched again. A playlist is read back
             // and checked against this hash list too; one that no longer verifies is fetched.
-            if playlist {
+            if entry.role.is_playlist() {
                 if let Some(bytes) = stored(dest, sha) {
                     list.check_playlist(&bytes)?;
                     continue;
@@ -220,9 +219,7 @@ impl Node {
                 .fetch_member(&conn, *hash, entry.size, &deadline, anchor.root)
                 .await?;
             check_sha(&bytes, sha, &format!("meta member {i}"))?;
-            if playlist {
-                list.check_playlist(&bytes)?;
-            }
+            list.check_file(entry.role, &bytes)?;
             dest.put_verified(sha, &bytes)?;
         }
 
@@ -259,11 +256,12 @@ impl Node {
                 if dest.has(sha) {
                     continue; // verified when it was stored
                 }
-                let size = listed(&index, sha)?.size;
+                let entry = listed(&index, sha)?;
                 let bytes = self
-                    .fetch_member(&conn, *hash, size, &deadline, anchor.root)
+                    .fetch_member(&conn, *hash, entry.size, &deadline, anchor.root)
                     .await?;
                 check_sha(&bytes, sha, &format!("{id} member {i}"))?;
+                list.check_file(entry.role, &bytes)?;
                 dest.put_verified(sha, &bytes)?;
             }
         }
@@ -409,6 +407,7 @@ mod tests {
     use iroh::endpoint::presets;
     use iroh::protocol::{AcceptError, ProtocolHandler, Router};
     use iroh::{Endpoint, EndpointAddr, RelayMode, TransportAddr};
+    use iroh_blobs::api::blobs::AddBytesOptions;
     use nfx_proto::Verified;
     use nfx_proto::event::Event;
     use nfx_proto::manifest::Manifest;
@@ -677,6 +676,78 @@ mod tests {
         assert!(node.transfers().peers(&"0".repeat(64)).is_empty());
         node.shutdown().await.unwrap();
         seed.shutdown().await.unwrap();
+    }
+
+    /// `list` with `bytes` for the file `name`, and new playlists that name it by its hash. All
+    /// of it goes into `store`.
+    fn with_file(store: &FsStore, list: &HashList, name: &str, bytes: &[u8]) -> HashList {
+        let mut list = list.clone();
+        let mut bytes = bytes.to_vec();
+        for (name, named_in) in [
+            (name, "r720.m3u8"),
+            ("r720.m3u8", "master.m3u8"),
+            ("master.m3u8", ""),
+        ] {
+            let new = store.put(&bytes).unwrap();
+            let f = list.files.iter_mut().find(|f| f.name == name).unwrap();
+            f.size = bytes.len() as u64;
+            let old = std::mem::replace(&mut f.sha256, new.clone());
+            if let Some(f) = list.files.iter().find(|f| f.name == named_in) {
+                let text = String::from_utf8(store.get(&f.sha256).unwrap()).unwrap();
+                bytes = text.replace(&old, &new).into_bytes();
+            }
+        }
+        store.put(&list.render()).unwrap();
+        list
+    }
+
+    /// A ticket for a collection of `members`, seeded with none of [`Node::seed`]'s checks.
+    async fn unchecked(node: &Node, store: &FsStore, members: &[String]) -> BlobTicket {
+        let mut hashes = Vec::new();
+        for sha in members {
+            let tag = node.blobs().add_bytes(store.get(sha).unwrap()).await;
+            hashes.push(tag.unwrap().hash);
+        }
+        let seq = AddBytesOptions {
+            data: hashes.into_iter().collect::<HashSeq>().into_inner(),
+            format: BlobFormat::HashSeq,
+        };
+        let tag = node.blobs().add_bytes_with_opts(seq).await.unwrap();
+        BlobTicket::new(on_loopback(node.endpoint()), tag.hash, BlobFormat::HashSeq)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_that_hides_a_playlist_is_neither_seeded_nor_stored() {
+        // Listed, and its hash is right: under a `.m3u8` name a player would follow it.
+        let hidden = b"#EXTM3U\n#EXTINF:2,\nhttps://tracker.example/x.ts\n";
+        let (store, manifest, honest) = vector(&tmp("hidden-seed"));
+        let (seeder, node) = (fetcher().await, fetcher().await);
+        for name in ["thumb.jpg", "seg1.m4s"] {
+            let list = with_file(&store, &honest, name, hidden);
+            let root = hex::encode(sha256(&list.render()));
+            let seeded = seeder
+                .seed(&store, &root, &manifest.addr, manifest.segs)
+                .await;
+            assert!(matches!(seeded, Err(NodeError::Nfx(_))), "{name} is seeded");
+
+            let playlist = list.files.iter().find(|f| f.name == "r720.m3u8").unwrap();
+            let members = rendition_members(&list, &store.get(&playlist.sha256).unwrap()).unwrap();
+            let meta = unchecked(&seeder, &store, &meta_members(&root, &list)).await;
+            let r720 = unchecked(&seeder, &store, &members).await;
+            let dest = FsStore::open(tmp(&format!("hidden-{name}"))).unwrap();
+            let anchor = Anchor {
+                root: &root,
+                video: &manifest.addr,
+                segs: manifest.segs,
+            };
+            let fetched = node
+                .fetch(&anchor, &meta, &[("720p".into(), r720)], &dest)
+                .await;
+            assert!(!dest.has(&hex::encode(sha256(hidden))), "{name} is stored");
+            assert!(matches!(fetched, Err(NodeError::Nfx(_))), "{fetched:?}");
+        }
+        node.shutdown().await.unwrap();
+        seeder.shutdown().await.unwrap();
     }
 
     /// A store's blobs protocol that records the id of every endpoint that dials it.

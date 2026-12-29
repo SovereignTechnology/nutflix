@@ -58,6 +58,8 @@ Rules:
 - `files` covers **everything**: master playlist, per-rendition playlists, inits,
   segments, optional `thumb`/`subtitle` roles. `role` ∈
   {`playlist-master`,`playlist`,`init`,`segment`,`thumb`,`subtitle`}.
+- A sha256 listed as `playlist-master` or `playlist` is listed under no role but these two, so
+  a reader that finds a file by its hash knows whether it is a playlist (§4).
 - Segment entries SHOULD carry `dur_ms`; playlist entries are generated content
   (§3), not fetched names — their *bytes* still ride the same hash-addressed plane.
 - `segs` in the manifest MUST equal `len(files)`.
@@ -91,12 +93,70 @@ duplicate wins (hls.js takes the last), so a checker that reads only one would p
 URI the player then fetches. This keeps any hash-addressed source
 sufficient to play from with zero rewriting.
 
+### 3.1 What a playlist may contain
+
+Players do not read a playlist alike: FFmpeg ends a line at a lone CR, hls.js finds a tag in
+the middle of a comment, and VLC reads the attribute `U1RI` as `URI`. An address that one of
+them finds and a checker does not would send its viewer to a server of the publisher's
+choice. So a playlist is valid only when it is written the one way they all read alike, and a
+checker MUST refuse any other: it repairs nothing, and it does not pass over what it does not
+know. Letters and digits are ASCII throughout.
+
+1. **Text.** UTF-8 without a byte order mark. A line ends with LF or CRLF, and the last one
+   may end with the file. No other control character (U+0000 to U+001F, U+007F to U+009F)
+   and no U+2028 or U+2029 occurs, but a TAB may stand in a comment and in the title of an
+   `#EXTINF`.
+2. **Lines.** The first line is `#EXTM3U` and nothing else. Every other line is one of these:
+   - empty, without even a space;
+   - a comment: `#`, not followed by `EXT`, then any text that (4) allows;
+   - a tag (3);
+   - a content name listed in `files` and nothing else. A content name is 64 lowercase hex
+     digits, `.` and one or more letters or digits.
+
+   `#EXT` stands nowhere but at the start of a line.
+3. **Tags.** `#EXT`, then any number of letters, digits, `-` and `_`, then the end of the
+   line, or `:` and a value.
+   - The value of `#EXTINF` is a decimal number (`2`, `2.002`), then nothing, or `,` and a
+     title of any text that (4) allows. Its line ends with LF or CRLF, never with the file.
+   - Any other value with a `=` or a `"` in it is an attribute list: `NAME=value`, with one
+     `,` and nothing else between two of them, and nothing after the last. A name is one or
+     more upper-case letters, digits and `-`. A value either stands in double quotes and has
+     none inside, or is one or more letters, digits, `-`, `.` and `_`.
+   - Any other value is plain text that (4) allows.
+4. **Addresses.** Only the attribute `URI` names a file. A tag has at most one, and its value
+   is a content name listed in `files`, in quotes or not. An attribute that is not `URI` but
+   whose name, with its digits left out, ends in `URI` or `X-ASSET-LIST` (`SERVER-URI`,
+   `X-ASSET-URI`, `U1RI`) makes a playlist invalid, whatever its value. No comment, title,
+   attribute value or plain value contains `//`, `\`, or a `:` that stands right after a word
+   and is followed by anything but a space or the end of the text. A word is a whole run of
+   letters, digits, `+`, `-` and `.`, and it begins with a letter: `16:9`,
+   `2026-09-21T14:13:20Z` and `Kill Bill: Vol. 1` are allowed, `https:host` is not.
+5. **Playlists.** After a tag whose name begins with `EXT-X-STREAM-INF`, the next line is a
+   content name, and the file it names has the role `playlist-master` or `playlist`. So has
+   the file that `URI` names on a tag whose name contains `STREAM-INF` or begins with
+   `EXT-X-MEDIA`.
+
+This refuses some HLS that is valid elsewhere: keys and other files that are not in `files`,
+content steering, ad markers with lower-case names, an attribute list with spaces, a URL in a
+title or in the comment a packager signs its work with (VLC and Kodi read some comments as
+tags of their own). A packager SHOULD write no more than playback needs. `hashlist.json` has
+playlists that MUST be accepted (`playlists` and `valid_playlists`), and
+`hashlist-invalid.json` ones that MUST be refused (`playlists`).
+
 ## 4. Verification (the "Blossom rule")
 
 Every consumer verifies **sha256(bytes) == files[i].sha256** for each file before
 *use or storage*. Any peer serving a mismatch is discarded for the session. After
 this rule, transport is fully untrusted: seeders can withhold, never poison — exactly
 Blossom's property.
+
+A right hash shows that the bytes are the publisher's, not that they are harmless. So before
+use or storage every consumer MUST also check a file with the role `playlist-master` or
+`playlist` against §3, and MUST refuse a file of any other role that begins as a playlist
+does: with `#EXTM3U`, and before it nothing but white space (Unicode's `White_Space`), control
+characters and U+FEFF. Content is served under whatever extension is asked for (§6), so such a
+file could be handed to a player as a playlist that no one has checked.
+`hashlist-invalid.json` has some (`files`).
 
 Two digests exist in the system and each has one job (**ADR 0006 (e)**):
 
@@ -246,3 +306,9 @@ server generalizes to an origin when its admin pins NFX-05 content.
   reader, a peer included (was: no bound in this section). No other artifact, wire format or
   check changes: a hash list is still fetched by `root` and verified against it, wherever it
   comes from.
+- 2026-12-28 — a playlist is valid only as the new §3.1 writes it (was: §3 alone, by which a
+  checker had to find the addresses in any HLS text, and players find some that it does not).
+  §2: a playlist's sha256 is listed under no other role. §4: every consumer also checks a
+  playlist against §3, which only NFX-10 §6.10 said so far, and refuses a file of another role
+  that begins as a playlist. Every playlist `nutflix-package` writes stays valid. New cases in
+  `hashlist-invalid.json`, `files` among them, and `valid_playlists` in `hashlist.json`.
