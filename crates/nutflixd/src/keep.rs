@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
+use nfx_node::NodeError;
+use nfx_node::fetch::holds_meta;
 use nfx_node::store::is_sha256_name;
 /// The store a viewer's videos are in (`Config::store`), and what reads and writes it.
 pub use nfx_node::store::{ContentStore, FsStore};
@@ -19,6 +21,7 @@ use nfx_node::video::held_files;
 /// The list of the files a viewer put in its store itself (`Config::written`).
 pub use nfx_node::written::Written;
 use nfx_proto::hashlist::{HashList, RESERVED_RENDITION_ID, Role};
+use nfx_proto::manifest::Manifest;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -528,14 +531,32 @@ pub fn kept_files(
     root: &str,
     renditions: Option<&[String]>,
 ) -> Option<(BTreeSet<String>, u64)> {
-    let (list_bytes, entries) = kept_entries(store, root, renditions)?;
-    let size = entries
-        .iter()
-        .map(|(_, size)| *size)
-        .fold(list_bytes, u64::saturating_add);
+    let (list_bytes, entries) = kept_entries(store, root, renditions).ok()?;
+    let size = size_of(list_bytes, &entries);
     let mut files: BTreeSet<String> = entries.into_iter().map(|(sha, _)| sha).collect();
     files.insert(root.to_owned());
     Some((files, size))
+}
+
+/// The bytes [`kept_files`] counts for keeping `manifest`'s video in every rendition; `None` when
+/// a part of its meta collection has to be fetched first ([`holds_meta`]). An error is the
+/// video's own fault: every seeder has the same bytes.
+pub(crate) fn whole_size(store: &FsStore, manifest: &Manifest) -> nfx_node::Result<Option<u64>> {
+    if !holds_meta(store, manifest)? {
+        return Ok(None);
+    }
+    match kept_entries(store, &manifest.root_hex(), None) {
+        Ok((list_bytes, entries)) => Ok(Some(size_of(list_bytes, &entries))),
+        Err(e @ NodeError::Refused(_)) => Err(e),
+        Err(_) => Ok(None), // Deleted since.
+    }
+}
+
+fn size_of(list_bytes: u64, entries: &[(String, u64)]) -> u64 {
+    entries
+        .iter()
+        .map(|(_, size)| *size)
+        .fold(list_bytes, u64::saturating_add)
 }
 
 /// How many of the bytes [`kept_files`] counts for keeping the video `root` in `renditions`
@@ -548,7 +569,7 @@ pub fn held_bytes(
     root: &str,
     renditions: Option<&[String]>,
 ) -> Option<(u64, u64)> {
-    let (list_bytes, entries) = kept_entries(store, root, renditions)?;
+    let (list_bytes, entries) = kept_entries(store, root, renditions).ok()?;
     Some(
         entries
             .iter()
@@ -582,18 +603,18 @@ fn kept_entries(
     store: &FsStore,
     root: &str,
     renditions: Option<&[String]>,
-) -> Option<(u64, Vec<(String, u64)>)> {
-    let bytes = store.get(root).ok()?;
-    let list: HashList = serde_json::from_slice(&bytes).ok()?;
+) -> nfx_node::Result<(u64, Vec<(String, u64)>)> {
+    let bytes = store.get(root)?;
+    let list: HashList = serde_json::from_slice(&bytes).map_err(io::Error::from)?;
     if let Some(ids) = renditions
         && (ids.is_empty()
             || ids
                 .iter()
                 .any(|id| !list.renditions.iter().any(|r| &r.id == id)))
     {
-        return None;
+        return Err(NodeError::Collection("no such rendition".into()));
     }
-    let mut files = held_files(&list, store, renditions).ok()?;
+    let mut files = held_files(&list, store, renditions)?;
     files.retain(|sha| is_sha256_name(sha));
     let entries = list
         .files
@@ -601,7 +622,7 @@ fn kept_entries(
         .filter(|f| files.contains(&f.sha256))
         .map(|f| (f.sha256, f.size))
         .collect();
-    Some((bytes.len() as u64, entries))
+    Ok((bytes.len() as u64, entries))
 }
 
 /// The renditions of the video `root`, by hash-list id in its order. `None` when its hash list

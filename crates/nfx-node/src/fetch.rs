@@ -23,7 +23,8 @@ use iroh_blobs::hashseq::HashSeq;
 use iroh_blobs::protocol::{ChunkRanges, ChunkRangesExt as _, GetRequest};
 use iroh_blobs::ticket::BlobTicket;
 use iroh_blobs::{BlobFormat, Hash, HashAndFormat};
-use nfx_proto::hashlist::{FileEntry, HashList};
+use nfx_proto::hashlist::{FileEntry, HashList, Role};
+use nfx_proto::manifest::Manifest;
 use nfx_proto::namespace::VideoAddr;
 use nfx_proto::sha256;
 
@@ -370,6 +371,22 @@ impl Node {
     }
 }
 
+/// Whether `store` has the whole meta collection of `manifest`'s video: its hash list, and every
+/// file that is no init or segment. What is there is checked as a fetch checks it, for it may have
+/// come with another video. An error is the video's own fault.
+pub fn holds_meta(store: &dyn ContentStore, manifest: &Manifest) -> Result<bool> {
+    let Some(bytes) = stored(store, &manifest.root_hex()) else {
+        return Ok(false);
+    };
+    let list = HashList::verify_for(&bytes, manifest).map_err(NodeError::refused)?;
+    for entry in &list.files {
+        if !matches!(entry.role, Role::Init | Role::Segment) && !held(store, &list, entry)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Whether `dest` holds the file of `entry`, which is then not fetched again. It was verified when
 /// it was stored, but maybe for another video, whose hash list gave it another role: so what its
 /// role in `list` asks of it is checked here. A playlist is read back whole, and one that no longer
@@ -454,8 +471,6 @@ mod tests {
     use iroh_blobs::api::blobs::AddBytesOptions;
     use nfx_proto::Verified;
     use nfx_proto::event::Event;
-    use nfx_proto::hashlist::Role;
-    use nfx_proto::manifest::Manifest;
     use serde_json::Value;
 
     use super::*;
@@ -900,6 +915,44 @@ mod tests {
         let thumb = list.files.iter().find(|f| f.role == Role::Thumb).unwrap();
         let held = held(&Repaired(store), &list, thumb);
         assert!(matches!(held, Ok(true)), "{held:?}");
+    }
+
+    /// What a store has of a video counts as a fetch would count it, with no seeder asked.
+    #[test]
+    fn a_stored_meta_collection_is_checked_as_a_fetched_one_is() {
+        let (store, manifest, list) = vector(&tmp("holds-meta"));
+        for f in &list.files {
+            if matches!(f.role, Role::Init | Role::Segment) {
+                store.remove(&f.sha256).unwrap();
+            }
+        }
+        assert!(holds_meta(&store, &manifest).unwrap(), "no media is asked");
+        let root = manifest.root_hex();
+        let named = |name: &str| list.files.iter().find(|f| f.name == name).unwrap();
+        for sha in [
+            &root,
+            &named("master.m3u8").sha256,
+            &named("thumb.jpg").sha256,
+        ] {
+            let bytes = store.get(sha).unwrap();
+            store.remove(sha).unwrap();
+            assert!(!holds_meta(&store, &manifest).unwrap(), "without {sha}");
+            store.put(&bytes).unwrap();
+        }
+
+        // The hash list is no valid one, or the thumbnail is what another video plays.
+        let mut old = list.clone();
+        old.v = 2;
+        let playlist = b"#EXTM3U\n#EXTINF:2,\nx.ts\n";
+        for list in [old, with_file(&store, &list, "thumb.jpg", playlist)] {
+            store.put(&list.render()).unwrap();
+            let manifest = Manifest {
+                root: sha256(&list.render()),
+                ..manifest.clone().into_inner()
+            };
+            let held = holds_meta(&store, &manifest);
+            assert!(matches!(held, Err(NodeError::Refused(_))), "{held:?}");
+        }
     }
 
     /// A store's blobs protocol that records the id of every endpoint that dials it.

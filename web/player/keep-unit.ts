@@ -552,6 +552,8 @@ async function sessionChecks(): Promise<void> {
   eq('session: playlist layout', playlistLayout(new TextDecoder().decode(v.playlist)), layout);
   const plain = new TextDecoder().decode(v.playlist).replace(/URI="([^"]*)"/, 'URI=$1');
   eq('session: playlist layout, the init named without quotes', [plain.includes(`URI=${v.initSha}`), playlistLayout(plain)], [true, layout]);
+  const maps = plain.replace(/#EXT-X-MAP:.*/, (map) => `#EXT-X-MAP:BYTERANGE="9@0"\n${map}\n#EXT-X-MAP:URI="${v.segShas[0]}.mp4"`);
+  eq('session: playlist layout, the first of its maps that names an init', playlistLayout(maps), layout);
 
   // ---- a first play: under the minimum nothing is written ----
   const { s, el } = await session(30);

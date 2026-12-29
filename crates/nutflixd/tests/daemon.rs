@@ -2492,11 +2492,10 @@ fn rendition_files<'a>(list: &'a HashList, id: &str) -> Vec<&'a nfx_proto::hashl
         .collect()
 }
 
-/// The next beacon `watch` hears from `seeder`.
 /// A video that breaks NFX-05 is the same from every seeder: a node says so and stops, instead
 /// of asking for it for ever. In half of these videos the hash list is no valid one, in the
-/// others the thumbnail is a playlist. An origin that only serves what it is asked for needs
-/// the hash list alone.
+/// others the thumbnail is a playlist, and in one a rendition's playlist names no file. An origin
+/// that only serves what it is asked for needs the hash list alone.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_video_that_breaks_the_rules_is_given_up() {
     use iroh_blobs::api::blobs::AddBytesOptions;
@@ -2537,11 +2536,25 @@ async fn a_video_that_breaks_the_rules_is_given_up() {
         "thumb-fetched",
         "thumb-pulled",
         "thumb-kept",
+        "bare-added",
     ] {
         let mut list = list.clone();
         list.video = format!("nfx:testnet:1:{id}");
         if id.starts_with("list") {
             list.v = 2;
+        } else if id.starts_with("bare") {
+            let sha_of = |name: &str| {
+                let file = list.files.iter().find(|f| f.name == name);
+                file.unwrap().sha256.clone()
+            };
+            let (playlist, bare) = (list.renditions[0].playlist.clone(), "#EXTM3U\n");
+            let master = String::from_utf8(store.get(&sha_of("master.m3u8")).unwrap()).unwrap();
+            let master = master.replace(&sha_of(&playlist), &store.put(bare.as_bytes()).unwrap());
+            for (name, text) in [(playlist.as_str(), bare), ("master.m3u8", &master)] {
+                let file = list.files.iter_mut().find(|f| f.name == name).unwrap();
+                file.sha256 = store.put(text.as_bytes()).unwrap();
+                file.size = text.len() as u64;
+            }
         } else {
             let thumb = list.files.iter_mut().find(|f| f.role == Role::Thumb);
             let thumb = thumb.unwrap();
@@ -2657,8 +2670,9 @@ async fn a_video_that_breaks_the_rules_is_given_up() {
     let why = watched.expect("an answer").unwrap_err().to_string();
     assert!(why.contains("refused: "), "{why}");
     assert_eq!(daemon.state().get(&a), Some(&VideoState::Failed(why)));
-    // One to add is refused before its size is weighed, and nothing of it stays.
-    for id in ["list-added", "thumb-added"] {
+    // One to add is refused before its size is weighed, and nothing of it stays. So it is the
+    // next time, when the node has the files that were not refused.
+    for id in ["list-added", "thumb-added", "bare-added"].repeat(2) {
         let a = of(id);
         let asked = std::sync::atomic::AtomicBool::new(false);
         let add = daemon.add(&a, 10 * SOON, |_, _| {
@@ -2679,6 +2693,7 @@ async fn a_video_that_breaks_the_rules_is_given_up() {
     hostile.shutdown().await.unwrap();
 }
 
+/// The next beacon `watch` hears from `seeder`.
 async fn next_beacon_from(
     watch: &mut nfx_node::nostr::BeaconWatch,
     seeder: &str,

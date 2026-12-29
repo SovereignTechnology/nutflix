@@ -109,7 +109,7 @@ function nameSha(uri: string): string | null {
   return SHA.test(sha) ? sha : null;
 }
 
-/** A verified media playlist's init and segments, in order, by sha256. */
+/** A verified media playlist's init (the first map with a `URI` names it) and segments, in order, by sha256. */
 export function playlistLayout(text: string): { init: string | null; segments: string[] } {
   let init: string | null = null;
   const segments: string[] = [];
@@ -117,7 +117,7 @@ export function playlistLayout(text: string): { init: string | null; segments: s
     const line = raw.trim();
     if (line.startsWith('#EXT-X-MAP:')) {
       const uri = tagUri(line);
-      init = uri === null ? init : nameSha(uri);
+      if (uri !== null) init ??= nameSha(uri);
     } else if (line !== '' && !line.startsWith('#')) {
       const sha = nameSha(line);
       if (sha !== null) segments.push(sha);

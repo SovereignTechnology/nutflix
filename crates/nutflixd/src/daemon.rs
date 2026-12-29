@@ -3327,10 +3327,10 @@ impl Daemon {
         Ok(Added { manifest, size })
     }
 
-    /// Fetch `manifest`'s meta collection (its hash list and every playlist; no init or
+    /// Fetch `manifest`'s meta collection (its hash list and every file that is no init or
     /// segment) unless the store has it, retrying until `deadline` unless the video itself is
     /// refused: what the video takes once whole, in every rendition
-    /// ([`crate::keep::kept_files`]). A stored hash list that cannot be
+    /// ([`crate::keep::whole_size`]). A stored hash list that cannot be
     /// read is deleted and fetched again, as [`Shared::held`] does.
     async fn meta(
         &self,
@@ -3339,8 +3339,10 @@ impl Daemon {
     ) -> core::result::Result<u64, StartError> {
         let (store, root) = (&self.shared.store, manifest.root_hex());
         loop {
-            if let Some((_, size)) = crate::keep::kept_files(store, &root, None) {
-                return Ok(size);
+            match crate::keep::whole_size(store, manifest) {
+                Ok(Some(size)) => return Ok(size),
+                Ok(None) => {}
+                Err(e) => return Err(StartError::Broken(e.to_string())),
             }
             if store.has(&root) && store.get(&root).is_err() {
                 let _ = store.remove(&root);
