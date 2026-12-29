@@ -369,7 +369,8 @@ impl Node {
 /// Whether `dest` holds the file of `entry`, which is then not fetched again. It was verified when
 /// it was stored, but maybe for another video, whose hash list gave it another role: so what its
 /// role in `list` asks of it is checked here. A playlist is read back whole, and one that no longer
-/// verifies is fetched.
+/// verifies is fetched. So is any other damaged file whose bytes are refused: they are not the
+/// listed ones, and say nothing about the video.
 fn held(dest: &dyn ContentStore, list: &HashList, entry: &FileEntry) -> Result<bool> {
     let sha = &entry.sha256;
     let bytes = if entry.role.is_playlist() {
@@ -382,7 +383,11 @@ fn held(dest: &dyn ContentStore, list: &HashList, entry: &FileEntry) -> Result<b
     let Some(bytes) = bytes else {
         return Ok(false);
     };
-    list.check_file(entry.role, &bytes)?;
+    let checked = list.check_file(entry.role, &bytes);
+    if checked.is_err() && dest.get(sha).is_err() {
+        return Ok(false);
+    }
+    checked?;
     Ok(true)
 }
 
@@ -794,6 +799,25 @@ mod tests {
         }
         node.shutdown().await.unwrap();
         seeder.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_damaged_file_that_begins_as_a_playlist_is_fetched_again() {
+        let (seed, seeded, manifest, list) = seeder("damaged-seed").await;
+        let node = fetcher().await;
+        let dest = FsStore::open(tmp("damaged-dest")).unwrap();
+        let fetch = || fetch_all(&node, &seeded, &manifest, &dest, Limits::default());
+        fetch().await.unwrap();
+        for name in ["thumb.jpg", "seg1.m4s"] {
+            let sha = &list.files.iter().find(|f| f.name == name).unwrap().sha256;
+            dest.raw_write(sha, b"#EXTM3U\n#EXTINF:2,\nx.ts\n").unwrap();
+            assert!(dest.get(sha).is_err());
+            let fetched = fetch().await;
+            assert!(fetched.is_ok(), "{name}: {fetched:?}");
+            assert!(dest.get(sha).is_ok(), "{name}");
+        }
+        node.shutdown().await.unwrap();
+        seed.shutdown().await.unwrap();
     }
 
     /// A store's blobs protocol that records the id of every endpoint that dials it.
