@@ -7,7 +7,7 @@
 //! A new backend cannot forget to verify.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,6 +34,12 @@ pub trait ContentStore: Send + Sync {
     fn has(&self, sha256: &str) -> bool;
     /// The stored bytes, unchecked. `sha256` has already been validated as a name.
     fn raw_read(&self, sha256: &str) -> Result<Vec<u8>>;
+    /// The first `len` of the stored bytes, unchecked; all of them when there are fewer.
+    fn raw_begin(&self, sha256: &str, len: usize) -> Result<Vec<u8>> {
+        let mut bytes = self.raw_read(sha256)?;
+        bytes.truncate(len);
+        Ok(bytes)
+    }
     /// Store bytes under `sha256` atomically. The bytes have already been verified.
     fn raw_write(&self, sha256: &str, bytes: &[u8]) -> Result<()>;
     /// Remove a file (used to drop one that no longer verifies). Absent is not an error.
@@ -154,6 +160,15 @@ impl ContentStore for FsStore {
         Ok(fs::read(path)?)
     }
 
+    fn raw_begin(&self, sha256: &str, len: usize) -> Result<Vec<u8>> {
+        let path = self
+            .file(sha256)
+            .ok_or_else(|| NodeError::Collection(format!("not a sha256: {sha256:?}")))?;
+        let mut bytes = Vec::new();
+        File::open(path)?.take(len as u64).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+
     /// A fresh temp file per write (created exclusively, never shared between writers),
     /// synced, then renamed over the final name: readers see the old file or the whole
     /// new one, and concurrent writers of one sha256 cannot truncate each other. One that is
@@ -262,6 +277,9 @@ mod tests {
         assert!(store.get("../etc/passwd").is_err());
         assert!(store.put_verified(&"0".repeat(64), b"x").is_err());
         let sha = store.put(b"hello").unwrap();
+        assert_eq!(store.raw_begin(&sha, 4).unwrap(), b"hell");
+        assert_eq!(store.raw_begin(&sha, 99).unwrap(), b"hello");
+        assert!(store.raw_begin("../etc/passwd", 4).is_err());
         fs::write(dir.join(&sha), b"jello").unwrap();
         assert!(store.get(&sha).is_err(), "a rotted file fails verification");
         let _ = fs::remove_dir_all(&dir);

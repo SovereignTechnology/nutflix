@@ -20,6 +20,7 @@ use iroh_blobs::api::blobs::AddBytesOptions;
 use iroh_blobs::hashseq::HashSeq;
 use iroh_blobs::ticket::BlobTicket;
 use iroh_blobs::{BlobFormat, HashAndFormat};
+use nfx_node::NodeError;
 use nfx_node::gossip::envelope_wire;
 use nfx_node::node::{Node, NodeConfig};
 use nfx_node::nostr::{sign_beacon, sign_manifest};
@@ -30,7 +31,7 @@ use nfx_proto::Verified;
 use nfx_proto::beacon::{Beacon, BeaconContent, Chunks, Endpoint};
 use nfx_proto::event::public_key_hex;
 use nfx_proto::gossip::{Envelope, Op, Presence};
-use nfx_proto::hashlist::Role;
+use nfx_proto::hashlist::{HashList, Role};
 use nfx_proto::manifest::{Manifest, Thumb};
 
 async fn call(origin: &Origin, method: Method, path: &str) -> (StatusCode, Response<()>, Bytes) {
@@ -203,6 +204,45 @@ impl nfx_node::origin::Pull for Counting {
         self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Box::pin(async { Err(nfx_node::NodeError::Collection("no seeder".into())) })
     }
+}
+
+/// A swarm that has the hash list, and another file of the meta collection that is refused.
+struct ListOnly(HashList);
+
+impl nfx_node::origin::Pull for ListOnly {
+    fn pull<'a>(
+        &'a self,
+        _manifest: &'a Manifest,
+        _sha: &'a str,
+        store: &'a dyn ContentStore,
+    ) -> nfx_node::origin::BoxFuture<'a, nfx_node::Result<()>> {
+        Box::pin(async move {
+            let list = self.0.render();
+            store.put_verified(&hex::encode(nfx_proto::sha256(&list)), &list)?;
+            Err(NodeError::Refused("a thumbnail".into()))
+        })
+    }
+}
+
+/// A video is held as soon as its hash list is here. One whose list breaks the rules never is,
+/// and the error says that no other seeder can help.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hold_needs_the_hash_list_and_nothing_else() {
+    let (_, v) = vector_store(&tmp("origin-list-seed"));
+    let store = Arc::new(FsStore::open(tmp("origin-list")).unwrap());
+    let origin = Origin::new(store.clone(), Some(Arc::new(ListOnly(v.list.clone()))));
+    origin.hold(&v.manifest).await.unwrap();
+    assert!(origin.holds(&v.manifest.root_hex()));
+
+    let root = store.put(&HashList { v: 2, ..v.list }.render()).unwrap();
+    let mut other = v.manifest.into_inner();
+    hex::decode_to_slice(&root, &mut other.root).unwrap();
+    let keys = nostr_sdk::prelude::Keys::generate();
+    let (_, other) = sign_manifest(&keys, &other, nfx_node::unix_now())
+        .await
+        .unwrap();
+    let held = origin.hold(&other).await;
+    assert!(matches!(held, Err(NodeError::Refused(_))), "{held:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

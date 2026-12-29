@@ -548,7 +548,16 @@ async function sessionChecks(): Promise<void> {
     s.attach(el);
     return { s, el };
   };
-  eq('session: playlist layout', playlistLayout(new TextDecoder().decode(v.playlist)), { init: v.initSha, segments: v.segShas });
+  const layout = { init: v.initSha, segments: v.segShas };
+  eq('session: playlist layout', playlistLayout(new TextDecoder().decode(v.playlist)), layout);
+  const plain = new TextDecoder().decode(v.playlist).replace(/URI="([^"]*)"/, 'URI=$1');
+  eq('session: playlist layout, the init named without quotes', [plain.includes(`URI=${v.initSha}`), playlistLayout(plain)], [true, layout]);
+  // Read in one pass, this takes a fraction of a second; looked through for every file, many of them.
+  const thumbs = Array.from({ length: 60_000 }, (_, i) => ({ sha256: i.toString(16).padStart(64, '0'), role: 'thumb', size: 1 }));
+  const long = new KeepSession({ keeper, root: v.root, minimumSeconds: 30, sha256: sha });
+  const started = performance.now();
+  long.learnList({ ...v.list, files: [...v.list.files, ...thumbs] });
+  eq('session: a long hash list is read in one pass', performance.now() - started < 2_000, true);
 
   // ---- a first play: under the minimum nothing is written ----
   const { s, el } = await session(30);
@@ -1138,22 +1147,25 @@ async function stallChecks(): Promise<void> {
     const [be, k] = await filled();
     const { s } = await sessionOf(k, v, 60, { t: 0 }, { deadlineMs: 30 });
     const asked = [{ id: '360p', playlist: v.playlistSha }, { id: '720p', playlist: 'f'.repeat(64) }];
-    const here = await s.startFiles(asked);
+    const verify = (playlist: string, bytes: Uint8Array): boolean => playlist === sha(bytes);
+    const here = await s.startFiles(asked, verify);
     eq('start files: what the store holds', [[...here.keys()], here.get('360p')?.text === new TextDecoder().decode(v.playlist), here.get('360p')?.init], [['360p'], true, v.initSha]);
+    // As of a player that knew fewer rules: its bytes are right, so it stays in the store.
+    eq('start files: a playlist that is refused now is not one', [(await s.startFiles(asked, () => false)).size, s.stats().refused, (await s.startFiles(asked, verify)).size], [0, 0, 1]);
     let open: () => void = () => {};
     be.hold = new Promise<void>((r) => (open = r));
     const t0 = performance.now();
-    eq('start files: a store that does not answer holds nothing, in one deadline', [(await s.startFiles(asked)).size, performance.now() - t0 < 1_000], [0, true]);
+    eq('start files: a store that does not answer holds nothing, in one deadline', [(await s.startFiles(asked, verify)).size, performance.now() - t0 < 1_000], [0, true]);
     be.hold = null;
     open();
     await flush();
     const off = new AbortController();
     off.abort();
-    eq('start files: none once aborted', (await s.startFiles(asked, off.signal)).size, 0);
+    eq('start files: none once aborted', (await s.startFiles(asked, verify, off.signal)).size, 0);
     s.close();
     const [, k2] = await filled([v.hashList, v.master, v.playlist, ...v.segs]);
     const two = await sessionOf(k2, v, 60, { t: 0 });
-    eq('start files: a playlist without its init', (await two.s.startFiles(asked)).get('360p')?.init, null);
+    eq('start files: a playlist without its init', (await two.s.startFiles(asked, verify)).get('360p')?.init, null);
     two.s.close();
   }
 }

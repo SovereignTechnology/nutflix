@@ -12,6 +12,7 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 import { probeOrder, sessionRenditions } from './levels';
+import { tagUri } from './playlist';
 
 /** How long all of one origin's probes may take together, in milliseconds. */
 export const PROBE_TIMEOUT_MS = 8_000;
@@ -136,9 +137,6 @@ export async function probeStatus(
   }
 }
 
-/** `#EXT-X-MAP` with its `URI` (NFX-05 §3: a tag has at most one `URI` attribute). */
-const MAP_URI = /#EXT-X-MAP:[^\r\n]*?\bURI="([^"\r\n]*)"/;
-
 /**
  * The URL of a media playlist's init (its `#EXT-X-MAP` URI), resolved against the
  * playlist's own URL; without one, its first media segment's, which is then what tells
@@ -146,12 +144,10 @@ const MAP_URI = /#EXT-X-MAP:[^\r\n]*?\bURI="([^"\r\n]*)"/;
  * playlist that verified against the hash list (NFX-05 §3 makes its URIs content names).
  */
 export function initUrl(text: string, playlistUrl: string): string | null {
-  const map = MAP_URI.exec(text)?.[1];
-  const first = text
-    .split(/\r\n|\r|\n/)
-    .map((l) => l.trim())
-    .find((l) => l !== '' && !l.startsWith('#'));
-  const uri = map ?? first;
+  const lines = text.split(/\r\n|\r|\n/).map((l) => l.trim());
+  const inits = lines.filter((l) => l.startsWith('#EXT-X-MAP:')).map(tagUri);
+  const first = lines.find((l) => l !== '' && !l.startsWith('#'));
+  const uri = inits.find((u) => u !== null) ?? first;
   if (uri === undefined || uri === '') return null;
   try {
     return new URL(uri, playlistUrl).href;

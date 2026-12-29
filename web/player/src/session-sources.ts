@@ -23,6 +23,7 @@
  */
 
 import { ALL_FAILED_WAIT_MS, DEFAULT_MAX_BYTES, type FetchDeps, type FetchResult, type FileSpec, HttpOff, Meter, fetchFile } from './fetcher';
+import { tagUri } from './playlist';
 import { type SourceInfo, SourceSet, type Tier } from './sources';
 
 /** What a file is to the hash list (NFX-05 §2), and `hashlist` for the hash list itself. */
@@ -125,8 +126,7 @@ export function playlistFiles(text: string): Map<string, number | null> {
       const d = Number.parseFloat(line.slice(8));
       duration = Number.isFinite(d) && d > 0 ? d : null;
     } else if (line.startsWith('#EXT-X-MAP:')) {
-      const m = /URI="([^"]+)"/.exec(line);
-      const name = m ? lastName(m[1] ?? '') : null;
+      const name = lastName(tagUri(line) ?? '');
       if (name !== null) out.set(name, null);
     } else if (line !== '' && !line.startsWith('#')) {
       const name = lastName(line);

@@ -967,8 +967,8 @@ serves from its store, which verifies on read, as it does segments.
   bytes; more bytes, or `end` before a file's size, is a mismatch;
 - verifies before it uses, keeps or serves a byte: the hash list hashes to the manifest's
   `root` and names its video with as many files as its `segs` (NFX-02 §3, NFX-05 §2); any
-  other file hashes to its listed sha256, and a playlist obeys the content-name rule
-  (NFX-05 §3);
+  other file hashes to its listed sha256, a playlist obeys the content-name rule, and no
+  other file begins as a playlist (NFX-05 §§3–4);
 - on a mismatch drops that peer for the session (NFX-05 §4): it closes every connection it
   holds to that session key and takes nothing more from it.
 
@@ -1415,3 +1415,5 @@ and, where the session asks origins, over HTTP (§1).
   channel or its connection closes instead, the requester discards the bytes it got.
 - Draft 2026-12-14 (§1): a deletion withdraws the hash lists of the revisions it covers from
   trackers and bridges, which drop a swarm only once no hash list they still hold names it.
+- Draft 2026-12-28 (§6.10): a requester also refuses a file that begins as a playlist and is not
+  listed as one, as every consumer does (NFX-05 §4 as changed that day).
