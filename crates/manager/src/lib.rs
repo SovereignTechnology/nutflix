@@ -12,6 +12,7 @@ pub mod lookup;
 pub mod node;
 pub mod npub;
 pub mod publish;
+pub mod sandbox;
 pub mod screens;
 pub mod socket;
 pub mod state;

@@ -81,6 +81,34 @@ fn titles_and_notices_fit_the_window_as_it_opens() {
     );
 }
 
+/// So does the longest line of the overview: what the sandbox does not hold on X11 is its end.
+#[test]
+fn the_overview_is_read_whole_in_the_window_as_it_opens() {
+    let inside = Hardened {
+        sandbox: nutflix_manager::sandbox::Sandbox::On {
+            landlock: 7,
+            calls: true,
+            x11: true,
+        },
+        ..Hardened::default()
+    };
+    let mut app = App::detached(Target::Demo, inside);
+    let why = "the node said something long. ".repeat(12);
+    app.state.reduce(Msg::Down(why.trim_end().into()));
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(980.0, 640.0))
+        .with_context_setup(nutflix_manager::theme::install)
+        .build_ui_state(|ui, app: &mut App| app.draw(ui), app);
+    h.run();
+    for line in [
+        "type into your other windows (X11, Landlock 7)",
+        "not connected: the node said",
+    ] {
+        let line = h.get_by_label_contains(line).rect();
+        assert!(line.right() <= 980.0, "{line:?}");
+    }
+}
+
 /// Click the button `name`: the last one drawn, which is a dialog's while one is open.
 fn click(h: &mut Harness<'static, App>, name: &str) {
     h.get_all_by_label(name).last().unwrap().click();
@@ -479,6 +507,11 @@ fn the_own_node_form_checks_relays_and_refuses_a_secret_key() {
     let mut h = harness(app);
     h.get_by_label("Start your own node");
     h.get_by_label_contains("its IP address and the list of videos it seeds are public");
+    // It shows no node, and nothing that would need one.
+    for name in ["Overview", "Library", "Publish", "Options", "connecting"] {
+        assert!(h.query_by_label(name).is_none(), "{name}");
+    }
+    h.get_by_label_contains("no sandbox, since it starts programs; it shows no node");
 
     h.get_by_label("Start my node").click();
     h.run();
@@ -637,6 +670,58 @@ fn a_node_starting_shows_its_log_and_not_the_form() {
     let h = harness(app);
     h.get_by_label_contains("Starting your node");
     assert!(h.query_by_label("Start my node").is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A window outside its sandbox starts the node and shows none: once one is up, it makes room
+/// for a window that is inside. One inside starts nothing, and says how to.
+#[test]
+fn a_window_starts_a_node_or_shows_one_and_never_both() {
+    let dir = std::env::temp_dir().join(format!("nutflix-manager-ui-again-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    nutflix_manager::node::private_dir(&dir).unwrap();
+    nutflix_manager::node::private_dir(&dir.join("run")).unwrap();
+    let app = App::detached(Target::Own(dir.clone()), Hardened::default());
+    let again = app.again.clone().unwrap();
+    let up = || again.load(std::sync::atomic::Ordering::Relaxed);
+    let mut h = harness(app);
+    h.run();
+    assert!(!up());
+    let socket = nutflix_manager::node::socket(&dir);
+    let node = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    h.run();
+    assert!(up());
+    h.get_by_label_contains("Your node is up");
+    assert!(h.query_by_label("Start my node").is_none());
+
+    // Where no other window could open, this one stays and says so, for as long as it is so.
+    let mut app = App::detached(Target::Own(dir.clone()), Hardened::default());
+    app.again = None;
+    let mut h = harness(app);
+    h.get_by_label_contains("Close this window and open another to see it");
+    let looks_again = h.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+    assert!(looks_again.as_secs() < 1, "{looks_again:?}");
+    drop(node);
+    h.run();
+    h.get_by_label("Start my node");
+
+    let inside = Hardened {
+        sandbox: nutflix_manager::sandbox::Sandbox::On {
+            landlock: 6,
+            calls: true,
+            x11: false,
+        },
+        ..Hardened::default()
+    };
+    let mut h = harness(App::detached(Target::Own(dir.clone()), inside));
+    h.get_by_label("connecting");
+    let how = "To start your node, close this window and open it again.";
+    assert!(h.query_by_label(how).is_none(), "nothing is known yet");
+    h.state_mut().state.reduce(Msg::Down("gone".into()));
+    h.run();
+    h.get_by_label(how);
+    assert!(h.query_by_label("Start my node").is_none());
+    h.get_by_label_contains("sandboxed: it cannot read or change your files");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
