@@ -167,6 +167,8 @@ struct Files {
     now: Option<(Option<String>, u64)>,
     /// How many bytes the files before it had.
     before: u64,
+    /// What to count when the request ends, by video.
+    sent: BTreeMap<String, u64>,
 }
 
 impl Files {
@@ -175,6 +177,7 @@ impl Files {
             parts,
             now: None,
             before: 0,
+            sent: BTreeMap::new(),
         }
     }
 
@@ -183,15 +186,23 @@ impl Files {
         let next = (log.video_of(&file.hash), asked);
         if let Some((video, sent)) = self.now.replace(next) {
             self.before = self.before.saturating_add(sent);
-            if let Some(root) = video {
-                log.add(&root, sent);
-            }
+            self.went(video, sent);
         }
     }
 
     fn ends(&mut self, log: &SentLog, total: u64) {
-        if let Some((Some(root), _)) = self.now.take() {
-            log.add(&root, total.saturating_sub(self.before));
+        if let Some((video, _)) = self.now.take() {
+            self.went(video, total.saturating_sub(self.before));
+        }
+        for (root, sent) in std::mem::take(&mut self.sent) {
+            log.add(&root, sent);
+        }
+    }
+
+    fn went(&mut self, video: Option<String>, bytes: u64) {
+        if let Some(root) = video {
+            let sent = self.sent.entry(root).or_default();
+            *sent = sent.saturating_add(bytes);
         }
     }
 }
@@ -359,6 +370,32 @@ mod tests {
         assert_eq!(log.bytes("one"), sent + SMALL);
 
         let _ = tokio::join!(seeder.close(), peer.close());
+    }
+
+    #[test]
+    fn a_list_counts_when_the_request_ends() {
+        let log = SentLog::default();
+        let [a, b, other] = [b"a", b"b", b"c"].map(Hash::new);
+        log.seeded("1", &[a]);
+        log.seeded("2", &[b]);
+        let counted = || (log.bytes("1"), log.bytes("2"));
+        let begin = |files: &mut Files, begun: &[(Hash, u64)]| {
+            for (index, &(hash, size)) in (0..).zip(begun) {
+                files.begins(&log, &TransferStarted { index, hash, size });
+                assert_eq!(counted(), (0, 0), "not while it goes on");
+            }
+        };
+        let list = || Files::new(ChunkRangesSeq::from_ranges_infinite([ChunkRanges::all()]));
+
+        // Cut short in its last file, of which 5 bytes went out.
+        let mut files = list();
+        begin(&mut files, &[(a, 10), (other, 40), (b, 20), (a, 30)]);
+        files.ends(&log, 75);
+        assert_eq!(counted(), (15, 20));
+
+        // Cut short before its first file.
+        list().ends(&log, 0);
+        assert_eq!(counted(), (15, 20));
     }
 
     #[test]
