@@ -36,14 +36,14 @@ pub fn meta_members(root_hex: &str, list: &HashList) -> Vec<String> {
 pub fn rendition_members(list: &HashList, playlist: &[u8]) -> Result<Vec<String>> {
     let text = std::str::from_utf8(playlist)
         .map_err(|_| NodeError::Refused("playlist is not UTF-8".into()))?;
+    let resolve = list.resolver();
     let mut init = None;
     let mut segments = Vec::new();
     for line in text.lines() {
         let (tag, name) = playlist_line(line).map_err(NodeError::refused)?;
         if tag == "EXT-X-MAP" {
             let uri = name.unwrap_or("");
-            let f = list
-                .resolve(uri)
+            let f = resolve(uri)
                 .ok_or_else(|| NodeError::refused(format!("EXT-X-MAP {uri:?} not listed")))?;
             if f.role != Role::Init || init.replace(f.sha256.clone()).is_some() {
                 return Err(NodeError::Refused(
@@ -53,8 +53,7 @@ pub fn rendition_members(list: &HashList, playlist: &[u8]) -> Result<Vec<String>
         } else if tag.is_empty()
             && let Some(name) = name
         {
-            let f = list
-                .resolve(name)
+            let f = resolve(name)
                 .ok_or_else(|| NodeError::refused(format!("segment {name:?} not listed")))?;
             if f.role != Role::Segment {
                 return Err(NodeError::refused(format!("{name:?} is not a segment")));
@@ -141,7 +140,7 @@ pub fn held_files(
 
 #[cfg(test)]
 mod tests {
-    use nfx_proto::hashlist::Rendition;
+    use nfx_proto::hashlist::{FileEntry, Rendition};
 
     use super::*;
 
@@ -198,6 +197,31 @@ mod tests {
             let members = rendition_members(&list, text.as_bytes());
             assert!(matches!(members, Err(NodeError::Refused(_))), "{members:?}");
         }
+    }
+
+    #[test]
+    fn a_long_playlist_is_read_with_one_look_through_a_long_list() {
+        let n: u64 = 60_000;
+        let mut l = list(&["1080p"]);
+        l.files = (0..n)
+            .map(|i| FileEntry {
+                name: i.to_string(),
+                role: if i == 0 { Role::Init } else { Role::Segment },
+                sha256: format!("{i:064x}"),
+                size: 1,
+                dur_ms: None,
+            })
+            .collect();
+        let mut text = format!("#EXTM3U\n#EXT-X-MAP:URI=\"{}.mp4\"\n", l.files[0].sha256);
+        for f in &l.files[1..] {
+            text += &format!("#EXTINF:2,\n{}.m4s\n", f.sha256);
+        }
+        let started = std::time::Instant::now();
+        let members = rendition_members(&l, text.as_bytes()).unwrap();
+        let took = started.elapsed();
+        assert!(members.iter().eq(l.files.iter().map(|f| &f.sha256)));
+        // Many times what it takes, and a fraction of what a search for each line takes.
+        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
     }
 
     #[test]

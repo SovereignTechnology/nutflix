@@ -198,6 +198,19 @@ impl HashList {
         self.files.iter().find(|f| f.sha256 == hash)
     }
 
+    /// [`HashList::resolve`] for all the names in a playlist: it goes through the list once, not
+    /// for each of them. Whoever wrote the video chose how long both are.
+    pub fn resolver<'a>(&'a self) -> impl Fn(&str) -> Option<&'a FileEntry> {
+        // Of files with one hash the first, as `resolve` has it.
+        let files: BTreeMap<&str, &FileEntry> = self
+            .files
+            .iter()
+            .rev()
+            .map(|f| (f.sha256.as_str(), f))
+            .collect();
+        move |content_name| files.get(content_hash(content_name)?).copied()
+    }
+
     /// The rendition whose playlist has this content name (`<sha256>.m3u8`): how a web
     /// player maps a stream to its swarm (NFX-10 §2). `None` for anything else.
     #[must_use]
@@ -450,5 +463,36 @@ mod tests {
         bytes.push(b' ');
         let e = HashList::verify(&bytes, &sha256(&bytes), &video, 1).unwrap_err();
         assert!(e.to_string().contains("over NFX-05"), "{e}");
+    }
+
+    #[test]
+    fn a_name_is_looked_up_alike_alone_and_among_many() {
+        let file = |name: &str, role, hash: &str| FileEntry {
+            name: name.into(),
+            role,
+            sha256: hash.repeat(32),
+            size: 1,
+            dur_ms: None,
+        };
+        let list = HashList {
+            v: 1,
+            video: String::new(),
+            files: vec![
+                file("init", Role::Init, "aa"),
+                file("one", Role::Segment, "bb"),
+                file("the same bytes as init", Role::Segment, "aa"),
+            ],
+            renditions: vec![],
+        };
+        let resolve = list.resolver();
+        for (name, found) in [
+            (format!("{}.mp4", "aa".repeat(32)), Some("init")),
+            (format!("{}.m4s", "bb".repeat(32)), Some("one")),
+            (format!("{}.m4s", "cc".repeat(32)), None),
+            ("bb".repeat(32), None),
+        ] {
+            assert_eq!(resolve(&name).map(|f| f.name.as_str()), found, "{name}");
+            assert_eq!(resolve(&name), list.resolve(&name), "{name}");
+        }
     }
 }
