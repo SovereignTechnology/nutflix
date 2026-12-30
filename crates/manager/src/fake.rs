@@ -78,6 +78,7 @@ impl Fake {
             size,
             held,
             received: held,
+            sent: Some(0),
             seeders: 2,
             added_at: 1_795_700_000,
         };
@@ -106,6 +107,7 @@ impl Fake {
             video("gone", "A video nobody seeds", State::Failed, 0, 0),
         ];
         videos[0].reasons = vec![Reason::Published];
+        videos[0].sent = Some(7 * GIB);
         videos[3].detail = Some("no seeder answered within 60 s".into());
         videos[3].seeders = 0;
         Self {
@@ -351,6 +353,7 @@ impl Fake {
                     size: 0,
                     held: 0,
                     received: 0,
+                    sent: Some(0),
                     seeders: 0,
                     added_at: 1_795_800_000,
                 });
@@ -421,6 +424,7 @@ impl Fake {
                         size: 42 << 20,
                         held: 42 << 20,
                         received: 0,
+                        sent: Some(0),
                         seeders: 0,
                         added_at: 1_797_900_000,
                     });

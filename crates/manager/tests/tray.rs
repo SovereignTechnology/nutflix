@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::net::Shutdown;
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -125,17 +126,41 @@ impl Session {
     }
 
     fn icon(&self) -> Running {
-        self.icon_saying(Stdio::inherit())
+        self.icon_on(&self.address, Stdio::inherit())
     }
 
-    /// The icon's program, with its complaints sent to `complaints`.
-    fn icon_saying(&self, complaints: Stdio) -> Running {
+    /// The icon's program with the bus at `address`, and its complaints sent to `complaints`.
+    fn icon_on(&self, address: &str, complaints: Stdio) -> Running {
         let mut icon = Command::new(self.dir.join("bin/nutflix-tray"));
-        icon.env("DBUS_SESSION_BUS_ADDRESS", &self.address)
+        icon.env("DBUS_SESSION_BUS_ADDRESS", address)
             .env("XDG_RUNTIME_DIR", self.run_dir())
             .env("XDG_STATE_HOME", self.dir.join("state"))
             .stderr(complaints);
         Running(icon.spawn().unwrap())
+    }
+
+    /// Another way to the bus, at `name`: its address, and the connections made there, in the
+    /// order they came. One that is shut down is cut off from the bus.
+    fn wire(&self, name: &str) -> (String, Arc<Mutex<Vec<UnixStream>>>) {
+        let (at, bus) = (self.dir.join(name), self.dir.join("bus"));
+        let listener = UnixListener::bind(&at).unwrap();
+        let made = Arc::<Mutex<Vec<UnixStream>>>::default();
+        let connections = made.clone();
+        std::thread::spawn(move || {
+            for near in listener.incoming() {
+                let near = near.unwrap();
+                let far = UnixStream::connect(&bus).unwrap();
+                for (from, to) in [(&near, &far), (&far, &near)] {
+                    let (mut from, mut to) = (from.try_clone().unwrap(), to.try_clone().unwrap());
+                    std::thread::spawn(move || {
+                        let _ = std::io::copy(&mut from, &mut to);
+                        let _ = to.shutdown(Shutdown::Both);
+                    });
+                }
+                connections.lock().unwrap().push(near);
+            }
+        });
+        (format!("unix:path={}", at.display()), made)
     }
 
     /// The own node's socket.
@@ -455,9 +480,9 @@ fn message(serial: u32, flags: u8, to: &str, path: &str, interface: &str, member
 }
 
 /// Another program of the session, which sends `name` one call with a flag that no version of
-/// D-Bus has: the zbus used here reads nothing more once it got one (RUSTSEC-2026-0724). It is on
+/// D-Bus has: zbus before 5.19.1 read nothing more once it got one (RUSTSEC-2026-0724). It is on
 /// the bus until it is dropped.
-fn cut_off(session: &Session, name: &str) -> UnixStream {
+fn strange_call(session: &Session, name: &str) -> UnixStream {
     let mut bus = UnixStream::connect(session.dir.join("bus")).unwrap();
     bus.set_read_timeout(Some(SOON)).unwrap();
     let uid = rustix::process::getuid().as_raw().to_string();
@@ -585,24 +610,27 @@ fn the_icon_says_which_node_it_is_about_and_a_dead_one_hides_no_other() {
     assert!(line().starts_with("Your own node: Seeding "), "{}", line());
 }
 
-/// An icon that another program cut off from the bus does not stay there, dead: it goes, and the
-/// next one is let in.
+/// Another program's strange call does not cut the icon off from the bus. One that is cut off does
+/// not stay there, dead: it goes, and the next one is let in.
 #[test]
 #[ignore = "needs dbus-daemon"]
 fn an_icon_cut_off_from_the_bus_ends() {
     let session = Session::new("cut-off");
     session.node(&Arc::new(Mutex::new(Fake::new())));
     let desktop = Desktop::on(&session);
-    for own_name in [false, true] {
-        let mut program = session.icon_saying(Stdio::piped());
+    // The program's own connection, and the one its icon has.
+    for (cut, wire) in ["own", "icon"].into_iter().enumerate() {
+        let (address, connections) = session.wire(wire);
+        let mut program = session.icon_on(&address, Stdio::piped());
         let icon = desktop.icon(SOON).expect("the icon is shown");
         assert_eq!(icon.words()[0], "Open");
+        let names = ["pro.sovtech.NutflixTray", icon.item.destination().as_str()];
+        let _others = names.map(|name| strange_call(&session, name));
         assert!(program.ended_within(Duration::from_secs(12)).is_none());
-        let name = match own_name {
-            true => "pro.sovtech.NutflixTray",
-            false => icon.item.destination().as_str(),
-        };
-        let _other = cut_off(&session, name);
+        assert_eq!(icon.words()[0], "Open", "it still answers");
+        let connections = connections.lock().unwrap();
+        assert_eq!(connections.len(), names.len());
+        connections[cut].shutdown(Shutdown::Both).unwrap();
         let ended = program.ended_within(Duration::from_secs(25));
         assert!(ended.expect("it ends").success());
         let mut said = String::new();

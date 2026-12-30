@@ -61,10 +61,11 @@ fn harness(app: App) -> Harness<'static, App> {
 #[test]
 fn titles_and_notices_fit_the_window_as_it_opens() {
     let (mut app, _) = connected(Fake::new(), Tab::Library);
+    let [width, height] = nutflix_manager::app::SIZE;
     let long = "The node cannot do that now. ".repeat(12);
     app.state.notice(long.trim_end(), true);
     let mut h = Harness::builder()
-        .with_size(egui::vec2(980.0, 640.0))
+        .with_size(egui::vec2(width, height))
         .with_context_setup(nutflix_manager::theme::install)
         .build_ui_state(|ui, app: &mut App| app.draw(ui), app);
     h.run();
@@ -72,11 +73,11 @@ fn titles_and_notices_fit_the_window_as_it_opens() {
     let title = h.get_by_label("A video nobody seeds").rect();
     assert!(title.height() < 1.5 * line, "{title:?}");
     for button in h.get_all_by_label("Copy address") {
-        assert!(button.rect().right() <= 980.0, "{:?}", button.rect());
+        assert!(button.rect().right() <= width, "{:?}", button.rect());
     }
     let notice = h.get_by_label(long.trim_end()).rect();
     assert!(
-        notice.right() <= 980.0 && notice.height() < 1.5 * line,
+        notice.right() <= width && notice.height() < 1.5 * line,
         "{notice:?}"
     );
 }
@@ -95,8 +96,9 @@ fn the_overview_is_read_whole_in_the_window_as_it_opens() {
     let mut app = App::detached(Target::Demo, inside);
     let why = "the node said something long. ".repeat(12);
     app.state.reduce(Msg::Down(why.trim_end().into()));
+    let [width, height] = nutflix_manager::app::SIZE;
     let mut h = Harness::builder()
-        .with_size(egui::vec2(980.0, 640.0))
+        .with_size(egui::vec2(width, height))
         .with_context_setup(nutflix_manager::theme::install)
         .build_ui_state(|ui, app: &mut App| app.draw(ui), app);
     h.run();
@@ -105,7 +107,7 @@ fn the_overview_is_read_whole_in_the_window_as_it_opens() {
         "not connected: the node said",
     ] {
         let line = h.get_by_label_contains(line).rect();
-        assert!(line.right() <= 980.0, "{line:?}");
+        assert!(line.right() <= width, "{line:?}");
     }
 }
 
@@ -158,6 +160,21 @@ fn looked_up(fake: Fake) -> (Harness<'static, App>, Fake) {
     (h, fake)
 }
 
+/// What a video's row says of the bytes sent: a dash for a node that does not count them, not 0.
+#[test]
+fn what_was_sent_is_shown_and_unknown_is_not_nothing() {
+    let (app, _) = connected(Fake::new(), Tab::Library);
+    assert_eq!(app.state.rows[0].sent, Some(7 << 30));
+    let mut h = harness(app);
+    h.get_by_label("Sent");
+    h.get_by_label("7.0 GiB");
+    let dashes = h.query_all_by_label("–").count();
+    h.state_mut().state.rows[0].sent = None;
+    h.run();
+    assert!(h.query_by_label("7.0 GiB").is_none());
+    assert_eq!(h.query_all_by_label("–").count(), dashes + 1);
+}
+
 /// The address of the fake creator's video `id`, in the library or not.
 fn published(h: &Harness<'static, App>, id: &str) -> String {
     let c = h.state().state.creator.as_ref().expect("a creator shown");
@@ -207,6 +224,7 @@ fn a_huge_hostile_title_is_cut_to_one_short_line() {
         size: 100,
         held: 1_000_000,
         received: 0,
+        sent: None,
         seeders: 1,
         added_at: 0,
     };

@@ -949,6 +949,7 @@ mod tests {
                                 size: 0,
                                 held: 0,
                                 received: 0,
+                                sent: None,
                                 seeders: 0,
                                 added_at: 0,
                             })

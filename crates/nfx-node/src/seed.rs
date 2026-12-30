@@ -114,11 +114,17 @@ impl Node {
             self.add_seq(&meta_held, &format!("{}meta", tag_prefix(root)))
                 .await?,
         );
+        let mut blobs = meta_held;
+        blobs.push(meta.hash());
         let mut renditions = BTreeMap::new();
         for (id, held) in renditions_held {
             let name = format!("{}r/{id}", tag_prefix(root));
-            renditions.insert(id.clone(), self.ticket(self.add_seq(&held, &name).await?));
+            let ticket = self.ticket(self.add_seq(&held, &name).await?);
+            blobs.extend(held);
+            blobs.push(ticket.hash());
+            renditions.insert(id.clone(), ticket);
         }
+        self.sent().seeded(root, &blobs);
         drop(imports); // The collections' own tags hold the files from here on.
         let chunks = if renditions.len() == list.renditions.len() {
             Chunks::All
@@ -182,6 +188,7 @@ impl Node {
         if !is_sha256_name(root) {
             return Err(NodeError::Collection(format!("not a root: {root:?}")));
         }
+        self.sent().unseeded(root);
         self.blobs()
             .tags()
             .delete_prefix(tag_prefix(root))

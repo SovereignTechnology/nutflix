@@ -1034,6 +1034,14 @@ pub struct Video {
     /// Bytes this node fetched from peers since it started.
     #[serde(default)]
     pub received: u64,
+    /// Bytes this node sent of it to other nodes since it started. A node from before this
+    /// was counted leaves it out.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub sent: Option<u64>,
     /// Seeders the node knows for it, itself not counted.
     #[serde(default)]
     pub seeders: u32,
@@ -1497,6 +1505,7 @@ mod tests {
             size: u64::MAX,
             held: u64::MAX,
             received: u64::MAX,
+            sent: Some(u64::MAX),
             seeders: u32::MAX,
             added_at: u64::MAX,
         }
@@ -1911,7 +1920,7 @@ mod tests {
         // A newer node: an unknown state, reason, path, error code and reply fields.
         let video: Video = serde_json::from_value(serde_json::json!({
             "a": "38504:x:nfx:testnet:1:v", "state": "verifying", "reasons": ["pinned", "watched"],
-            "sent": 12, "added_at": 1
+            "earned": 12, "added_at": 1
         }))
         .unwrap();
         assert_eq!(video.state, State::Unknown);

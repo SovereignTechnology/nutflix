@@ -187,8 +187,9 @@ local to one machine and is not an NFX protocol document. Tracking issue: #135.
 - **A CI job for the manager is a re-pin.** `.github/workflows` is pinned by the lock, so a
   job for `crates/manager` waits for the maintainer to read and pin it (#151 carries one).
   Until then `crates/manager/check.sh` is the gate, as `crates/desktop` is checked today.
-- **"Bytes sent" comes later.** Nothing in `nfx-node` counts what a node uploads. The
-  library shows size, progress, bytes received and seeders known first.
+- **"Bytes sent" is what went out over iroh.** `nfx-node` counts it per video as each
+  request for one of its files ends, in memory, and never by peer. What a node's bridge
+  or mesh endpoint sent to browsers is not counted yet, and the window says so.
 - **`nutflixd` gains flags:** `--control`, `--control-allow-uid`, `--control-group`,
   `--control-allow-shutdown`.
   Its `publish` and `delete` logic moves from the binary into the library, unchanged.

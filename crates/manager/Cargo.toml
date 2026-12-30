@@ -25,7 +25,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0.151"
 # For `nutflix-tray` alone (feature `tray`): the icon over D-Bus, with no async runtime of its own.
 ksni = { version = "=0.3.9", default-features = false, features = ["async-io", "blocking"], optional = true }
-zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"], optional = true }
+zbus = { version = "5.19.2", default-features = false, features = ["async-io", "blocking-api"], optional = true }
 
 [dev-dependencies]
 egui_kittest = { version = "=0.37.0", default-features = false }

@@ -1318,6 +1318,7 @@ fn video(v: &Listed, seeding: bool) -> Video {
         size: v.size,
         held: v.held,
         received: v.received,
+        sent: Some(v.sent),
         seeders: count(v.seeders),
         added_at: v.added_at,
     }
@@ -1551,6 +1552,7 @@ mod tests {
             size: u64::MAX,
             held: u64::MAX,
             received: u64::MAX,
+            sent: Some(u64::MAX),
             seeders: u32::MAX,
             added_at: u64::MAX,
         }

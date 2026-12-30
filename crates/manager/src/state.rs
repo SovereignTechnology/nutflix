@@ -47,6 +47,8 @@ pub struct Row {
     pub size: u64,
     pub held: u64,
     pub received: u64,
+    /// `None` from a node that does not count it.
+    pub sent: Option<u64>,
     pub seeders: u32,
 }
 
@@ -70,6 +72,7 @@ impl Row {
                 v.held
             },
             received: v.received,
+            sent: v.sent,
             seeders: v.seeders,
             a: v.a,
         }
@@ -719,6 +722,10 @@ impl State {
             (Call::Add(_), Some(E::Unavailable)) => "no relay or seeder answered in time",
             (Call::Add(_), Some(E::OverCap)) => {
                 "it would not fit under the storage cap, or the library is full (nothing was removed to make room)"
+            }
+            // It breaks NFX-05, and every seeder has the same bytes.
+            (Call::Add(_), Some(E::Denied)) => {
+                "the video itself is broken, and every copy of it is the same"
             }
             (Call::Remove(_), Some(E::Denied)) => {
                 "a video published from this node keeps its files"
@@ -1618,6 +1625,7 @@ mod tests {
         for (call, code, field, what) in [
             (Call::Add(v()), E::NotFound, "a", "withdrew it"),
             (Call::Add(v()), E::OverCap, "", "storage cap"),
+            (Call::Add(v()), E::Denied, "", "itself is broken"),
             (Call::Add(v()), E::Unavailable, "", "in time"),
             (Call::Add(v()), E::Pinned, "", "command line"),
             (Call::Add(v()), E::Internal, "", "log"),

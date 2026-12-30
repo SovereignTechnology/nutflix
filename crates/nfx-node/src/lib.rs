@@ -27,6 +27,7 @@ pub mod relay_share;
 mod relay_store;
 mod rtc_serve;
 pub mod seed;
+pub mod sent;
 pub mod store;
 pub mod tracker;
 pub mod transfers;
