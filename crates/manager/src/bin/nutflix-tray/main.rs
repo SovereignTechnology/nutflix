@@ -118,9 +118,10 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
-/// Whether this program's icon still answers on the bus. One message of another program can end the
-/// icon's connection there (RUSTSEC-2026-0724, `deny.toml`). It would then be shown and do nothing
-/// for as long as the node runs, and keep the next one out.
+/// Whether this program's icon still answers on the bus. It has a connection of its own there,
+/// which can end alone: one message of another program did that before zbus 5.19.1
+/// (RUSTSEC-2026-0724). It would then be shown and do nothing for as long as the node runs, and
+/// keep the next one out.
 fn icon_answers(bus: &Connection) -> bool {
     let ours = format!("org.kde.StatusNotifierItem-{}-", std::process::id());
     let names = DBusProxy::new(bus).and_then(|b| Ok(b.list_names()?));
