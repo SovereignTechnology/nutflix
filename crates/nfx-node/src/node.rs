@@ -3,7 +3,7 @@
 //! (`NodeConfig::fetch_apart`).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,6 +31,36 @@ pub const MAX_RELAY_CAS: usize = 4;
 pub const MAX_RELAY_CA_DER: usize = 8192;
 /// At most this many bytes of PEM text in one file.
 pub const MAX_RELAY_CA_PEM: usize = 64 * 1024;
+
+/// Empties a blob database that was never finished. redb, which iroh-blobs keeps it in, writes
+/// the file's first nine bytes last when it makes one: while they are zero the file holds
+/// nothing yet. A process killed there leaves such a file, and redb refuses it at every later
+/// start ("magic number mismatch"), but makes a new database in an empty one. A file with
+/// anything else in those bytes, or one another process has open, is left as it is.
+fn clear_unfinished_db(db: &Path) -> std::io::Result<()> {
+    use std::io::Read as _;
+
+    let mut file = match std::fs::File::options().read(true).write(true).open(db) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    // The lock redb itself takes: a database being made right now is not an unfinished one.
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
+        Err(std::fs::TryLockError::Error(e)) => return Err(e),
+    }
+    let mut first = [0; 9];
+    if file.metadata()?.len() < first.len() as u64 {
+        return Ok(());
+    }
+    file.read_exact(&mut first)?;
+    if first == [0; 9] {
+        file.set_len(0)?;
+    }
+    Ok(())
+}
 
 /// The CA certificates of a PEM file for `NodeConfig::relay_cas`: one to `MAX_RELAY_CAS`
 /// `CERTIFICATE` blocks of at most `MAX_RELAY_CA_DER` bytes each, in at most
@@ -341,7 +371,9 @@ impl Node {
             Some(dir) => {
                 let mut opts = iroh_blobs::store::fs::options::Options::new(dir);
                 opts.gc = Some(gc());
-                iroh_blobs::store::fs::FsStore::load_with_opts(dir.join("blobs.db"), opts)
+                let db = dir.join("blobs.db");
+                clear_unfinished_db(&db)?;
+                iroh_blobs::store::fs::FsStore::load_with_opts(db, opts)
                     .await
                     .map_err(NodeError::transport)?
                     .into()
@@ -556,6 +588,48 @@ mod tests {
     fn a_ca() -> Vec<u8> {
         let (certs, _) = iroh_relay::server::testing::self_signed_tls_certs_and_config();
         certs[0].to_vec()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_blob_database_whose_making_was_cut_short_is_made_anew() {
+        let dir = std::env::temp_dir().join(format!("nfx-node-db-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("blobs.db");
+        let start = || {
+            Node::spawn(NodeConfig {
+                blobs_dir: Some(dir.clone()),
+                no_portmapper: true,
+                ..NodeConfig::default()
+            })
+        };
+        // What a kill leaves: the file at its full size, its header written but for the first
+        // nine bytes.
+        let mut unfinished = vec![0; 1 << 20];
+        unfinished[9..64].fill(7);
+        std::fs::write(&db, &unfinished).unwrap();
+        // While another process has it open it may be in the making: left as it is.
+        let held = std::fs::File::open(&db).unwrap();
+        held.lock().unwrap();
+        clear_unfinished_db(&db).unwrap();
+        assert_eq!(std::fs::read(&db).unwrap(), unfinished);
+        drop(held);
+        start().await.unwrap().shutdown().await.unwrap();
+        let made = std::fs::read(&db).unwrap();
+        assert!(made.starts_with(b"redb"));
+
+        // A finished one is left alone.
+        clear_unfinished_db(&db).unwrap();
+        assert_eq!(std::fs::read(&db).unwrap(), made);
+
+        // Anything else is not ours to empty: it is still refused.
+        std::fs::write(&db, b"not a database, but somebody's").unwrap();
+        assert!(start().await.is_err());
+        assert_eq!(
+            std::fs::read(&db).unwrap(),
+            b"not a database, but somebody's"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
